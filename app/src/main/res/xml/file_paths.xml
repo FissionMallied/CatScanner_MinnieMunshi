@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider configuration restricting file-sharing boundaries (OWASP MASVS-STORAGE-1) -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Scope external storage sharing strictly to the dedicated Documents/ScanOCR export folder -->
+    <external-path name="scanocr_documents" path="Documents/ScanOCR" />
+    <!-- App-private external files directory for model storage and temporary sharing -->
+    <external-files-path name="external_app_files" path="." />
+    <!-- App-private internal cache directory for temporary scanned page previews -->
+    <cache-path name="cache" path="." />
+    <!-- App-private internal files directory -->
+    <files-path name="files" path="." />
+</paths>

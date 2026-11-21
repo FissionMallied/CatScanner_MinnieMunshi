@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android application manifest configuring permissions, hardware features, security, and offline ML Kit bundling -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Request camera access permission for live document edge detection and page capture -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Declare optional rear/front camera hardware so tablets/emulators without autofocus can still import files -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <!-- Declare optional camera autofocus capability -->
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+
+    <!-- Request HTTPS internet access strictly for optional AI model and ML Kit translation pack downloads -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Allow checking network connectivity state prior to downloading model weights -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Legacy external storage write access capped at Android 12L (API 32) -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <!-- Legacy external storage read access capped at Android 12L (API 32) -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- Granular image media read permission for Android 13+ (API 33+) gallery imports -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <!-- Runtime notification permission for Android 13+ background progress notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Foreground service permission allowing long-running OCR, translation, and conversion tasks -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Foreground service type dataSync for offline document processing and OCR -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Main application container disabling cloud backup and enforcing TLS-only network security config -->
+    <application
+        android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ScanOCR">
+
+        <!-- Single-activity Jetpack Compose host retaining state smoothly across orientation changes -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+            <!-- Register MainActivity as the primary home-screen launcher entry point -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Scoped FileProvider granting temporary URI permissions when viewing or sharing exported PDFs/DOCXs -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.provider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <!-- Link restricted directory whitelist defined in res/xml/file_paths.xml -->
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- Pre-fetch ML Kit Latin OCR, Devanagari OCR, and Language ID models at install time -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="ocr,ocr_devanagari,langid" />
+
+        <!-- Foreground service executing long-running background OCR, translation, and PDF-to-DOCX conversions with live status notifications -->
+        <service
+            android:name=".background.BackgroundProcessingService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+    </application>
+</manifest>

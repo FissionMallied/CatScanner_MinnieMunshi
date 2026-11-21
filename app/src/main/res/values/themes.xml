@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Declare native window startup theme before Jetpack Compose mounts -->
+<resources>
+    <!-- ActionBar-free Material3 theme matching dark brown background to prevent startup flash -->
+    <style name="Theme.ScanOCR" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Set initial window background to deepest dark roasted coffee (#120E0C) -->
+        <item name="android:windowBackground">#120E0C</item>
+        <!-- Set initial status bar color to match DarkBrown900 (#120E0C) -->
+        <item name="android:statusBarColor">#120E0C</item>
+        <!-- Set initial navigation bar color to match DarkBrown900 (#120E0C) -->
+        <item name="android:navigationBarColor">#120E0C</item>
+    </style>
+</resources>

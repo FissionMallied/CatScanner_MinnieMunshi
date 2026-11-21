@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Declare string resources used by AndroidManifest.xml -->
+<resources>
+    <!-- User-visible application launcher title -->
+    <string name="app_name">Cat Scanner(MinnieMunshi)v2</string>
+</resources>

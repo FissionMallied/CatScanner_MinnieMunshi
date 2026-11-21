@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Network Security Configuration enforcing strict TLS and blocking cleartext HTTP -->
+<network-security-config>
+    <!-- Block all unencrypted cleartext HTTP transmissions across the entire app (OWASP MASVS-NETWORK-1) -->
+    <base-config cleartextTrafficPermitted="false">
+        <!-- Configure trusted TLS root certificate authorities -->
+        <trust-anchors>
+            <!-- Trust verified Android system certificate authorities for HTTPS model downloads -->
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
