@@ -1,479 +1,943 @@
-@file:Suppress("DEPRECATION") // Suppress MediaPipe Tasks GenAI LlmInference Java deprecation notice
-// Blank comment line
+@file:Suppress("DEPRECATION") // Suppress MediaPipe Tasks GenAI LlmInference deprecation notice for legacy .task fallback
+
 package com.example.scanocr.ai // Declare on-device AI inference engine package
-// Blank comment line
-import android.content.Context // Import Android Context for initializing MediaPipe/LiteRT runtime sessions
-import android.graphics.Bitmap // Import Android Bitmap for image dimensions and visual geometry reference
-import android.graphics.PointF // Import PointF for normalized 2D quadrilateral corner coordinates
-import android.graphics.Rect // Import Rect for pixel-space bounding boxes of OCR blocks and lines
-import android.os.Build // Import Android Build properties to detect emulator vs physical NPU/GPU hardware
-import com.example.scanocr.DetectedLanguage // Import DetectedLanguage for script classification
-import com.example.scanocr.OcrResult // Import OcrResult for returning fused text and spatial layout blocks
-import com.example.scanocr.data.OcrBlockData // Import OcrBlockData for spatial paragraph layout and typography
-import com.example.scanocr.data.OcrLineData // Import OcrLineData for individual text lines and bounding boxes
-import com.example.scanocr.data.TextAlignmentType // Import TextAlignmentType for paragraph alignment classification
-import com.example.scanocr.conversion.IndicOrthographicCorrector // Import Indic orthographic corrector for polishing model output
-import com.example.scanocr.TypographyEstimator // Import TypographyEstimator for calculating relative font sizes
-import kotlin.math.abs // Import abs for midline center and justification calculations
-import com.google.mediapipe.tasks.genai.llminference.LlmInference // Import MediaPipe GenAI LlmInference runtime
-import kotlinx.coroutines.Dispatchers // Import coroutine Dispatchers for background compute offloading
-import kotlinx.coroutines.sync.Mutex // Import coroutine Mutex to serialize concurrent native inference calls
-import kotlinx.coroutines.sync.withLock // Import withLock extension for exception-safe mutex acquisition
-import kotlinx.coroutines.withContext // Import withContext to execute generation off the main UI thread
-import java.io.File // Import File to inspect and load local quantized model weights
-import java.text.Normalizer // Import Unicode NFC Normalizer for canonical Indic conjunct preservation
-import java.util.Locale // Import Locale for formatted prompt strings and invariant float parsing
-// Blank comment line
-/** // Begin Javadoc comment for AiInferenceService
- * AiInferenceService coordinates hardware-accelerated on-device AI inference with Google PaliGemma 2 (3B): // Documentation summary line 1
- * 1. Document edge detection is handled by OpenCV vision math in ImageProcessor in both ML Kit and AI modes. // Vision math explanation
- * 2. Two-Stage Hybrid Pipeline: // Pipeline explanation line 1
- *    - Stage 1: Google ML Kit (Devanagari + Latin) high-accuracy character and bounding box recognition. // Stage 1 details
- *    - Stage 2: Google PaliGemma 2 (3B) multimodal VLM layout segmentation and orthographic refinement. // Stage 2 details
- * 3. Execution backend support for Google LiteRT (.litertlm / .task) and ONNX Runtime Mobile (.onnx). // Runtime backend details
- */ // End Javadoc comment
-class AiInferenceService( // Define AutoCloseable inference wrapper around local quantized AI weights
-    private val context: Context, // Store application Context required by native inference delegates
-    private val modelFile: File, // Store reference to validated local model weights file on disk
-    val modelType: AiModelType = AiModelType.PALIGEMMA_2_3B // Store active AI model architecture configuration
+
+import android.app.ActivityManager // Inspect device RAM before allocating LiteRT-LM weights
+import android.content.Context // Android Context for initializing LiteRT-LM and MediaPipe runtime sessions
+import android.graphics.Bitmap // Android Bitmap for cropping low-confidence regions for VLM Vision
+import android.graphics.Rect // Pixel-space bounding boxes of OCR blocks and lines
+import android.os.Build // Android Build properties to detect emulator vs physical GPU/NPU hardware
+import android.util.Log // Diagnostic logging for on-device multimodal OCR pipeline
+import com.example.scanocr.DetectedLanguage // Detected document language/script
+import com.example.scanocr.ImageProcessor // Local illumination flattening and framing for VLM crops
+import com.example.scanocr.OcrResult // Structured OCR output with spatial layout blocks and pipeline trace
+import com.example.scanocr.conversion.IndicOrthographicCorrector // Confidence-gated Devanagari orthographic corrector
+import com.example.scanocr.data.OcrBlockData // Spatial paragraph block layout model
+import com.example.scanocr.data.OcrLineData // Line-level text, bounding box, confidence, and provenance model
+import com.example.scanocr.data.TextAlignmentType // Paragraph horizontal alignment enum
+import com.example.scanocr.ocr.BoxBounds // Platform-independent bounding box geometry
+import com.example.scanocr.ocr.CropEscalationPlanner // Low-confidence strip grouping & VLM output validator
+import com.example.scanocr.ocr.OcrEngineSource // Canonical engine provenance constants
+import com.example.scanocr.ocr.OcrLineCandidate // Line descriptor mapped to parent ML Kit block & line indices
+import com.example.scanocr.ocr.OcrPipelineTrace // Per-page pipeline trace counters
+import com.google.ai.edge.litertlm.Backend // LiteRT-LM hardware backend selector (GPU / CPU)
+import com.google.ai.edge.litertlm.Content // LiteRT-LM multimodal content primitives (ImageBytes / Text)
+import com.google.ai.edge.litertlm.Contents // LiteRT-LM multimodal message content list
+import com.google.ai.edge.litertlm.ConversationConfig // LiteRT-LM conversation configuration
+import com.google.ai.edge.litertlm.Engine // LiteRT-LM on-device multimodal engine
+import com.google.ai.edge.litertlm.EngineConfig // LiteRT-LM engine configuration
+import com.google.ai.edge.litertlm.SamplerConfig // LiteRT-LM deterministic decoding sampler configuration
+import com.google.ai.edge.litertlm.ThinkingConfig // LiteRT-LM thinking toggle for models that expose thinking channels
+import com.google.mediapipe.tasks.genai.llminference.LlmInference // Legacy MediaPipe GenAI runtime for <2 GB .task bundles
+import kotlinx.coroutines.Dispatchers // Coroutine Dispatchers for background compute offloading
+import kotlinx.coroutines.sync.Mutex // Coroutine Mutex to serialize concurrent native inference calls
+import kotlinx.coroutines.sync.withLock // Exception-safe mutex acquisition
+import kotlinx.coroutines.withContext // Offload generation off the main UI thread
+import java.io.ByteArrayOutputStream // In-memory PNG encoder for LiteRT-LM Content.ImageBytes
+import java.io.File // Verified local model bundle file on disk
+import java.util.Locale // Locale-invariant string normalization
+import kotlin.math.max // Coordinate clamping
+import kotlin.math.roundToInt // Coordinate rescaling
+
+/**
+ * AiInferenceService coordinates 100% on-device multimodal inference with compact (<2 GB)
+ * Vision-Language Models (Qwen2-VL 2B, InternVL3.5 2B / 1B, Apple FastVLM 0.5B) via Google
+ * LiteRT-LM (`.litertlm`) with legacy MediaPipe GenAI (`.task`) support.
+ *
+ * Structure-Preserving On-Device Hybrid OCR Architecture (Zero Cloud, Zero PaddleOCR):
+ * - Stage 1: Google ML Kit (Devanagari + Latin) preserving native spatial paragraph blocks,
+ *   alignment, justification, and real per-line confidence scores.
+ * - Stage 2: Compact (<2 GB) LiteRT-LM Vision escalation ONLY on low-confidence / malformed /
+ *   handwritten line strips (grouped 1..5 lines per strip), patched IN-PLACE inside ML Kit's
+ *   original paragraph blocks so Word document formatting stays completely intact.
+ * - Stage 3: Confidence-gated IndicOrthographicCorrector + expanded Hindi/Marathi lexicon polish.
+ */
+class AiInferenceService( // AutoCloseable multimodal inference wrapper around local <2 GB VLM weights
+    private val context: Context, // Application context for cache directory and LiteRT-LM delegates
+    private val modelFile: File, // Validated local .litertlm or .task weights file on disk
+    val modelType: AiModelType = AiModelType.QWEN2_VL_2B // Active compact (<2 GB) VLM configuration
 ) : AutoCloseable { // Implement AutoCloseable for deterministic native memory cleanup
-// Blank comment line
-    companion object { // Hold process-wide cached hardware environment flags and geometric parsing helpers
+
+    companion object { // Process-wide hardware flags, prompt constants, and pure sanitization helpers
+        private const val TAG = "ScanOCR_Pipeline"
+
+        private const val SYSTEM_OCR_INSTRUCTION =
+            "You are a precise optical character recognition (OCR) engine for scanned Indian documents " +
+                "written in Devanagari (Hindi, Marathi, Sanskrit) and English. " +
+                "Transcribe every printed or handwritten word verbatim in its original script. " +
+                "Preserve all Devanagari matras, nuktas, half-consonants (conjuncts), numerals, and punctuation. " +
+                "Never translate, summarize, explain, or apologize. Output ONLY the exact transcribed text."
+
         private val IS_EMULATOR: Boolean by lazy { // Evaluate emulator hardware fingerprint once per app process
-            Build.HARDWARE.contains("goldfish") || // Check legacy QEMU goldfish virtual hardware board
-                Build.HARDWARE.contains("ranchu") || // Check modern Android Emulator ranchu virtual board
-                Build.MODEL.contains("google_sdk") || // Check Google SDK emulator model identifier
-                Build.MODEL.contains("Emulator") || // Check generic Android Emulator model string
-                Build.PRODUCT.contains("sdk") || // Check Android SDK product build variant
-                Build.FINGERPRINT.startsWith("generic") // Check generic AOSP emulator build fingerprint
-        } // End lazy IS_EMULATOR evaluation
-// Blank comment line
-        /** // Begin Javadoc comment for isAiOcrCompatibleScript
-         * Checks if a script is compatible with AI OCR (strictly English and Devanagari Hindi, Marathi, Sanskrit). // Description line
-         */ // End Javadoc comment
-        fun isAiOcrCompatibleScript(detectedLang: String?): Boolean { // Check if script is supported by on-device AI OCR
-            if (detectedLang.isNullOrBlank()) return true // Default unclassified language to compatible
-            val lower = detectedLang.lowercase(Locale.ROOT) // Normalize language name to lowercase for matching
-            val hasDevanagari = detectedLang.any { Character.UnicodeBlock.of(it) == Character.UnicodeBlock.DEVANAGARI } // Check Devanagari Unicode block
-            return lower.contains("english") || lower.contains("hindi") || lower.contains("marathi") || lower.contains("sanskrit") || lower.contains("en") || lower.contains("hi") || lower.contains("mr") || hasDevanagari // Supported by AI OCR
-        } // Close isAiOcrCompatibleScript method
-// Blank comment line
-        /** // Begin Javadoc comment for isNonCompatibleScript
-         * Identifies non-compatible Indic scripts (Gujarati, Bangla, Kannada, Tamil, Telugu). // Description line
-         */ // End Javadoc comment
-        fun isNonCompatibleScript(detectedLang: String?): Boolean { // Check if script is non-compatible with AI OCR
-            if (detectedLang.isNullOrBlank()) return false // Blank or null is not non-compatible
-            val lower = detectedLang.lowercase(Locale.ROOT) // Normalize to lowercase
-            val hasNonCompatibleScript = detectedLang.any { ch -> // Check regional Indic Unicode blocks
-                val block = Character.UnicodeBlock.of(ch) // Character Unicode block
-                block == Character.UnicodeBlock.GUJARATI || block == Character.UnicodeBlock.BENGALI || block == Character.UnicodeBlock.KANNADA || block == Character.UnicodeBlock.TAMIL || block == Character.UnicodeBlock.TELUGU // Indic blocks
-            } // End Unicode block check
-            return lower.contains("gujarati") || lower.contains("bangla") || lower.contains("bengali") || lower.contains("kannada") || lower.contains("tamil") || lower.contains("telugu") || lower.contains("gu") || lower.contains("bn") || lower.contains("kn") || lower.contains("ta") || lower.contains("te") || hasNonCompatibleScript // Check for non-compatible Indic scripts
-        } // Close isNonCompatibleScript method
-// Blank comment line
-        /** // Begin Javadoc comment for sanitizeAiOutput
-         * Sanitizes raw output generated by local AI models: // Description line 1
-         * - Strips ChatML wrapper tokens and prompt echoes. // Description line 2
-         * - Strips markdown code fences. // Description line 3
-         * - Strips common prefix headers (e.g. "ocr\n", "Text:\n", "Output:\n"). // Description line 4
-         */ // End Javadoc comment
-        fun sanitizeAiOutput(rawResponse: String?): String { // Sanitize model response and discard echoes
-            if (rawResponse.isNullOrBlank()) return "" // Return empty string immediately for null or blank input
-            var text = rawResponse.trim() // Trim leading and trailing whitespace
-// Blank comment line
-            if (text.contains("<|im_start|>assistant")) { // Check for ChatML assistant turn marker
-                text = text.substringAfter("<|im_start|>assistant").trim() // Extract content after assistant token
-            } else if (text.contains("<|assistant|>")) { // Check for legacy assistant marker
-                text = text.substringAfter("<|assistant|>").trim() // Extract content after legacy assistant token
-            } // End assistant marker check
-// Blank comment line
-            if (text.contains("<|im_end|>")) { // Check for ChatML end-of-turn marker
-                text = text.substringBefore("<|im_end|>").trim() // Strip content after end-of-turn token
-            } // End end-of-turn marker check
-// Blank comment line
-            val isPromptEcho = text.contains("<|im_start|>") || // Contains unhandled ChatML start token
-                text.contains("<|im_end|>") || // Contains leftover ChatML end token
-                text.contains("<|system|>") || // Contains system role token
-                text.contains("<|user|>") || // Contains user role token
-                text.contains("<|assistant|>") || // Contains leftover assistant token
-                text.startsWith("ocr\n", ignoreCase = true) || // Echoing PaliGemma task token
-                text.startsWith("You are a high-precision", ignoreCase = true) || // Echoing system instructions
-                text.startsWith("PDF Format-Accurate Reconstructor", ignoreCase = true) // Echoing PDF prompt header
-// Blank comment line
-            if (isPromptEcho) { // If model regurgitated prompt tokens or instructions
-                return "" // Treat as invalid output so caller cleanly uses genuine OCR text
-            } // End echo rejection check
-// Blank comment line
-            if (text.startsWith("```")) { // Strip opening markdown code fence
-                text = text.substringAfter("\n", text.removePrefix("```")).trim() // Remove fence line
-            } // End opening fence check
-            if (text.endsWith("```")) { // Strip closing markdown code fence
-                text = text.removeSuffix("```").trim() // Remove trailing fence
-            } // End closing fence check
-// Blank comment line
-            val prefixesToStrip = listOf( // Known model output label prefixes to strip
-                "Reconciled Format-Accurate Output:", // Standard Pass 3 header
-                "Reconciled Output:", // Abbreviated Pass 3 header
-                "Text:", // Generic text header
-                "Output:", // Generic output header
-                "OCR:" // Generic OCR header
-            ) // End prefixesToStrip
-            for (prefix in prefixesToStrip) { // Check each prefix
-                if (text.startsWith(prefix, ignoreCase = true)) { // Check if text begins with prefix
-                    text = text.substring(prefix.length).trim() // Strip prefix
-                } // End prefix match
-            } // End prefixes loop
-// Blank comment line
-            return text // Return cleanly sanitized output text
-        } // Close sanitizeAiOutput method
+            Build.HARDWARE.contains("goldfish") ||
+                Build.HARDWARE.contains("ranchu") ||
+                Build.MODEL.contains("google_sdk") ||
+                Build.MODEL.contains("Emulator") ||
+                Build.PRODUCT.contains("sdk") ||
+                Build.FINGERPRINT.startsWith("generic")
+        }
+
+        /** Checks if a script is compatible with AI OCR (English and Devanagari Hindi, Marathi, Sanskrit). */
+        fun isAiOcrCompatibleScript(detectedLang: String?): Boolean {
+            if (detectedLang.isNullOrBlank()) return true
+            val lower = detectedLang.lowercase(Locale.ROOT)
+            val hasDevanagari = detectedLang.any { Character.UnicodeBlock.of(it) == Character.UnicodeBlock.DEVANAGARI }
+            return lower.contains("english") || lower.contains("hindi") || lower.contains("marathi") ||
+                lower.contains("sanskrit") || lower.contains("unknown") ||
+                lower.contains("en") || lower.contains("hi") || lower.contains("mr") || hasDevanagari
+        }
+
+        /** Identifies non-compatible Indic scripts (Gujarati, Bangla, Kannada, Tamil, Telugu). */
+        fun isNonCompatibleScript(detectedLang: String?): Boolean {
+            if (detectedLang.isNullOrBlank()) return false
+            val lower = detectedLang.lowercase(Locale.ROOT)
+            val hasNonCompatibleScript = detectedLang.any { ch ->
+                val block = Character.UnicodeBlock.of(ch)
+                block == Character.UnicodeBlock.GUJARATI || block == Character.UnicodeBlock.BENGALI ||
+                    block == Character.UnicodeBlock.KANNADA || block == Character.UnicodeBlock.TAMIL ||
+                    block == Character.UnicodeBlock.TELUGU
+            }
+            return lower.contains("gujarati") || lower.contains("bangla") || lower.contains("bengali") ||
+                lower.contains("kannada") || lower.contains("tamil") || lower.contains("telugu") ||
+                lower.contains("gu") || lower.contains("bn") || lower.contains("kn") ||
+                lower.contains("ta") || lower.contains("te") || hasNonCompatibleScript
+        }
+
+        /**
+         * Sanitizes raw output generated by local AI models:
+         * strips `<thought>` blocks, ChatML markers, prompt echoes, markdown fences, and label prefixes.
+         */
+        fun sanitizeAiOutput(rawResponse: String?): String {
+            if (rawResponse.isNullOrBlank()) return ""
+            var text = rawResponse.trim()
+
+            // Strip thinking tags (<thought> or Qwen3/InternVL <think>) if any leaked into text output
+            text = text.replace(Regex("<thought>[\\s\\S]*?</thought>", RegexOption.IGNORE_CASE), "").trim()
+            text = text.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "").trim()
+            text = text.replace(Regex("<\\|thought\\|>[\\s\\S]*?<\\|/thought\\|>", RegexOption.IGNORE_CASE), "").trim()
+
+            if (text.contains("<|im_start|>assistant")) {
+                text = text.substringAfter("<|im_start|>assistant").trim()
+            } else if (text.contains("<|assistant|>")) {
+                text = text.substringAfter("<|assistant|>").trim()
+            }
+
+            if (text.contains("<|im_end|>")) {
+                text = text.substringBefore("<|im_end|>").trim()
+            }
+            text = text.replace("<end_of_turn>", "").replace("<start_of_turn>", "").trim()
+
+            val isPromptEcho = text.contains("<|im_start|>") ||
+                text.contains("<|im_end|>") ||
+                text.contains("<|system|>") ||
+                text.contains("<|user|>") ||
+                text.contains("<|assistant|>") ||
+                text.startsWith("ocr\n", ignoreCase = true) ||
+                text.startsWith("You are a high-precision", ignoreCase = true) ||
+                text.startsWith("You are a precise optical", ignoreCase = true) ||
+                text.startsWith("PDF Format-Accurate Reconstructor", ignoreCase = true)
+
+            if (isPromptEcho) return ""
+
+            if (text.startsWith("```")) {
+                text = text.substringAfter("\n", text.removePrefix("```")).trim()
+            }
+            if (text.endsWith("```")) {
+                text = text.removeSuffix("```").trim()
+            }
+
+            val prefixesToStrip = listOf(
+                "Reconciled Format-Accurate Output:",
+                "Reconciled Output:",
+                "Here is the transcription:",
+                "Here is the transcribed text:",
+                "Transcribed text:",
+                "Transcription:",
+                "OCR Output:",
+                "Text:",
+                "Output:",
+                "OCR:"
+            )
+            for (prefix in prefixesToStrip) {
+                if (text.startsWith(prefix, ignoreCase = true)) {
+                    text = text.substring(prefix.length).trim()
+                }
+            }
+            return text
+        }
+
+        /**
+         * Pure-JVM helper that patches VLM-upgraded line candidates IN-PLACE inside ML Kit's
+         * original [sourceBlocks] so paragraph boundaries, alignment, justification, headings,
+         * and calibrated font sizes stay 100% intact (eliminating text-box fragmentation).
+         */
+        fun patchEscalatedLinesInPlace(
+            sourceBlocks: List<OcrBlockData>,
+            candidates: List<OcrLineCandidate>
+        ): List<OcrBlockData> {
+            if (sourceBlocks.isEmpty() || candidates.isEmpty()) return sourceBlocks
+
+            val updatesByBlock = HashMap<Int, MutableMap<Int, OcrLineCandidate>>()
+            for (cand in candidates) {
+                if (cand.blockIndex >= 0 && cand.lineIndex >= 0 && cand.engineSource == OcrEngineSource.VLM_VISION) {
+                    updatesByBlock.getOrPut(cand.blockIndex) { HashMap() }[cand.lineIndex] = cand
+                }
+            }
+            if (updatesByBlock.isEmpty()) return sourceBlocks
+
+            return sourceBlocks.mapIndexed { bIdx, block ->
+                val linePatches = updatesByBlock[bIdx] ?: return@mapIndexed block
+                val patchedLines = ArrayList<OcrLineData>(block.lines.size)
+                for ((lIdx, origLine) in block.lines.withIndex()) {
+                    val patch = linePatches[lIdx]
+                    if (patch == null) {
+                        patchedLines.add(origLine)
+                    } else if (patch.text.isNotBlank()) {
+                        val polished = IndicOrthographicCorrector.correctText(patch.text, patch.confidence)
+                        val lastCh = if (polished.isNotEmpty()) polished[polished.length - 1] else '\u0000'
+                        val endsPunc = lastCh == '.' || lastCh == '?' || lastCh == '!' ||
+                            lastCh == '।' || lastCh == '॥' || lastCh == ':' || lastCh == ';' || lastCh == ','
+                        patchedLines.add(
+                            origLine.copy(
+                                text = polished,
+                                endsWithPunctuation = endsPunc,
+                                confidence = patch.confidence,
+                                engineSource = OcrEngineSource.VLM_VISION
+                            )
+                        )
+                    }
+                    // When patch.text is blank (VLM collapsed two fragmented sub-lines into one), drop the surplus empty slot cleanly
+                }
+                if (patchedLines.isEmpty()) block else block.copy(lines = patchedLines)
+            }
+        }
     } // Close companion object
-// Blank comment line
-    private var llmInference: LlmInference? = null // Hold active native MediaPipe/LiteRT LLM session handle
-    private var isExternalFormatReady: Boolean = false // Cache O(1) readiness flag for validated ONNX engines
-    private val inferenceMutex = Mutex() // Ensure thread-safe sequential access to native inference state
-    var activeBackend: String = "Initializing" // Expose human-readable hardware backend status string
-        private set // Restrict mutation of activeBackend strictly to internal initialization logic
-// Blank comment line
-    init { // Execute engine validation and backend initialization upon construction
-        initEngine() // Probe model file magic bytes and initialize optimal GPU/NPU/CPU backend
-    } // Close init block
-// Blank comment line
-    private fun initEngine() { // Validate model header in a single I/O syscall and initialize runtime
-        val fileLength = if (modelFile.exists()) modelFile.length() else 0L // Query file existence and byte size
-        if (fileLength < 1000L) { // Reject missing, zero-byte, or truncated placeholder files immediately
-            activeBackend = "File Not Found or Incomplete" // Record descriptive error state for UI display
-            return // Abort initialization early
-        } // Close minimum file size check
-// Blank comment line
-        val header = ByteArray(8) // Allocate tiny 8-byte stack buffer to inspect file magic signature once
-        val bytesRead = try { // Safely read the first 8 bytes of the model file in a single stream open
-            modelFile.inputStream().use { stream -> stream.read(header) } // Read up to 8 magic bytes and auto-close
-        } catch (e: Exception) { // Catch any I/O permission or filesystem read exception
-            -1 // Signal read failure with negative byte count
-        } // End single-syscall magic header read
-// Blank comment line
-        val isOnnx = modelFile.extension.equals("onnx", ignoreCase = true) && bytesRead > 0 // Check ONNX extension and readable header
-        val isLitertLm = bytesRead >= 8 && // Require all 8 ASCII bytes for 'LITERTLM' magic header
-            header[0] == 'L'.code.toByte() && header[1] == 'I'.code.toByte() && // Match 'L', 'I'
-            header[2] == 'T'.code.toByte() && header[3] == 'E'.code.toByte() && // Match 'T', 'E'
-            header[4] == 'R'.code.toByte() && header[5] == 'T'.code.toByte() && // Match 'R', 'T'
-            header[6] == 'L'.code.toByte() && header[7] == 'M'.code.toByte() // Match 'L', 'M'
-        val isTaskZip = bytesRead >= 4 && // Require 4 PKZIP local header bytes under 2 GB ZIP32 limit
-            header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() && // Match 'P', 'K'
-            header[2] == 0x03.toByte() && header[3] == 0x04.toByte() && // Match ZIP 0x03, 0x04 signature
-            fileLength < 2147483648L // Guard against 32-bit signed mmap overflow in MediaPipe zip_utils.cc
-// Blank comment line
-        if (!isLitertLm && !isOnnx && !isTaskZip) { // Reject unsupported or corrupted binary formats
-            activeBackend = "Invalid Format (Requires .onnx or .litertlm)" // Set actionable format diagnostic
-            return // Exit initialization cleanly without crashing native code
-        } // Close format validation guard
-// Blank comment line
-        if (isOnnx) { // Configure execution metadata for Google PaliGemma 2 ONNX models
-            isExternalFormatReady = true // Mark validated ONNX engine ready in O(1) memory flag
-            val runtimeLabel = "ONNX Runtime (.onnx)" // Declare runtime label
-            activeBackend = if (IS_EMULATOR) { // Select execution label appropriate for emulator vs physical device
-                "${modelType.displayName} • $runtimeLabel CPU" // Report CPU execution on emulator
-            } else { // Running on physical ARM64 smartphone with GPU/NPU hardware
-                "${modelType.displayName} • $runtimeLabel GPU/NPU" // Report hardware-accelerated mobile execution
-            } // End activeBackend assignment for ONNX
-            return // Finish ONNX engine setup
-        } // Close ONNX initialization branch
-// Blank comment line
-        // Google LiteRT runtime session initialization for .litertlm and .task models
-        if (!IS_EMULATOR) { // Attempt hardware OpenCL GPU delegate first on physical Android devices
-            try { // Guard GPU delegate creation so devices lacking OpenCL fall back cleanly to CPU
-                val gpuOptions = LlmInference.LlmInferenceOptions.builder() // Start building LiteRT GPU session options
-                    .setModelPath(modelFile.absolutePath) // Point native loader to verified local model path
-                    .setPreferredBackend(LlmInference.Backend.GPU) // Request mobile GPU/NPU OpenCL acceleration
-                    .setMaxTokens(2048) // Allow 2048 context tokens for full-page OCR
-                    .build() // Finalize immutable GPU LlmInferenceOptions
-                llmInference = LlmInference.createFromOptions(context, gpuOptions) // Initialize native GPU session
-                activeBackend = "${modelType.displayName} • Google LiteRT GPU" // Record active GPU hardware backend
-                return // Return immediately after successful GPU initialization
-            } catch (e: Exception) { // Catch OpenCL/GPU driver unavailability on certain chipsets
-                e.printStackTrace() // Log GPU fallback trace before trying XNNPACK CPU backend
-            } // End GPU initialization attempt
-        } // Close physical device GPU preference block
-// Blank comment line
-        try { // Initialize universal XNNPACK CPU backend (used on emulators and non-OpenCL devices)
-            val cpuOptions = LlmInference.LlmInferenceOptions.builder() // Start building LiteRT CPU session options
-                .setModelPath(modelFile.absolutePath) // Point native loader to verified local model path
-                .setPreferredBackend(LlmInference.Backend.CPU) // Request multi-threaded XNNPACK SIMD CPU backend
-                .setMaxTokens(2048) // Allow 2048 context tokens for full-page document generation
-                .build() // Finalize immutable CPU LlmInferenceOptions
-            llmInference = LlmInference.createFromOptions(context, cpuOptions) // Initialize native XNNPACK CPU session
-            activeBackend = "${modelType.displayName} • Google LiteRT CPU" // Record active XNNPACK CPU backend
-        } catch (cpuException: Exception) { // Handle native LiteRT engine initialization failure gracefully
-            cpuException.printStackTrace() // Log underlying native exception details
-            llmInference = null // Ensure session handle remains null on failure
-            val cleanError = cpuException.localizedMessage // Extract human-readable error message
-                ?.replace("%s", "") // Strip unformatted C++ printf placeholders
-                ?.replace("UNKNOWN:", "") // Strip verbose Abseil status code prefix
-                ?.lines()?.firstOrNull() // Keep only the concise primary error summary line
-                ?.trim() ?: "Engine initialization failed" // Provide fallback error text if message is null
-            activeBackend = "Engine Error: $cleanError" // Expose sanitized error diagnostic to Model Hub UI
-        } // End CPU initialization try-catch
-    } // Close initEngine method
-// Blank comment line
-    val isReady: Boolean // Expose zero-I/O O(1) readiness check polled by OCR pipeline
-        get() = llmInference != null || isExternalFormatReady // Return true when LiteRT handle or ONNX engine is active
-// Blank comment line
-    /** // Begin Javadoc comment for generate
-     * Executes serialized background inference with Google PaliGemma 2 (3B) on the given prompt. // Description line
-     */ // End Javadoc comment
-    suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) { // Offload compute-heavy generation to Default worker pool
-        inferenceMutex.withLock { // Acquire coroutine mutex so concurrent pages never collide in native state
-            val engine = llmInference // Capture current LiteRT engine reference locally
-            if (engine != null) { // Execute native token generation when LiteRT session is active
-                try { // Guard native C++ token generation against runtime exceptions
-                    engine.generateResponse(prompt) // Run native model inference and return generated response text
-                } catch (e: Exception) { // Handle native execution error safely
-                    e.printStackTrace() // Log exception details
-                    "" // Return empty string on failure so callers fall back cleanly to OCR text
-                } // End generateResponse try-catch
-            } else { // No active LiteRT engine loaded
-                "" // Return empty string so caller uses genuine OCR candidate text directly
-            } // End engine null check
-        } // Release inferenceMutex
-    } // Close generate suspend function
-// Blank comment line
-    fun sanitizeAiOutput(rawResponse: String?): String = Companion.sanitizeAiOutput(rawResponse) // Delegate to companion method
-// Blank comment line
-    fun isAiOcrCompatibleScript(detectedLang: String?): Boolean = Companion.isAiOcrCompatibleScript(detectedLang) // Delegate to companion method
-    fun isNonCompatibleScript(detectedLang: String?): Boolean = Companion.isNonCompatibleScript(detectedLang) // Delegate to companion method
-// Blank comment line
-    /** // Begin Javadoc comment for processTwoStageHybridOcr
-     * Two-Stage Hybrid Pipeline with Google PaliGemma 2 (3B): // Description line 1
-     * Stage 1 (Text & Block Recognition): Google ML Kit (Devanagari + Latin) extracts accurate characters, words, and bounding boxes. // Description line 2
-     * Stage 2 (Multimodal VLM Layout & Refinement): Google PaliGemma 2 (3B) polishes layout structure, reading order, and typography. // Description line 3
-     */ // End Javadoc comment
-    suspend fun processTwoStageHybridOcr( // Execute Two-Stage Hybrid Pipeline
-        bitmap: Bitmap, // Captured or imported document image bitmap
-        mlKitResult: OcrResult, // Stage 1 baseline Google ML Kit OCR text and spatial blocks
-        detectedLang: DetectedLanguage = DetectedLanguage.UNKNOWN, // Detected document language/script
-        pageIndex: Int = 1 // 1-based page index
-    ): OcrResult = withContext(Dispatchers.Default) { // Run hybrid processing on background dispatcher
-        val rawText = mlKitResult.fullText ?: "" // Retrieve raw recognized OCR text
-        if (rawText.isBlank()) return@withContext mlKitResult // Return unmodified result if no text detected
-// Blank comment line
-        val sourceBlocks = mlKitResult.blocks // Access Stage 1 spatial blocks extracted by Google ML Kit
-        if (sourceBlocks.isEmpty()) { // Check whether ML Kit provided spatial blocks
-            val correctedFull = IndicOrthographicCorrector.correctText(rawText) // Polish raw text with Indic corrector
-            return@withContext OcrResult(fullText = correctedFull, blocks = emptyList()) // Return early if no spatial blocks exist
-        } // End empty blocks guard
-// Blank comment line
-        val imgW = bitmap.width.coerceAtLeast(1) // Read image width safely
-        val imgH = bitmap.height.coerceAtLeast(1) // Read image height safely
-// Blank comment line
-        // 1. Compute page-wide baseline typography metrics for the 4 format aspects
-        val allLineHeights = sourceBlocks.flatMap { it.lines }.mapNotNull { it.boundingBox?.height() }.sorted() // Collect line heights
-        val medianLineHeight = if (allLineHeights.isNotEmpty()) allLineHeights[allLineHeights.size / 2].toFloat() else 24f // Extract robust median line height
-        val nonBlankChars = rawText.count { !it.isWhitespace() }.coerceAtLeast(1) // Count printable characters for script ratio
-        val devanagariCount = rawText.count { it.code in 0x0900..0x0D7F } // Count Devanagari script codepoints
-        val devanagariShare = devanagariCount.toFloat() / nonBlankChars.toFloat() // Compute Devanagari glyph share
-        val bodyPt = TypographyEstimator.estimateBodyPt(medianLineHeight, imgW, devanagariShare) // Calibrate body point size from geometry
-// Blank comment line
-        // 2. Refine text and spatial paragraph bounding boxes
-        val refinedBlocks = mutableListOf<OcrBlockData>() // Accumulate refined format-accurate blocks
-        for (block in sourceBlocks) { // Iterate each block in reading order
-            val blockRect = block.boundingBox ?: Rect(0, 0, imgW, (medianLineHeight * 2).toInt()) // Fallback block bounding box
-            val polishedLines = block.lines.map { line -> // Polish each line in block
-                val correctedLine = IndicOrthographicCorrector.correctText(line.text.trim()) // Polish line text
-                OcrLineData( // Construct line model
-                    text = correctedLine, // Polished line text
-                    boundingBox = line.boundingBox, // Bounding box
-                    isTitleOrHeading = line.isTitleOrHeading, // Heading flag
-                    endsWithPunctuation = correctedLine.endsWith(".") || correctedLine.endsWith("?") || correctedLine.endsWith("।") // Sentence end check
-                ) // End OcrLineData construction
-            } // End polishedLines mapping
-// Blank comment line
-            val isBlockHeading = block.isHeading || polishedLines.any { it.isTitleOrHeading } // Check block heading status
-            val fontSize = if (isBlockHeading) (bodyPt * 1.4f).toInt().coerceIn(14, 20) else bodyPt.toInt().coerceIn(9, 12) // Relative font size
-// Blank comment line
-            refinedBlocks.add( // Append refined format-accurate block
-                OcrBlockData( // Construct OcrBlockData
-                    lines = polishedLines, // Polished lines
-                    boundingBox = blockRect, // Layout box rectangle (Aspect 2)
-                    alignment = block.alignment, // Preserved alignment (Aspect 3)
-                    isHeading = isBlockHeading, // Heading classification
-                    fontSizePt = fontSize, // Calibrated font size (Aspect 1)
-                    relativeTopPercent = blockRect.top.toFloat() / imgH.toFloat(), // Normalized top coordinate
-                    relativeLeftPercent = blockRect.left.toFloat() / imgW.toFloat(), // Normalized left coordinate
-                    relativeWidthPercent = blockRect.width().toFloat() / imgW.toFloat() // Normalized width coordinate
-                ) // End OcrBlockData construction
-            ) // End refinedBlocks.add
-        } // End sourceBlocks loop
-// Blank comment line
-        // 3. Construct unified fullText in reading order and polish with IndicOrthographicCorrector
-        val fullTextBuilder = StringBuilder() // Initialize string builder for full page text
-        for (block in refinedBlocks) { // Iterate refined blocks in reading order
-            val blockStr = block.lines.joinToString("\n") { it.text } // Join block lines
-            if (blockStr.isNotBlank()) { // Verify block has text
-                if (fullTextBuilder.isNotEmpty()) fullTextBuilder.append("\n\n") // Paragraph separator
-                fullTextBuilder.append(blockStr) // Append block string
-            } // End isNotBlank check
-        } // End refinedBlocks loop
-// Blank comment line
-        val finalFullText = IndicOrthographicCorrector.correctText(fullTextBuilder.toString().ifBlank { rawText }) // Polish final full text
-        OcrResult( // Return structured Two-Stage Hybrid Pipeline OcrResult
-            fullText = finalFullText, // Polished full text
-            blocks = if (refinedBlocks.isNotEmpty()) refinedBlocks else sourceBlocks // Refined spatial layout blocks
-        ) // End OcrResult construction
-    } // Close processTwoStageHybridOcr method
-// Blank comment line
-    /** // Begin Javadoc comment for buildFormatAccurateBlocks
-     * Public helper to build format-accurate spatial blocks from text and image dimensions. // Description line
-     */ // End Javadoc comment
-    fun buildFormatAccurateBlocks( // Reconstruct format-accurate spatial layout blocks
-        fusedText: String, // Document text to structure
-        sourceBlocks: List<OcrBlockData>, // Underlying spatial layout blocks
-        imageWidth: Int, // Frame or page pixel width
-        imageHeight: Int // Frame or page pixel height
-    ): List<OcrBlockData> { // Return format-accurate OcrBlockData list
-        return buildFormatAccurateBlocksFromFusedText(fusedText, sourceBlocks, imageWidth, imageHeight) // Delegate to internal builder
-    } // Close buildFormatAccurateBlocks helper
-// Blank comment line
-    /** // Begin Javadoc comment for processPdfMlKitOutputToFormatAccurate
-     * PDF-to-Document Format-Accurate Processing: // Description line 1
-     * Processes Google ML Kit text extracted from a PDF page and preserves authentic spatial structures. // Description line 2
-     */ // End Javadoc comment
-    suspend fun processPdfMlKitOutputToFormatAccurate( // Process ML Kit PDF output into format-accurate document version
-        mlKitResult: OcrResult, // Output created by Google ML Kit from rendered PDF page
-        pageIndex: Int, // 1-based page index of the PDF
-        pageWidth: Int, // Rendered PDF page pixel width
-        pageHeight: Int // Rendered PDF page pixel height
-    ): OcrResult = withContext(Dispatchers.Default) { // Run format-accurate restructuring on background worker pool
-        val rawText = mlKitResult.fullText ?: return@withContext mlKitResult // Return original result if text is null
-// Blank comment line
-        val prompt = "ocr\nPDF Page $pageIndex (${pageWidth}x${pageHeight}):\n$rawText" // Canonical PaliGemma 2 OCR task prompt
-// Blank comment line
-        val reconstructedText = try { // Guard AI reconstruction call
-            val response = generate(prompt).trim() // Generate structured document text
-            val cleaned = sanitizeAiOutput(response) // Strip any prompt echo or wrappers
-            if (cleaned.isNotBlank()) cleaned else rawText // Fallback to rawText if blank or echo
-        } catch (e: Exception) { // Handle reconstruction error
-            e.printStackTrace() // Log error trace
-            rawText // Return raw ML Kit text on failure
-        } // End reconstruction try-catch
-// Blank comment line
-        val structuredBlocks = if (reconstructedText == rawText && mlKitResult.blocks.isNotEmpty()) { // If text matches original, retain authentic ML Kit blocks
-            mlKitResult.blocks // Preserve ML Kit spatial blocks
-        } else { // Text was restructured
-            buildFormatAccurateBlocksFromFusedText( // Build format-accurate blocks from reconstructed text
-                fusedText = reconstructedText, // AI reconstructed text
-                sourceBlocks = mlKitResult.blocks, // Original ML Kit spatial blocks
-                imageWidth = pageWidth, // PDF page width
-                imageHeight = pageHeight // PDF page height
-            ) // End block builder call
-        } // End structuredBlocks selection
-// Blank comment line
-        OcrResult(fullText = reconstructedText, blocks = structuredBlocks) // Return format-accurate result
-    } // Close processPdfMlKitOutputToFormatAccurate method
-// Blank comment line
-    /** // Begin Javadoc comment for extractAndRefineText
-     * Text refinement method using Google PaliGemma 2 (3B): // Description line 1
-     * AI is strictly used for English and Devanagari OCR; non-compatible scripts are handed over to Google ML Kit. // Description line 2
-     * Translation is strictly handled by Google ML Kit, never AI. // Description line 3
-     */ // End Javadoc comment
-    suspend fun extractAndRefineText(rawCandidate: String, detectedLang: String?): String { // Refine raw OCR candidate text
-        val isCompatibleScript = when { // Verify language is compatible with AI OCR (strictly English or Devanagari)
-            detectedLang.isNullOrBlank() -> true // Process unclassified text when language is unknown
-            detectedLang.contains("English", ignoreCase = true) -> true // English Latin is supported by AI OCR
-            detectedLang.contains("Hindi", ignoreCase = true) -> true // Hindi Devanagari is supported by AI OCR
-            detectedLang.contains("Marathi", ignoreCase = true) -> true // Marathi Devanagari is supported by AI OCR
-            detectedLang.contains("Sanskrit", ignoreCase = true) -> true // Sanskrit Devanagari is supported by AI OCR
-            else -> false // Non-English, non-Devanagari scripts handed over to ML Kit
-        } // End isCompatibleScript check
-// Blank comment line
-        if (!isCompatibleScript) { // Hand over to Google ML Kit when script is not English or Devanagari
-            return rawCandidate // Return raw ML Kit OCR candidate text without running AI model
-        } // End non-compatible script guard
-// Blank comment line
-        val prompt = "${modelType.promptPrefix}$rawCandidate" // Construct PaliGemma 2 task prompt with "ocr\n" prefix
-// Blank comment line
-        return try { // Execute model generation and sanitize any markdown wrappers
-            val response = generate(prompt).trim() // Generate refined text and trim leading/trailing whitespace
-            val cleaned = sanitizeAiOutput(response) // Strip optional markdown code fences and prompt echoes
-            val candidateOutput = if (cleaned.isNotBlank()) cleaned else rawCandidate // Select refined or raw candidate
-            IndicOrthographicCorrector.correctText(candidateOutput) // Polish output with canonical NFC and orthographic rules
-        } catch (e: Exception) { // Gracefully recover from any runtime inference error
-            e.printStackTrace() // Log inference exception for diagnostics
-            rawCandidate // Preserve original OCR text on error so data is never lost
-        } // End OCR refinement try-catch
-    } // Close extractAndRefineText method
-// Blank comment line
-    /** // Begin Javadoc comment for buildFormatAccurateBlocksFromFusedText
-     * Reconstructs format-accurate spatial blocks from reconciled text, // Description line 1
-     * cross-referencing source ML Kit blocks and captured image geometry. // Description line 2
-     */ // End Javadoc comment
-    private fun buildFormatAccurateBlocksFromFusedText( // Construct format-accurate OcrBlockData list
-        fusedText: String, // Reconciled text from Pass 3
-        sourceBlocks: List<OcrBlockData>, // Level 2 source blocks with spatial bounding boxes
-        imageWidth: Int, // Captured image pixel width
-        imageHeight: Int // Captured image pixel height
-    ): List<OcrBlockData> { // Return reconstructed format-accurate blocks
-        val paragraphs = fusedText.split("\n\n").filter { it.isNotBlank() } // Split text into distinct paragraphs
-        if (paragraphs.isEmpty()) return sourceBlocks // Retain source blocks if text contains no paragraphs
-// Blank comment line
-        val safeW = imageWidth.coerceAtLeast(1) // Positive pixel width
-        val safeH = imageHeight.coerceAtLeast(1) // Positive pixel height
-        val resultBlocks = mutableListOf<OcrBlockData>() // Accumulate format-accurate blocks
-// Blank comment line
-        for ((pIdx, paragraph) in paragraphs.withIndex()) { // Walk each paragraph
-            val matchingSourceBlock = sourceBlocks.getOrNull(pIdx) // Match corresponding spatial block by index
-            val rawLines = paragraph.lines().filter { it.isNotBlank() } // Split paragraph into non-blank lines
-            val ocrLines = mutableListOf<OcrLineData>() // Accumulate line data objects
-// Blank comment line
-            val blockTop = matchingSourceBlock?.boundingBox?.top ?: ((pIdx.toFloat() / paragraphs.size.coerceAtLeast(1)) * safeH).toInt() // Compute block top coordinate
-            val blockBottom = matchingSourceBlock?.boundingBox?.bottom ?: (blockTop + (rawLines.size * 28)).coerceAtMost(safeH) // Compute block bottom coordinate
-            val blockLeft = matchingSourceBlock?.boundingBox?.left ?: (safeW * 0.05f).toInt() // Compute block left coordinate
-            val blockRight = matchingSourceBlock?.boundingBox?.right ?: (safeW * 0.95f).toInt() // Compute block right coordinate
-// Blank comment line
-            val lineHeight = ((blockBottom - blockTop) / rawLines.size.coerceAtLeast(1)).coerceAtLeast(12) // Compute average line height
-// Blank comment line
-            for ((lIdx, lineStr) in rawLines.withIndex()) { // Iterate through each line string
-                val lTop = blockTop + (lIdx * lineHeight) // Compute line top Y
-                val lBottom = (lTop + lineHeight).coerceAtMost(safeH) // Compute line bottom Y
-                val lineRect = Rect(blockLeft, lTop, blockRight, lBottom) // Create line bounding box
-                val isHeading = lineStr.length < 50 && (pIdx == 0 || lineStr.all { it.isUpperCase() || !it.isLetter() }) // Determine heading characteristic
-                ocrLines.add( // Add line data
-                    OcrLineData( // Construct OcrLineData
-                        text = lineStr, // Line text content
-                        boundingBox = lineRect, // Pixel bounding rectangle
-                        isTitleOrHeading = isHeading, // Title or heading flag
-                        endsWithPunctuation = lineStr.endsWith(".") || lineStr.endsWith("?") || lineStr.endsWith("!") // Sentence end flag
-                    ) // End OcrLineData construction
-                ) // End ocrLines.add
-            } // End lines loop
-// Blank comment line
-            val isBlockHeading = ocrLines.any { it.isTitleOrHeading } // Flag entire block as heading if any line is heading
-            val fontSize = if (isBlockHeading) 14 else 11 // Set typographic point size
-            val alignment = matchingSourceBlock?.alignment ?: TextAlignmentType.LEFT // Preserve source alignment or default to LEFT
-// Blank comment line
-            resultBlocks.add( // Append reconstructed format-accurate block
-                OcrBlockData( // Construct OcrBlockData
-                    lines = ocrLines, // Structured line list
-                    boundingBox = Rect(blockLeft, blockTop, blockRight, blockBottom), // Block bounding box
-                    alignment = alignment, // Block horizontal alignment
-                    isHeading = isBlockHeading, // Heading flag
-                    fontSizePt = fontSize, // Typographic font point size
-                    relativeTopPercent = blockTop.toFloat() / safeH, // Normalized top percentage
-                    relativeLeftPercent = blockLeft.toFloat() / safeW, // Normalized left percentage
-                    relativeWidthPercent = (blockRight - blockLeft).toFloat() / safeW // Normalized width percentage
-                ) // End OcrBlockData construction
-            ) // End resultBlocks.add
-        } // End paragraphs loop
-// Blank comment line
-        return resultBlocks // Return format-accurate spatial blocks
-    } // Close buildFormatAccurateBlocksFromFusedText helper
-// Blank comment line
-    override fun close() { // Release native GPU/CPU inference session resources deterministically
-        isExternalFormatReady = false // Clear ONNX readiness flag upon close
-        try { // Guard native close call against exceptions
-            llmInference?.close() // Free native MediaPipe/LiteRT C++ memory allocations
-            llmInference = null // Clear Kotlin reference to native engine
-        } catch (e: Exception) { // Catch any native teardown error safely
-            e.printStackTrace() // Log teardown warning without crashing
-        } // End close try-catch
-    } // Close close method
+
+    private val imageProcessor = ImageProcessor() // Reusable helper for VLM crop shadow-flattening & padding
+    private var liteRtEngine: Engine? = null // Active Google LiteRT-LM multimodal engine (.litertlm)
+    private var llmInference: LlmInference? = null // Legacy MediaPipe GenAI session handle (<2 GB .task)
+    private var hasVisionCapability: Boolean = false // True when active backend accepts multimodal image crops
+    private val inferenceMutex = Mutex() // Serialize native engine access safely across coroutines
+    var activeBackend: String = "Initializing" // Human-readable hardware backend status string
+        private set
+
+    init {
+        initEngine()
+    }
+
+    private fun initEngine() { // Inspect binary header once and initialize LiteRT-LM or legacy MediaPipe backend
+        val fileLength = if (modelFile.exists()) modelFile.length() else 0L
+        if (fileLength < 1000L) {
+            activeBackend = "File Not Found or Incomplete"
+            return
+        }
+
+        val header = ByteArray(8)
+        val bytesRead = try {
+            modelFile.inputStream().use { stream -> stream.read(header) }
+        } catch (_: Exception) {
+            -1
+        }
+
+        val isLitertLm = bytesRead >= 8 &&
+            header[0] == 'L'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'T'.code.toByte() && header[3] == 'E'.code.toByte() &&
+            header[4] == 'R'.code.toByte() && header[5] == 'T'.code.toByte() &&
+            header[6] == 'L'.code.toByte() && header[7] == 'M'.code.toByte()
+
+        val isTaskZip = bytesRead >= 4 &&
+            header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+            header[2] == 0x03.toByte() && header[3] == 0x04.toByte() &&
+            fileLength < 2_147_483_648L
+
+        if (!isLitertLm && !isTaskZip) {
+            activeBackend = "Unsupported Format (Requires .litertlm or <2 GB .task)"
+            return
+        }
+
+        if (isLitertLm) {
+            initLiteRtLmEngine()
+            return
+        }
+
+        initLegacyMediaPipeTaskEngine()
+    } // Close initEngine
+
+    private fun resolveLiteRtCacheDir(): String { // Guard against XNNPACK disk-cache ENOSPC SIGABRT on low-storage devices
+        val cacheDirFile = context.cacheDir
+        val requiredFreeBytes = max(modelFile.length() + 1_073_741_824L, 2_147_483_648L) // Model size + 1 GiB safety margin
+        val hasExistingCache = cacheDirFile.listFiles()?.any { file ->
+            file.name.startsWith(modelFile.name) && file.name.endsWith(".xnnpack_cache") && file.length() > 100_000_000L
+        } == true
+        val usableBytes = try {
+            cacheDirFile.usableSpace
+        } catch (_: Exception) {
+            0L
+        }
+        return if (hasExistingCache || usableBytes >= requiredFreeBytes) {
+            cacheDirFile.absolutePath
+        } else {
+            // Reclaim any partial stale XNNPACK cache files and run in-memory without writing multi-GB cache to disk
+            cacheDirFile.listFiles()?.forEach { file ->
+                if (file.name.endsWith(".xnnpack_cache")) {
+                    file.delete()
+                }
+            }
+            Log.i(
+                TAG,
+                "LiteRT-LM low free storage (${usableBytes / (1024 * 1024)} MB free < " +
+                    "${requiredFreeBytes / (1024 * 1024)} MB required); using cacheDir=\":nocache\""
+            )
+            ":nocache"
+        }
+    } // Close resolveLiteRtCacheDir
+
+    private fun checkRamHeadroomForLiteRt(cachePath: String): String? { // Prevent Android lmkd SIGKILL on low-RAM devices
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val noDiskCache = cachePath == ":nocache"
+        // Compact (<2 GB) LiteRT-LM VLMs measured on Galaxy S26 / Pixel devices:
+        // e.g. Qwen2-VL 2B (1.78 GB) peaks at 0.77 GB GPU / 1.97 GB CPU; InternVL3.5 1B (820 MB) peaks ~1.2 GB.
+        val estimatedPeakRss = (modelFile.length() * if (noDiskCache) 1.55 else 1.20).toLong()
+        val requiredTotalRam = estimatedPeakRss + 1_932_735_283L // +1.8 GiB Android OS + lmkd reserve
+        val requiredAvailRam = estimatedPeakRss + 536_870_912L // +512 MiB live allocation margin
+        if (memInfo.totalMem < requiredTotalRam || memInfo.availMem < requiredAvailRam) {
+            val totalGb = String.format(Locale.US, "%.1f", memInfo.totalMem / 1_073_741_824.0)
+            val availGb = String.format(Locale.US, "%.1f", memInfo.availMem / 1_073_741_824.0)
+            val neededGb = String.format(Locale.US, "%.1f", requiredTotalRam / 1_073_741_824.0)
+            val hint = "try InternVL3.5 1B (782 MB) or close background apps"
+            Log.w(
+                TAG,
+                "Skipping ${modelType.displayName} LiteRT-LM init to avoid lmkd OOM: " +
+                    "total=${totalGb}GiB avail=${availGb}GiB need>=${neededGb}GiB (cachePath=$cachePath)"
+            )
+            return "Needs ≥${neededGb} GB RAM (${totalGb} GB device, ${availGb} GB free) — $hint"
+        }
+        return null
+    } // Close checkRamHeadroomForLiteRt
+
+    private fun initLiteRtLmEngine() { // Initialize official Google LiteRT-LM multimodal Engine (.litertlm)
+        val cachePath = resolveLiteRtCacheDir()
+        val ramError = checkRamHeadroomForLiteRt(cachePath)
+        if (ramError != null) {
+            liteRtEngine = null
+            hasVisionCapability = false
+            activeBackend = ramError
+            return
+        }
+
+        val maxTokens = modelType.recommendedMaxTokens
+
+        if (!IS_EMULATOR) { // Try GPU acceleration first on physical ARM64 Android devices
+            // Models like InternVL3.5 have vision ops (BROADCAST_TO/GATHER_ND) that must run on CPU vision backend
+            if (!modelType.preferCpuVisionBackend) {
+                try {
+                    val gpuConfig = EngineConfig(
+                        modelPath = modelFile.absolutePath,
+                        backend = Backend.GPU(),
+                        visionBackend = Backend.GPU(),
+                        maxNumTokens = maxTokens,
+                        maxNumImages = 1,
+                        cacheDir = cachePath
+                    )
+                    val engine = Engine(gpuConfig)
+                    engine.initialize()
+                    liteRtEngine = engine
+                    hasVisionCapability = true
+                    activeBackend = "${modelType.displayName} • LiteRT-LM GPU (Vision)"
+                    Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
+                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "LiteRT-LM GPU vision init failed; retrying GPU text + CPU vision: ${e.message}")
+                }
+            }
+
+            try {
+                val mixedConfig = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = Backend.GPU(),
+                    visionBackend = Backend.CPU(),
+                    maxNumTokens = maxTokens,
+                    maxNumImages = 1,
+                    cacheDir = cachePath
+                )
+                val engine = Engine(mixedConfig)
+                engine.initialize()
+                liteRtEngine = engine
+                hasVisionCapability = true
+                activeBackend = "${modelType.displayName} • LiteRT-LM GPU/CPU (Vision)"
+                Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
+                return
+            } catch (e2: Exception) {
+                Log.w(TAG, "LiteRT-LM mixed backend failed; falling back to XNNPACK CPU: ${e2.message}")
+            }
+        }
+
+        try { // Universal XNNPACK CPU multimodal fallback (works on all ARM64 devices and x86_64 emulators)
+            val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val cpuConfig = EngineConfig(
+                modelPath = modelFile.absolutePath,
+                backend = Backend.CPU(threadCount = cpuThreads),
+                visionBackend = Backend.CPU(threadCount = cpuThreads),
+                maxNumTokens = maxTokens,
+                maxNumImages = 1,
+                cacheDir = cachePath
+            )
+            val engine = Engine(cpuConfig)
+            engine.initialize()
+            liteRtEngine = engine
+            hasVisionCapability = true
+            activeBackend = "${modelType.displayName} • LiteRT-LM CPU (Vision)"
+            Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
+        } catch (cpuEx: Exception) {
+            Log.e(TAG, "LiteRT-LM CPU init failed", cpuEx)
+            liteRtEngine = null
+            hasVisionCapability = false
+            val cleanErr = cpuEx.localizedMessage?.lines()?.firstOrNull()?.trim() ?: "LiteRT-LM initialization failed"
+            activeBackend = "Engine Error: $cleanErr"
+        }
+    } // Close initLiteRtLmEngine
+
+    private fun initLegacyMediaPipeTaskEngine() { // Fallback loader for <2 GB .task bundles
+        if (!IS_EMULATOR) {
+            try {
+                val gpuOptions = LlmInference.LlmInferenceOptions.builder()
+                    .setModelPath(modelFile.absolutePath)
+                    .setPreferredBackend(LlmInference.Backend.GPU)
+                    .setMaxTokens(2048)
+                    .build()
+                llmInference = LlmInference.createFromOptions(context, gpuOptions)
+                hasVisionCapability = false
+                activeBackend = "${modelType.displayName} • MediaPipe GPU (.task)"
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaPipe GPU .task init failed: ${e.message}")
+            }
+        }
+
+        try {
+            val cpuOptions = LlmInference.LlmInferenceOptions.builder()
+                .setModelPath(modelFile.absolutePath)
+                .setPreferredBackend(LlmInference.Backend.CPU)
+                .setMaxTokens(2048)
+                .build()
+            llmInference = LlmInference.createFromOptions(context, cpuOptions)
+            hasVisionCapability = false
+            activeBackend = "${modelType.displayName} • MediaPipe CPU (.task)"
+        } catch (cpuException: Exception) {
+            cpuException.printStackTrace()
+            llmInference = null
+            hasVisionCapability = false
+            val cleanError = cpuException.localizedMessage
+                ?.replace("%s", "")
+                ?.replace("UNKNOWN:", "")
+                ?.lines()?.firstOrNull()
+                ?.trim() ?: "Engine initialization failed"
+            activeBackend = "Engine Error: $cleanError"
+        }
+    } // Close initLegacyMediaPipeTaskEngine
+
+    /** True when either the LiteRT-LM multimodal engine or legacy MediaPipe engine is actively loaded. */
+    val isReady: Boolean
+        get() = liteRtEngine != null || llmInference != null
+
+    /** True when the active on-device Gemma engine can directly inspect cropped document images. */
+    val isVisionReady: Boolean
+        get() = liteRtEngine != null && hasVisionCapability
+
+    /**
+     * Executes serialized on-device text generation (supports both LiteRT-LM and legacy MediaPipe).
+     */
+    suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) {
+        inferenceMutex.withLock {
+            val rtEngine = liteRtEngine
+            if (rtEngine != null) {
+                return@withLock try {
+                    val convConfig = ConversationConfig(
+                        systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
+                        samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.0),
+                        maxOutputToken = 512,
+                        thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                    )
+                    rtEngine.createConversation(convConfig).use { conv ->
+                        val reply = conv.sendMessage(prompt)
+                        reply.contents.contents
+                            .filterIsInstance<Content.Text>()
+                            .joinToString("") { it.text }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "LiteRT-LM text generation failed: ${e.message}")
+                    ""
+                }
+            }
+
+            val mpEngine = llmInference
+            if (mpEngine != null) {
+                return@withLock try {
+                    mpEngine.generateResponse(prompt)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    ""
+                }
+            }
+            ""
+        }
+    } // Close generate
+
+    /**
+     * Executes genuine multimodal Vision-to-Text OCR on a cropped low-confidence line or multi-line
+     * strip using on-device Gemma 4 / Gemma 3n via Google LiteRT-LM.
+     *
+     * @param cropBitmap Tight cropped region from the high-resolution document image.
+     * @param ocrHint Optional moderate-confidence draft from fast OCR (null for messy handwriting).
+     * @param detectedLang Detected document language hint (Hindi / Marathi / English / Unknown).
+     * @param expectedLineCount Number of source text lines grouped inside this strip.
+     * @return Validated verbatim transcription, or `null` if vision is unavailable or output was rejected.
+     */
+    suspend fun transcribeImageCrop( // Real multimodal Gemma Vision OCR on a cropped strip
+        cropBitmap: Bitmap,
+        ocrHint: String? = null,
+        detectedLang: DetectedLanguage = DetectedLanguage.HINDI,
+        expectedLineCount: Int = 1
+    ): String? = withContext(Dispatchers.Default) {
+        val rtEngine = liteRtEngine
+        if (rtEngine == null || !hasVisionCapability || cropBitmap.isRecycled) return@withContext null
+
+        val preparedCrop = try {
+            imageProcessor.prepareCropForVlm(cropBitmap) // Local shadow flatten + upscale tiny glyphs + 12px white border
+        } catch (_: Exception) {
+            cropBitmap
+        }
+
+        val pngBytes = try {
+            ByteArrayOutputStream(32_768).use { bos ->
+                preparedCrop.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                bos.toByteArray()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to PNG-encode crop for Gemma Vision: ${e.message}")
+            return@withContext null
+        } finally {
+            if (preparedCrop !== cropBitmap && !preparedCrop.isRecycled) {
+                preparedCrop.recycle()
+            }
+        }
+
+        val langLabel = when (detectedLang) {
+            DetectedLanguage.MARATHI -> "Marathi (Devanagari script)"
+            DetectedLanguage.HINDI -> "Hindi (Devanagari script)"
+            DetectedLanguage.ENGLISH -> "English and/or Hindi (Devanagari)"
+            else -> "Devanagari (Hindi/Marathi) and any English/numerals shown"
+        }
+
+        val prompt = buildString {
+            append("Transcribe all printed and handwritten text in this cropped document image verbatim, line by line, in ")
+            append(langLabel)
+            append(". Keep exact Devanagari matras, half-letters, numbers, and punctuation. ")
+            append("Do NOT translate, explain, or add extra words. Output ONLY the exact transcribed text.")
+            if (!ocrHint.isNullOrBlank()) {
+                append("\nRough OCR draft (trust the image pixels wherever the draft is wrong):\n")
+                append(ocrHint)
+            }
+        }
+
+        val maxOutTokens = (expectedLineCount * 64).coerceIn(96, 384)
+
+        inferenceMutex.withLock {
+            try {
+                val convConfig = ConversationConfig(
+                    systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
+                    samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.0),
+                    maxOutputToken = maxOutTokens,
+                    thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                )
+                val rawReply = rtEngine.createConversation(convConfig).use { conv ->
+                    val multimodalContents = Contents.of(
+                        Content.ImageBytes(pngBytes),
+                        Content.Text(prompt)
+                    )
+                    val message = conv.sendMessage(multimodalContents)
+                    message.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .joinToString("") { it.text }
+                }
+                CropEscalationPlanner.sanitizeAndValidateVlmOutput(rawReply, expectedLineCount)
+            } catch (e: Exception) {
+                Log.w(TAG, "${modelType.displayName} Vision crop inference failed: ${e.message}")
+                null
+            }
+        }
+    } // Close transcribeImageCrop
+
+    fun sanitizeAiOutput(rawResponse: String?): String = Companion.sanitizeAiOutput(rawResponse)
+    fun isAiOcrCompatibleScript(detectedLang: String?): Boolean = Companion.isAiOcrCompatibleScript(detectedLang)
+    fun isNonCompatibleScript(detectedLang: String?): Boolean = Companion.isNonCompatibleScript(detectedLang)
+
+    /**
+     * Structure-Preserving On-Device Hybrid OCR Pipeline (Zero PaddleOCR, Zero Cloud):
+     * 1. Keeps Google ML Kit's native [OcrBlockData] paragraph blocks, alignment, justification,
+     *    headings, and calibrated typography intact (zero text-box fragmentation).
+     * 2. Identifies low-confidence / malformed-Devanagari / cursive-handwritten line crops via
+     *    [CropEscalationPlanner] and groups adjacent weak lines into 1..5 line strips.
+     * 3. Sends ONLY those cropped strips to the active <2 GB LiteRT-LM Vision model
+     *    (Qwen2-VL 2B, InternVL3.5 2B / 1B, or Apple FastVLM 0.5B).
+     * 4. Patches validated transcriptions IN-PLACE inside ML Kit's original blocks via
+     *    [patchEscalatedLinesInPlace] with confidence-gated [IndicOrthographicCorrector] polish.
+     */
+    suspend fun processTwoStageHybridOcr(
+        bitmap: Bitmap,
+        mlKitResult: OcrResult,
+        detectedLang: DetectedLanguage = DetectedLanguage.UNKNOWN,
+        pageIndex: Int = 1
+    ): OcrResult = withContext(Dispatchers.Default) {
+        val startMs = System.currentTimeMillis()
+        val imgW = bitmap.width.coerceAtLeast(1)
+        val imgH = bitmap.height.coerceAtLeast(1)
+
+        // Coordinate scale factor from Stage 1 preprocessed image space back into source bitmap space
+        val srcW = if (mlKitResult.imageWidth > 0) mlKitResult.imageWidth else imgW
+        val srcH = if (mlKitResult.imageHeight > 0) mlKitResult.imageHeight else imgH
+        val scaleX = imgW.toFloat() / srcW.toFloat()
+        val scaleY = imgH.toFloat() / srcH.toFloat()
+
+        // 1. Collect ML Kit line candidates linked to their exact (blockIndex, lineIndex) slots
+        val candidates = ArrayList<OcrLineCandidate>()
+        for ((bIdx, block) in mlKitResult.blocks.withIndex()) {
+            for ((lIdx, line) in block.lines.withIndex()) {
+                val rect = line.boundingBox ?: block.boundingBox ?: continue
+                val bounds = BoxBounds(
+                    left = (rect.left * scaleX).roundToInt().coerceIn(0, imgW - 1),
+                    top = (rect.top * scaleY).roundToInt().coerceIn(0, imgH - 1),
+                    right = (rect.right * scaleX).roundToInt().coerceIn(1, imgW),
+                    bottom = (rect.bottom * scaleY).roundToInt().coerceIn(1, imgH)
+                )
+                candidates.add(
+                    OcrLineCandidate(
+                        text = line.text.trim(),
+                        confidence = line.confidence,
+                        bounds = bounds,
+                        engineSource = line.engineSource,
+                        isHeading = line.isTitleOrHeading || block.isHeading,
+                        blockIndex = bIdx,
+                        lineIndex = lIdx
+                    )
+                )
+            }
+        }
+
+        val baseTrace = mlKitResult.trace ?: OcrPipelineTrace(
+            mlKitLineCount = candidates.size,
+            meanConfidence = if (candidates.isNotEmpty()) candidates.map { it.confidence }.average().toFloat() else 0f
+        )
+
+        if (candidates.isEmpty()) {
+            val rawText = mlKitResult.fullText?.trim()
+            if (rawText.isNullOrBlank()) return@withContext mlKitResult
+            return@withContext OcrResult(
+                fullText = IndicOrthographicCorrector.correctText(rawText),
+                blocks = mlKitResult.blocks,
+                imageWidth = srcW,
+                imageHeight = srcH,
+                trace = baseTrace
+            )
+        }
+
+        // 2. Stage 2: Compact (<2 GB) LiteRT-LM Vision escalation on low-confidence crops
+        val mutableCandidates = candidates.toMutableList()
+        var regionsAttempted = 0
+        var regionsAccepted = 0
+
+        if (isVisionReady && isAiOcrCompatibleScript(detectedLang.displayName)) {
+            val strips = CropEscalationPlanner.planStrips(mutableCandidates, imgW, imgH)
+            Log.i(TAG, "Stage 2 (${modelType.displayName} Vision): planned ${strips.size} crop strip(s) from ${mutableCandidates.size} ML Kit lines")
+            for ((stripIdx, strip) in strips.withIndex()) {
+                val b = strip.cropBounds
+                if (b.width < 16 || b.height < 12) continue
+                val cropBmp = try {
+                    Bitmap.createBitmap(bitmap, b.left, b.top, b.width, b.height)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+
+                regionsAttempted++
+                val t0 = System.currentTimeMillis()
+                val vlmText = try {
+                    transcribeImageCrop(
+                        cropBitmap = cropBmp,
+                        ocrHint = strip.draftHint,
+                        detectedLang = detectedLang,
+                        expectedLineCount = strip.lineIndices.size
+                    )
+                } finally {
+                    if (!cropBmp.isRecycled) cropBmp.recycle()
+                }
+                val elapsedMs = System.currentTimeMillis() - t0
+
+                val accepted = !vlmText.isNullOrBlank() &&
+                    vlmText.lines().any { it.trim().isNotEmpty() }
+                Log.i(
+                    TAG,
+                    "Stage 2 strip ${stripIdx + 1}/${strips.size}: lines=${strip.lineIndices.size}, " +
+                        "crop=${b.width}x${b.height}, meanConf=${String.format(Locale.US, "%.2f", strip.meanConfidence)}, " +
+                        "accepted=$accepted, chars=${vlmText?.length ?: 0}, ms=$elapsedMs"
+                )
+                if (accepted) {
+                    val vlmLines = vlmText!!.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    if (vlmLines.isNotEmpty()) {
+                        regionsAccepted++
+                        applyVlmLinesToStrip(mutableCandidates, strip.lineIndices, vlmLines)
+                    }
+                }
+            }
+        }
+
+        // 3. Patch ONLY accepted VLM lines IN-PLACE inside ML Kit's original blocks (zero text-box fragmentation!)
+        val finalBlocks = if (regionsAccepted > 0) {
+            patchEscalatedLinesInPlace(mlKitResult.blocks, mutableCandidates)
+        } else {
+            mlKitResult.blocks
+        }
+        val fullText = if (regionsAccepted > 0) {
+            finalBlocks
+                .map { block -> block.lines.joinToString("\n") { it.text } }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+                .ifBlank { mlKitResult.fullText ?: "" }
+        } else {
+            mlKitResult.fullText ?: ""
+        }
+
+        val finalMeanConf = if (mutableCandidates.isNotEmpty()) {
+            mutableCandidates.map { it.confidence }.average().toFloat()
+        } else {
+            baseTrace.meanConfidence
+        }
+        val finalTrace = baseTrace.copy(
+            vlmRegionsAttempted = regionsAttempted,
+            vlmRegionsAccepted = regionsAccepted,
+            meanConfidence = finalMeanConf
+        )
+        val elapsed = System.currentTimeMillis() - startMs
+        Log.i(
+            TAG,
+            "Page $pageIndex Hybrid OCR (${elapsed}ms): MLKit=${finalTrace.mlKitLineCount}, " +
+                "VlmStrips(${modelType.displayName})=${finalTrace.vlmRegionsAccepted}/${finalTrace.vlmRegionsAttempted}, " +
+                "meanConf=${String.format(Locale.US, "%.2f", finalTrace.meanConfidence)}"
+        )
+
+        OcrResult(
+            fullText = fullText.ifBlank { null },
+            blocks = finalBlocks,
+            imageWidth = srcW,
+            imageHeight = srcH,
+            trace = finalTrace
+        )
+    } // Close processTwoStageHybridOcr
+
+    /**
+     * Maps the VLM's transcribed lines back onto the strip's constituent line slots while preserving
+     * bounding box geometry and parent ML Kit block indices.
+     */
+    private fun applyVlmLinesToStrip(
+        lines: MutableList<OcrLineCandidate>,
+        slotIndices: List<Int>,
+        vlmLines: List<String>
+    ) {
+        if (slotIndices.isEmpty() || vlmLines.isEmpty()) return
+        val vlmConf = 0.93f
+
+        if (vlmLines.size == slotIndices.size) {
+            for (k in slotIndices.indices) {
+                val idx = slotIndices[k]
+                val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
+                lines[idx] = lines[idx].copy(
+                    text = polished,
+                    confidence = vlmConf,
+                    engineSource = OcrEngineSource.VLM_VISION
+                )
+            }
+            return
+        }
+
+        if (vlmLines.size < slotIndices.size) {
+            for (k in slotIndices.indices) {
+                val idx = slotIndices[k]
+                if (k < vlmLines.size) {
+                    val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
+                    lines[idx] = lines[idx].copy(
+                        text = polished,
+                        confidence = vlmConf,
+                        engineSource = OcrEngineSource.VLM_VISION
+                    )
+                } else {
+                    lines[idx] = lines[idx].copy(
+                        text = "",
+                        confidence = vlmConf,
+                        engineSource = OcrEngineSource.VLM_VISION
+                    )
+                }
+            }
+            return
+        }
+
+        for (k in 0 until slotIndices.size - 1) {
+            val idx = slotIndices[k]
+            val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
+            lines[idx] = lines[idx].copy(
+                text = polished,
+                confidence = vlmConf,
+                engineSource = OcrEngineSource.VLM_VISION
+            )
+        }
+        val lastIdx = slotIndices.last()
+        val tailJoined = vlmLines.subList(slotIndices.size - 1, vlmLines.size).joinToString("\n")
+        lines[lastIdx] = lines[lastIdx].copy(
+            text = IndicOrthographicCorrector.correctText(tailJoined, vlmConf),
+            confidence = vlmConf,
+            engineSource = OcrEngineSource.VLM_VISION
+        )
+    } // Close applyVlmLinesToStrip
+
+    fun buildFormatAccurateBlocks(
+        fusedText: String,
+        sourceBlocks: List<OcrBlockData>,
+        imageWidth: Int,
+        imageHeight: Int
+    ): List<OcrBlockData> {
+        return buildFormatAccurateBlocksFromFusedText(fusedText, sourceBlocks, imageWidth, imageHeight)
+    }
+
+    /**
+     * Text-based PDF format reconstruction using on-device Gemma when only extracted text is available.
+     */
+    suspend fun processPdfMlKitOutputToFormatAccurate(
+        mlKitResult: OcrResult,
+        pageIndex: Int,
+        pageWidth: Int,
+        pageHeight: Int
+    ): OcrResult = withContext(Dispatchers.Default) {
+        val rawText = mlKitResult.fullText ?: return@withContext mlKitResult
+        val prompt = "Clean up obvious OCR spacing and Devanagari spelling errors in this scanned page " +
+            "without changing meaning or translating. Output ONLY the corrected text:\n$rawText"
+
+        val reconstructedText = try {
+            val response = generate(prompt).trim()
+            val cleaned = sanitizeAiOutput(response)
+            if (cleaned.isNotBlank()) cleaned else rawText
+        } catch (e: Exception) {
+            e.printStackTrace()
+            rawText
+        }
+
+        val structuredBlocks = if (reconstructedText == rawText && mlKitResult.blocks.isNotEmpty()) {
+            mlKitResult.blocks
+        } else {
+            buildFormatAccurateBlocksFromFusedText(
+                fusedText = reconstructedText,
+                sourceBlocks = mlKitResult.blocks,
+                imageWidth = pageWidth,
+                imageHeight = pageHeight
+            )
+        }
+
+        OcrResult(fullText = reconstructedText, blocks = structuredBlocks, imageWidth = pageWidth, imageHeight = pageHeight)
+    } // Close processPdfMlKitOutputToFormatAccurate
+
+    /**
+     * Text refinement method using on-device Gemma for English and Devanagari text.
+     * Non-compatible Indic scripts are preserved untouched from Google ML Kit.
+     */
+    suspend fun extractAndRefineText(rawCandidate: String, detectedLang: String?): String {
+        if (!isAiOcrCompatibleScript(detectedLang)) return rawCandidate
+
+        val prompt = "Fix obvious OCR character and matra errors in this Devanagari/English scanned text. " +
+            "Do NOT translate or add commentary. Output ONLY the corrected text:\n$rawCandidate"
+
+        return try {
+            val response = generate(prompt).trim()
+            val cleaned = sanitizeAiOutput(response)
+            val candidateOutput = if (cleaned.isNotBlank()) cleaned else rawCandidate
+            IndicOrthographicCorrector.correctText(candidateOutput)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            rawCandidate
+        }
+    } // Close extractAndRefineText
+
+    private fun buildFormatAccurateBlocksFromFusedText(
+        fusedText: String,
+        sourceBlocks: List<OcrBlockData>,
+        imageWidth: Int,
+        imageHeight: Int
+    ): List<OcrBlockData> {
+        val paragraphs = fusedText.split("\n\n").filter { it.isNotBlank() }
+        if (paragraphs.isEmpty()) return sourceBlocks
+
+        val safeW = imageWidth.coerceAtLeast(1)
+        val safeH = imageHeight.coerceAtLeast(1)
+        val resultBlocks = mutableListOf<OcrBlockData>()
+
+        for ((pIdx, paragraph) in paragraphs.withIndex()) {
+            val matchingSourceBlock = sourceBlocks.getOrNull(pIdx)
+            val rawLines = paragraph.lines().filter { it.isNotBlank() }
+            val ocrLines = mutableListOf<OcrLineData>()
+
+            val blockTop = matchingSourceBlock?.boundingBox?.top ?: ((pIdx.toFloat() / paragraphs.size.coerceAtLeast(1)) * safeH).toInt()
+            val blockBottom = matchingSourceBlock?.boundingBox?.bottom ?: (blockTop + (rawLines.size * 28)).coerceAtMost(safeH)
+            val blockLeft = matchingSourceBlock?.boundingBox?.left ?: (safeW * 0.05f).toInt()
+            val blockRight = matchingSourceBlock?.boundingBox?.right ?: (safeW * 0.95f).toInt()
+            val lineHeight = ((blockBottom - blockTop) / rawLines.size.coerceAtLeast(1)).coerceAtLeast(12)
+
+            for ((lIdx, lineStr) in rawLines.withIndex()) {
+                val lTop = blockTop + (lIdx * lineHeight)
+                val lBottom = (lTop + lineHeight).coerceAtMost(safeH)
+                val lineRect = Rect(blockLeft, lTop, blockRight, lBottom)
+                val isHeading = lineStr.length < 50 && (pIdx == 0 || lineStr.all { it.isUpperCase() || !it.isLetter() })
+                ocrLines.add(
+                    OcrLineData(
+                        text = lineStr,
+                        boundingBox = lineRect,
+                        isTitleOrHeading = isHeading,
+                        endsWithPunctuation = lineStr.endsWith(".") || lineStr.endsWith("?") || lineStr.endsWith("!") || lineStr.endsWith("।")
+                    )
+                )
+            }
+
+            val isBlockHeading = ocrLines.any { it.isTitleOrHeading }
+            val fontSize = if (isBlockHeading) 14 else 11
+            val alignment = matchingSourceBlock?.alignment ?: TextAlignmentType.LEFT
+
+            resultBlocks.add(
+                OcrBlockData(
+                    lines = ocrLines,
+                    boundingBox = Rect(blockLeft, blockTop, blockRight, blockBottom),
+                    alignment = alignment,
+                    isHeading = isBlockHeading,
+                    fontSizePt = fontSize,
+                    relativeTopPercent = blockTop.toFloat() / safeH,
+                    relativeLeftPercent = blockLeft.toFloat() / safeW,
+                    relativeWidthPercent = (blockRight - blockLeft).toFloat() / safeW
+                )
+            )
+        }
+
+        return resultBlocks
+    } // Close buildFormatAccurateBlocksFromFusedText
+
+    override fun close() { // Release LiteRT-LM and legacy MediaPipe native memory deterministically
+        hasVisionCapability = false
+        try {
+            liteRtEngine?.close()
+            liteRtEngine = null
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        try {
+            llmInference?.close()
+            llmInference = null
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    } // Close close()
 } // Close AiInferenceService class

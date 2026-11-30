@@ -15,6 +15,13 @@ android { // Configure Android build settings for the ScanOCR module
         versionName = "1.0" // Set user-visible semantic version string
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" // Configure JUnit4 runner for instrumented device tests
+
+        val targetAbiProp = providers.gradleProperty("scanocr.targetAbi").orNull // Optional single-ABI filter for fast device/emulator builds
+        if (!targetAbiProp.isNullOrBlank()) {
+            ndk {
+                abiFilters += targetAbiProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            }
+        }
     } // End of defaultConfig block
 
     buildTypes { // Configure build variant types (debug and release)
@@ -104,8 +111,9 @@ dependencies { // Declare compile, runtime, and test library dependencies
 
     implementation("org.opencv:opencv:4.12.0") // Official OpenCV 4.12.0 native C++ computer vision library with 16 KB ELF alignment
 
-    implementation("com.google.mediapipe:tasks-genai:0.10.35") // Google LiteRT / MediaPipe GenAI runtime for local VLM/LLM inference
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0") // Microsoft ONNX Runtime Mobile with 16 KB ELF alignment for Android 15+
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1") // Google LiteRT-LM on-device multimodal runtime for <2 GB VLMs (Qwen2-VL, InternVL3.5, FastVLM)
+    implementation("com.google.mediapipe:tasks-genai:0.10.35") // Legacy MediaPipe GenAI runtime for multimodal .task bundles (<2 GB)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0") // Microsoft ONNX Runtime Mobile with 16 KB ELF alignment for optional ONNX layout models
     implementation("com.squareup.okhttp3:okhttp:4.12.0") // OkHttp HTTP client for Ollama Mobile local inference endpoint communications
 
     testImplementation(libs.junit) // JUnit 4 framework for local JVM unit tests

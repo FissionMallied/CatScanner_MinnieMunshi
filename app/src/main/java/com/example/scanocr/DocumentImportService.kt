@@ -51,7 +51,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
 
     private val ocrService by lazy { // Lazily create OcrService only when an import workflow actually runs OCR
         ocrInitialized = true // Flag OcrService as initialized so close() releases native ML Kit recognizers
-        OcrService() // Instantiate ML Kit OcrService
+        OcrService(context.applicationContext) // Instantiate on-device Google ML Kit OcrService
     } // End lazy ocrService delegate
 
     /**
@@ -235,8 +235,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                 onProgress?.invoke(i + 1, total) // Notify UI observer of 1-based page import progress
                 val page = renderer.openPage(i) // Open PDF page at index i in native PdfRenderer
                 val bitmap = try { // Ensure PdfRenderer.Page is always closed even if bitmap creation or rendering throws
-                    val width = (page.width * 2).coerceAtLeast(1) // Compute crisp 2x pixel width for high-accuracy OCR
-                    val height = (page.height * 2).coerceAtLeast(1) // Compute crisp 2x pixel height for high-accuracy OCR
+                    val (width, height) = com.example.scanocr.ocr.PdfRenderSizer.computeOcrRenderSize(page.width, page.height) // Compute ~300 DPI OCR-grade dimensions (prevents tiny 576x864 renders on phone-scanned PDFs)
                     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate ARGB_8888 bitmap for the rendered page
                     val canvas = Canvas(bmp) // Attach Canvas to pre-fill opaque white paper background
                     canvas.drawColor(Color.WHITE) // Fill bitmap with solid white so transparent PDFs render cleanly
@@ -322,15 +321,22 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                                 } catch (_: Exception) { // Handle low-memory condition gracefully
                                     bmp // Reuse decoded bitmap reference
                                 } // End safe bitmap copy
-                                val (ocrResult, detectedLang) = ocrService.recognizeTextDetailedAuto(bmp) // Run dual-script OCR and language detection on picture
+                                val (ocrResult, detectedLang) = ocrService.recognizeTextDetailedAuto(bmp) // Run dual-script Google ML Kit OCR preserving native paragraph layout
+                                val aiManager = AiModelManager.getInstance(context)
+                                val useAiMode = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady
+                                val finalDocxImgOcr = if (useAiMode) {
+                                    aiManager.inferenceService?.processTwoStageHybridOcr(bmp, ocrResult, detectedLang, startingPageNumber + pages.size) ?: ocrResult
+                                } else {
+                                    ocrResult
+                                }
                                 pages.add( // Append extracted image page to results
                                     ScannedPageData( // Construct ScannedPageData for embedded DOCX image
                                         bitmap = bmp, // Store decoded picture bitmap
                                         originalBitmap = origCopy, // Store unfiltered reference bitmap
                                         imagePath = path, // Store cached .jpg file path
                                         pageNumber = startingPageNumber + pages.size, // Assign sequential 1-based page number
-                                        ocrText = ocrResult.fullText, // Store recognized picture OCR text
-                                        ocrBlocks = ocrResult.blocks, // Store recognized spatial OCR blocks
+                                        ocrText = finalDocxImgOcr.fullText, // Store recognized picture OCR text
+                                        ocrBlocks = finalDocxImgOcr.blocks, // Store recognized spatial OCR blocks
                                         appliedFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Default embedded scan filter badge to MAGIC_COLOR
                                         detectedLanguage = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Store detected language name
                                     ) // End ScannedPageData construction

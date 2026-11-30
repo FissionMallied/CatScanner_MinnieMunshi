@@ -1,4 +1,4 @@
-﻿package com.example.scanocr.ui // Declare UI package for ScanOCR Jetpack Compose dialogs and screens
+package com.example.scanocr.ui // Declare UI package for ScanOCR Jetpack Compose dialogs and screens
 // Blank line
 import android.net.Uri // Represent content URIs returned by the Android system document picker
 import android.widget.Toast // Show brief user feedback notifications after importing local model files
@@ -35,7 +35,7 @@ import java.io.File // Represent local model bundle files discovered on device s
 // Blank line
 /** // Begin Javadoc comment for AiModelSetupDialog
  * AI Model Hub Dialog: // Purpose summary line 1
- * Google PaliGemma 2 (3B) multimodal Vision-Language Model // Model title line
+ * Compact (<2 GB) on-device Vision-Language Models (Qwen2-VL 2B, InternVL3.5 2B / 1B, FastVLM 0.5B) // Model title line
  * for on-device English and Devanagari OCR and layout preservation. // Capability line
  * // Blank comment line
  * Supports one-tap background downloading, runtime status monitoring, and local file importing (.onnx / .litertlm / .task). // Feature list line
@@ -114,7 +114,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                         border = BorderStroke(1.dp, CaramelAccent.copy(alpha = 0.5f)) // Outline badge with semi-transparent caramel border
                     ) { // Begin badge Surface content
                         Text( // Display sparkle icon and AI HUB badge text
-                            text = "âœ¦ AI HUB", // Render AI Hub badge label
+                            text = "✦ AI HUB", // Render AI Hub badge label
                             color = CaramelAccent, // Tint badge text in warm caramel accent
                             fontWeight = FontWeight.Bold, // Use bold font weight for badge emphasis
                             fontSize = 12.sp, // Set compact 12sp badge font size
@@ -130,7 +130,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                             fontSize = 16.sp // Set 16sp heading font size
                         ) // End of dialog title Text
                         Text( // Render hardware acceleration capabilities subtitle
-                            text = "Hardware Accelerated â€¢ LiteRT & GPU / NPU", // Describe local runtime acceleration
+                            text = "Compact <2 GB Vision VLMs (Google LiteRT-LM)", // Describe local runtime acceleration
                             color = CaramelLight, // Tint subtitle with soft light caramel color
                             fontSize = 11.sp // Set 11sp subtitle font size
                         ) // End of subtitle Text
@@ -139,9 +139,9 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
 // Blank line
                 HorizontalDivider(color = DarkBrown600, thickness = 0.8.dp) // Draw subtle divider below header
 // Blank line
-                // Section label introducing Google PaliGemma 2 (3B) on-device AI engine
+                // Section label introducing on-device Gemma multimodal vision models
                 Text( // Render uppercase section header above model list
-                    text = "SELECT ON-DEVICE AI ENGINE", // Display model list section heading
+                    text = "SELECT ON-DEVICE AI ENGINE (<2 GB)", // Display model list section heading
                     color = CaramelLight, // Tint section header in light caramel
                     fontSize = 11.sp, // Set compact 11sp label size
                     fontWeight = FontWeight.Bold, // Emphasize section label with bold weight
@@ -204,7 +204,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                                         horizontalArrangement = Arrangement.spacedBy(6.dp) // Separate name and parameter badge by 6dp
                                     ) { // Begin title and parameter badge Row
                                         Text( // Render human-readable AI model name
-                                            text = modelType.displayName, // Show displayName (e.g., PaddleOCR-VL, Qwen2.5-VL 3B)
+                                            text = modelType.displayName, // Show displayName (e.g., Qwen2-VL 2B, InternVL3.5 2B, Apple FastVLM 0.5B)
                                             color = if (isSelected) WarmOffWhite else WarmMutedWhite, // Brighten text when selected
                                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold, // Bolden active model name
                                             fontSize = 14.sp // Set 14sp model title size
@@ -242,7 +242,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                                             color = if (isSelected) CaramelAccent.copy(alpha = 0.20f) else DarkBrown700 // Subtle background
                                         ) { // Chip surface
                                             Text( // Implementation label
-                                                text = "Runtime: ${modelType.runtimeFramework.displayName}", // Display runtime framework (e.g., Google LiteRT, llama.cpp Mobile, or ONNX Runtime)
+                                                text = modelType.runtimeFramework.displayName, maxLines = 1, softWrap = false, // Keep runtime badge on one line
                                                 color = if (isSelected) CaramelAccent else CaramelLight, // Text color
                                                 fontSize = 9.sp, // 9sp text size
                                                 fontWeight = FontWeight.Bold, // Bold weight
@@ -254,7 +254,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                                             color = DarkBrown700 // Background
                                         ) { // Chip surface
                                             Text( // Format label
-                                                text = "Format: ${modelType.primaryFormat}", // Display file format (e.g., .litertlm, .gguf, .onnx)
+                                                text = modelType.primaryFormat, maxLines = 1, softWrap = false, // Keep format badge on one line
                                                 color = WarmSubtle, // Color
                                                 fontSize = 9.sp, // 9sp text
                                                 fontWeight = FontWeight.Medium, // Medium weight
@@ -275,7 +275,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                                             fontSize = 10.sp // Set 10sp metadata font size
                                         ) // End of model size Text
                                         Text( // Display whether model weights are currently present on local storage
-                                            text = if (isInstalled) "â€¢  Installed" else "â€¢  Not Downloaded", // Show installation state label
+                                            text = if (isInstalled) "•  Installed" else "•  Not Downloaded", // Show installation state label
                                             color = if (isInstalled) Color(0xFF81C784) else Color(0xFFFFB74D), // Color green if installed or amber if missing
                                             fontSize = 10.sp, // Set 10sp status font size
                                             fontWeight = FontWeight.Medium // Use medium weight for status readability
@@ -352,7 +352,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                             fontWeight = FontWeight.SemiBold // Semi-bold weight
                         ) // End of implementation Text
                         Text( // Display pipeline architecture
-                            text = "Architecture: Two-Stage Hybrid Pipeline (Layout + Multi-Script OCR)", // Industry-standard Two-Stage Hybrid Pipeline
+                            text = "Architecture: ML Kit Paragraph Layout + <2 GB Vision Crop Escalation", // Honest hybrid pipeline description
                             color = WarmMutedWhite, // Soft warm white text
                             fontSize = 10.5.sp // 10.5sp font size
                         ) // End of architecture Text
@@ -473,7 +473,7 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                             border = BorderStroke(1.dp, GlassBorderSpecular), // Draw specular glass outline border
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = WarmOffWhite) // Tint label warm off-white
                         ) { // Begin local model button content
-                            Text("Select Local Model (.onnx / .litertlm / .task)", fontSize = 12.sp) // Display supported local formats
+                            Text("Select Local Vision Model (.litertlm / .task)", fontSize = 12.sp) // Display supported local formats
                         } // End of local model OutlinedButton
                     } // End of downloading vs idle action branch
 // Blank line

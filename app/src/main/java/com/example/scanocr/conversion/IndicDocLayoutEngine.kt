@@ -326,18 +326,44 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
             } // End position branch
         } // End blocks loop
 
-        // Detect tables among body blocks: find blocks that share horizontal and vertical alignment lines
+        // Detect tables among body blocks:
+        // 1. Physical ruled tables via OpenCV morphological horizontal/vertical line grid extraction
         val tableBlocks = mutableSetOf<OcrBlockData>() // Track blocks belonging to table grids
-        val detectedTables = detectTablesFromBlocks(bodyBlocks, width, height) // Detect table clusters
+        val ruledGrids = OpenCvTableAndFigureDetector.detectRuledTables(bitmap)
+        val tableRects = mutableListOf<Rect>()
+        for (grid in ruledGrids) {
+            val gridRect = Rect(grid.left, grid.top, grid.right, grid.bottom)
+            val enclosed = bodyBlocks.filter { b ->
+                val r = b.boundingBox ?: return@filter false
+                gridRect.contains(r.centerX(), r.centerY()) ||
+                    (max(gridRect.left, r.left) < min(gridRect.right, r.right) &&
+                        max(gridRect.top, r.top) < min(gridRect.bottom, r.bottom))
+            }
+            if (enclosed.isNotEmpty()) {
+                boxes.add(LayoutBoundingBox(gridRect, LayoutCategory.TABLE, confidence = 0.94f))
+                tableRects.add(gridRect)
+                tableBlocks.addAll(enclosed)
+            }
+        }
+
+        // 2. Borderless multi-column tables from remaining body blocks
+        val nonRuledBody = bodyBlocks.filter { it !in tableBlocks }
+        val detectedTables = detectTablesFromBlocks(nonRuledBody, width, height) // Detect borderless table clusters
         for (tableBox in detectedTables) { // Process each detected table box
             boxes.add(tableBox) // Add table layout box
-            for (b in bodyBlocks) { // Check which blocks fall inside table box
+            tableRects.add(tableBox.rect)
+            for (b in nonRuledBody) { // Check which blocks fall inside table box
                 val r = b.boundingBox ?: continue // Get block rect
                 if (tableBox.rect.contains(r.centerX(), r.centerY())) { // Block center falls inside table
                     tableBlocks.add(b) // Mark as consumed by table
                 } // End contains check
             } // End body blocks loop
         } // End detectedTables loop
+
+        // 3. Detect genuine non-text figures / hand-drawn maps / diagrams (e.g. site maps) via OpenCV
+        val allTextRects = ocrBlocks.mapNotNull { it.boundingBox }
+        val figureBoxes = OpenCvTableAndFigureDetector.detectNonTextFigureRegions(bitmap, allTextRects, tableRects)
+        boxes.addAll(figureBoxes)
 
         // Process remaining non-table body blocks
         for (block in bodyBlocks) { // Iterate non-table body blocks
@@ -365,140 +391,114 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
     } // End detectLayoutHeuristically
 
     /**
-     * Detects table bounding boxes by analyzing horizontal and vertical alignment clusters of OCR blocks.
+     * Detects borderless table bounding boxes by analyzing line-level visual rows and horizontal
+     * X-column clusters across OCR blocks. Working at line granularity catches tables where ML Kit
+     * grouped an entire column into a single vertical OcrBlockData (e.g., index tables).
      */
     private fun detectTablesFromBlocks( // Identify grid-like spatial patterns characteristic of tables
         blocks: List<OcrBlockData>, // Body OCR blocks
         pageWidth: Int, // Page pixel width
         pageHeight: Int // Page pixel height
     ): List<LayoutBoundingBox> { // Return table bounding boxes
-        val tables = mutableListOf<LayoutBoundingBox>() // List of discovered table bounding boxes
-        if (blocks.size < 4) return emptyList() // Require at least 4 blocks to form a 2x2 table grid
+        val tables = mutableListOf<LayoutBoundingBox>()
+        if (blocks.isEmpty()) return emptyList()
 
-        // Find clusters of blocks sharing the same horizontal rows and vertical columns
-        val validBlocks = blocks.filter { it.boundingBox != null } // Filter blocks with pixel bounding boxes
-        if (validBlocks.size < 4) return emptyList() // Need at least 4 valid blocks
+        // Extract individual line bounding boxes (falling back to block bounding box if lines have no boxes)
+        val lineBoxes = blocks.flatMap { blk ->
+            val withLineBoxes = blk.lines.mapNotNull { ln ->
+                val b = ln.boundingBox ?: return@mapNotNull null
+                if (ln.text.isBlank()) return@mapNotNull null
+                TextLineBox(ln.text.trim(), b.left, b.top, b.right, b.bottom, ln.isTitleOrHeading || blk.isHeading, blk.fontSizePt, ln.confidence)
+            }
+            if (withLineBoxes.isNotEmpty()) {
+                withLineBoxes
+            } else {
+                val b = blk.boundingBox
+                if (b != null) listOf(TextLineBox(blk.lines.joinToString(" ") { it.text }, b.left, b.top, b.right, b.bottom, blk.isHeading, blk.fontSizePt))
+                else emptyList()
+            }
+        }
+        if (lineBoxes.size < 4) return emptyList()
 
-        // Group blocks by vertical bands to find parallel column cells
-        val rowGroups = mutableListOf<MutableList<OcrBlockData>>() // Group blocks into rows
-        val sortedByTop = validBlocks.sortedBy { it.boundingBox!!.top } // Sort by top coordinate
+        val visualRows = DocxLayoutGeometry.groupLinesIntoVisualRows(lineBoxes)
+        val minColGapPx = max(24, (pageWidth * 0.035f).toInt())
 
-        for (b in sortedByTop) { // Walk blocks
-            val box = b.boundingBox!! // Read box
-            var placed = false // Track placement
-            for (row in rowGroups) { // Check existing rows
-                val rowBox = row.first().boundingBox!! // Read row representative
-                if (abs(box.centerY() - rowBox.centerY()) < (rowBox.height() * 0.5f)) { // Vertical proximity
-                    row.add(b) // Add to existing row
-                    placed = true // Mark placed
-                    break // Stop checking rows
-                } // End proximity check
-            } // End rows loop
-            if (!placed) { // Create new row group
-                rowGroups.add(mutableListOf(b)) // Start new row
-            } // End !placed
-        } // End sorted blocks loop
+        // Mark each visual row as tabular if it has >=2 horizontally separated cells
+        val isTabularRow = BooleanArray(visualRows.size) { rIdx ->
+            val row = visualRows[rIdx]
+            if (row.size < 2) false
+            else (0 until row.size - 1).any { i -> (row[i + 1].left - row[i].right) >= minColGapPx }
+        }
 
-        // A table candidate requires 2 or more consecutive rows each having 2 or more columns
-        val multiCellRows = rowGroups.filter { it.size >= 2 } // Keep rows with 2+ columns
-        if (multiCellRows.size >= 2) { // Candidate table detected
-            // Verify column alignment consistency: column 0 left edges must align vertically within 8% of page width
-            val firstColLefts = multiCellRows.mapNotNull { it.firstOrNull()?.boundingBox?.left } // Collect column 0 left coordinates
-            val col0Min = firstColLefts.minOrNull() ?: 0 // Minimum col 0 left coordinate
-            val col0Max = firstColLefts.maxOrNull() ?: 0 // Maximum col 0 left coordinate
-            val isCol0Aligned = (col0Max - col0Min) < (pageWidth * 0.08f) // Verify column 0 left edges align vertically
+        // Group contiguous (allowing 1 wrapped sub-line between tabular rows) runs of >=2 tabular rows
+        var r = 0
+        while (r < visualRows.size) {
+            if (!isTabularRow[r]) {
+                r++
+                continue
+            }
+            val clusterRows = mutableListOf<List<TextLineBox>>()
+            var tabularCount = 0
+            var gapStreak = 0
+            var k = r
+            while (k < visualRows.size) {
+                val row = visualRows[k]
+                val prevBottom = clusterRows.lastOrNull()?.maxOfOrNull { it.bottom } ?: row.minOf { it.top }
+                val rowTop = row.minOf { it.top }
+                val verticalJump = rowTop - prevBottom
+                if (clusterRows.isNotEmpty() && verticalJump > pageHeight * 0.09f) break
 
-            if (isCol0Aligned) { // Only form table if vertical column alignment is consistent across rows
-                var minL = Int.MAX_VALUE // Table left
-                var minT = Int.MAX_VALUE // Table top
-                var maxR = 0 // Table right
-                var maxB = 0 // Table bottom
+                if (isTabularRow[k]) {
+                    clusterRows.add(row)
+                    tabularCount++
+                    gapStreak = 0
+                } else if (gapStreak < 1 && k + 1 < visualRows.size && isTabularRow[k + 1] &&
+                    row.maxOf { it.right } - row.minOf { it.left } < pageWidth * 0.72f
+                ) {
+                    // Allow a single wrapped cell line inside a multi-row table
+                    clusterRows.add(row)
+                    gapStreak++
+                } else {
+                    break
+                }
+                k++
+            }
 
-                for (row in multiCellRows) { // Compute union bounding box across table rows
-                    for (cell in row) { // Iterate row cells
-                        val r = cell.boundingBox!! // Read box
-                        minL = min(minL, r.left) // Update left
-                        minT = min(minT, r.top) // Update top
-                        maxR = max(maxR, r.right) // Update right
-                        maxB = max(maxB, r.bottom) // Update bottom
-                    } // End cell loop
-                } // End row loop
+            if (tabularCount >= 2) {
+                val clusterLines = clusterRows.flatten()
+                val cols = DocxLayoutGeometry.clusterColumnBins(clusterLines, pageWidth)
+                if (cols.size >= 2) {
+                    val minL = clusterLines.minOf { it.left }
+                    val minT = clusterLines.minOf { it.top }
+                    val maxR = clusterLines.maxOf { it.right }
+                    val maxB = clusterLines.maxOf { it.bottom }
+                    val padX = (pageWidth * 0.01f).toInt()
+                    val padY = (pageHeight * 0.008f).toInt()
+                    val tableRect = Rect(
+                        (minL - padX).coerceAtLeast(0),
+                        (minT - padY).coerceAtLeast(0),
+                        (maxR + padX).coerceAtMost(pageWidth),
+                        (maxB + padY).coerceAtMost(pageHeight)
+                    )
+                    tables.add(LayoutBoundingBox(tableRect, LayoutCategory.TABLE, confidence = 0.88f))
+                }
+            }
+            r = max(r + 1, k)
+        }
 
-                // Add margin padding around table
-                val padX = (pageWidth * 0.01f).toInt() // 1% horizontal padding
-                val padY = (pageHeight * 0.01f).toInt() // 1% vertical padding
-                val tableRect = Rect( // Construct table Rect
-                    (minL - padX).coerceAtLeast(0), // Padded left
-                    (minT - padY).coerceAtLeast(0), // Padded top
-                    (maxR + padX).coerceAtMost(pageWidth), // Padded right
-                    (maxB + padY).coerceAtMost(pageHeight) // Padded bottom
-                ) // End table Rect
-
-                tables.add(LayoutBoundingBox(tableRect, LayoutCategory.TABLE, confidence = 0.85f)) // Add table region
-            } // End isCol0Aligned check
-        } // End candidate check
-
-        return tables // Return detected table boxes
+        return tables
     } // End detectTablesFromBlocks
 
     /**
-     * Assigns reading order and multi-column partitions using topological XY-cut sorting.
+     * Assigns reading order and multi-column partitions using real band-based topological XY-cut sorting
+     * (reads left column top-to-bottom before right column within each horizontal band between full-width barriers).
      */
     fun assignReadingOrder( // Sort layout boxes in correct human reading order
         boxes: List<LayoutBoundingBox>, // Raw layout bounding boxes
         pageWidth: Int, // Page pixel width
         pageHeight: Int // Page pixel height
     ): List<LayoutBoundingBox> { // Return boxes ordered from first to last to read
-        if (boxes.size <= 1) return boxes // Trivial case
-
-        // 1. Separate Header, Footer, and Body boxes
-        val headers = boxes.filter { it.category == LayoutCategory.HEADER }.sortedBy { it.top } // Headers at very top
-        val footers = boxes.filter { it.category.isHeaderFooterClass && it.category != LayoutCategory.HEADER }.sortedBy { it.top } // Footers at bottom
-        val body = boxes.filter { !it.category.isHeaderFooterClass } // Body layout regions
-
-        // 2. Detect whether body is multi-column (e.g. 2-column layout)
-        val midX = pageWidth / 2f // Page vertical center line
-        val leftColumnBoxes = mutableListOf<LayoutBoundingBox>() // Left column elements
-        val rightColumnBoxes = mutableListOf<LayoutBoundingBox>() // Right column elements
-        val fullWidthBoxes = mutableListOf<LayoutBoundingBox>() // Full-width elements spanning both columns
-
-        for (b in body) { // Partition body boxes
-            val isFullWidth = b.width > (pageWidth * 0.65f) || b.category.isHeadingClass || b.category.isTableClass // Wide or full-width elements
-            if (isFullWidth) { // Spans full width
-                fullWidthBoxes.add(b) // Add to full-width list
-            } else if (b.centerX < midX) { // Located in left column
-                b.columnIndex = 0 // Assign column 0
-                leftColumnBoxes.add(b) // Add to left column
-            } else { // Located in right column
-                b.columnIndex = 1 // Assign column 1
-                rightColumnBoxes.add(b) // Add to right column
-            } // End column check
-        } // End body partition loop
-
-        val orderedResult = mutableListOf<LayoutBoundingBox>() // Ordered sequence of boxes
-
-        // Headers are read first
-        orderedResult.addAll(headers) // Append headers
-
-        val hasMultiColumns = leftColumnBoxes.isNotEmpty() && rightColumnBoxes.isNotEmpty() // True if 2 distinct columns exist
-        if (!hasMultiColumns) { // Single-column top-to-bottom reading order
-            val sortedBody = body.sortedBy { it.top } // Sort all body boxes top-to-bottom
-            orderedResult.addAll(sortedBody) // Append sorted body
-        } else { // Multi-column layout: sort columns naturally
-            // Sort full-width items, left column, and right column by vertical position
-            val allSortedY = (fullWidthBoxes + leftColumnBoxes + rightColumnBoxes).sortedBy { it.top } // Sort all elements vertically
-            orderedResult.addAll(allSortedY) // Add elements in reading order
-        } // End multi-column check
-
-        // Footers are read last
-        orderedResult.addAll(footers) // Append footers
-
-        // Assign sequential reading order indices
-        for ((index, box) in orderedResult.withIndex()) { // Iterate ordered list
-            box.readingOrder = index // Assign 0-based order index
-        } // End index assignment
-
-        return orderedResult // Return fully ordered list
+        return DocxLayoutGeometry.orderMultiColumnBands(boxes, pageWidth, pageHeight)
     } // End assignReadingOrder
 
     override fun close() { // Release ONNX Runtime native resources

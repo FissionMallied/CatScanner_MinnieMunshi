@@ -3,17 +3,18 @@ package com.example.scanocr.conversion // Declare package for layout, conversion
 import java.text.Normalizer // Import Unicode Normalizer for canonical NFC decomposition and composition
 import java.util.regex.Pattern // Import regex Pattern for compiled expression performance
 //
-// IndicOrthographicCorrector implements Phase 3 (Post-Processing Polish) and Phase 1 (Lexicon Reconciler)
-// of the Hindi OCR enhancement roadmap:
+// IndicOrthographicCorrector implements multi-pass orthographic normalization for Devanagari OCR:
 // 1. Canonical Unicode NFC normalization for all Devanagari characters, matras, and nuktas.
-// 2. Inverted short 'i' matra reordering: transforms '\u093F + consonant' into canonical 'consonant + \u093F'.
-// 3. Detached vowel matra, halant, and nukta reattachment to eliminate stray whitespace gaps.
-// 4. Separated conjunct (संयुक्ताक्षर) rejoining (e.g. 'क ् ष' -> 'क्ष').
-// 5. Sentence punctuation normalization: maps ASCII pipes '|' and '||' into Devanagari Dandas '।' and '॥'.
-// 6. Shirorekha-break rejoining and glyph twin disambiguation ('ख' vs 'रव', 'घ' vs 'ध') via HindiLexicon.
+// 2. Stray intra-word Latin 'T' -> 'ा' repair (common typewriter photocopy artifact like 'भTग' -> 'भाग').
+// 3. Inverted short 'i' matra reordering: transforms '\u093F + consonant' into canonical 'consonant + \u093F'.
+// 4. Detached vowel matra, halant, and nukta reattachment to eliminate stray whitespace gaps.
+// 5. Separated conjunct (संयुक्ताक्षर) rejoining (e.g. 'क ् ष' -> 'क्ष').
+// 6. Sentence punctuation normalization: maps ASCII pipes '|' and '||' into Devanagari Dandas '।' and '॥'.
+// 7. Confidence-gated shirorekha-break rejoining and glyph twin disambiguation via HindiLexicon.
 object IndicOrthographicCorrector { // Singleton object performing multi-pass orthographic correction
 //
     // Pre-compiled regex patterns for zero-allocation regex passes
+    private val INTRA_DEVANAGARI_STRAY_T: Pattern = Pattern.compile("([\\u0915-\\u0939\\u0958-\\u095F][\\u093C]?)T(?=[\\u0900-\\u097F]|\\b)") // Stray ASCII 'T' right after Devanagari consonant -> aa-matra 'ा'
     private val INVERTED_SHORT_I: Pattern = Pattern.compile("(^|[^\\u0915-\\u0939\\u0958-\\u095F\\u093C])([\\u093F])([\\u0915-\\u0939\\u0958-\\u095F][\\u093C]?)") // Matches inverted short 'i' only when NOT preceded by a consonant
     private val DETACHED_MATRAS: Pattern = Pattern.compile("([\\u0915-\\u0939\\u0958-\\u095F][\\u093C]?)\\s+([\\u093E-\\u094C\\u0962\\u0963])") // Matches consonant separated from matra
     private val DETACHED_HALANT: Pattern = Pattern.compile("([\\u0915-\\u0939\\u0958-\\u095F][\\u093C]?)\\s+([\\u094D])") // Matches consonant separated from virama
@@ -23,10 +24,15 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
     private val DOUBLE_DANDA_PIPE: Pattern = Pattern.compile("([\\u0900-\\u097F])\\s*\\|\\|") // Matches double pipe following Indic character
     private val SINGLE_DANDA_PIPE: Pattern = Pattern.compile("([\\u0900-\\u097F])\\s*\\|") // Matches single pipe following Indic character
 //
-    // Executes the complete orthographic correction pipeline on a text string:
+    // Backward-compatible default entry point (uses medium confidence so standard repairs apply).
+    fun correctText(rawText: String?): String = correctText(rawText, confidence = 0.70f)
+//
+    // Executes the complete orthographic correction pipeline with confidence gating:
     // - Returns original text untouched if blank or non-Indic.
     // - Runs NFC normalization, matra repairs, conjunct rejoining, punctuation, and lexicon disambiguation.
-    fun correctText(rawText: String?): String { // Main orthographic correction entry point
+    // - When confidence >= 0.92f (e.g. crisp printed lines or validated Gemma Vision output), skips
+    //   speculative visual-twin rewrites while keeping deterministic Unicode NFC and matra repairs.
+    fun correctText(rawText: String?, confidence: Float): String { // Main orthographic correction entry point
         if (rawText.isNullOrBlank()) return "" // Return empty string for null or blank input
 //
         // Check if string contains any Indic characters (Devanagari, Bengali, Gujarati, etc.)
@@ -37,6 +43,11 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
 //
         // Pass 1: Canonical Unicode NFC normalization
         var text = Normalizer.normalize(rawText.trim(), Normalizer.Form.NFC) // Decompose and compose canonically
+//
+        // Pass 1b: Repair stray ASCII 'T' misread for aa-matra 'ा' inside Devanagari words on low-confidence scans
+        if (confidence < 0.92f) {
+            text = INTRA_DEVANAGARI_STRAY_T.matcher(text).replaceAll("$1\u093E")
+        }
 //
         // Pass 2: Inverted short 'i' matra reordering
         text = INVERTED_SHORT_I.matcher(text).replaceAll("$1$3$2") // Reorder leading isolated \u093F to [consonant + \u093F]
@@ -52,15 +63,15 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
         text = DOUBLE_DANDA_PIPE.matcher(text).replaceAll("$1 ॥") // Replace || with double danda
         text = SINGLE_DANDA_PIPE.matcher(text).replaceAll("$1 ।") // Replace | with single danda
 //
-        // Pass 5: Line-by-line token rejoining (broken shirorekha) and lexicon disambiguation
-        text = processLinesWithLexicon(text) // Run vocabulary-based disambiguation and shirorekha merger
+        // Pass 5: Line-by-line token rejoining (broken shirorekha) and confidence-gated lexicon disambiguation
+        text = processLinesWithLexicon(text, confidence) // Run vocabulary-based disambiguation and shirorekha merger
 //
         return text // Return finalized, orthographically accurate text
     } // End correctText function
 //
     // Processes lines individually to preserve paragraph structure while applying token-level
     // shirorekha mergers and lexicon-based visual disambiguation.
-    private fun processLinesWithLexicon(text: String): String { // Process each line with vocabulary rules
+    private fun processLinesWithLexicon(text: String, confidence: Float): String { // Process each line with vocabulary rules
         val lines = text.split("\n") // Split text into individual lines
         val result = StringBuilder(text.length + 32) // Allocate string builder with margin
 //
@@ -87,7 +98,7 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
                     val next = tokens[i + 1].trim() // Read next token
                     val merged = HindiLexicon.canMergeBrokenShirorekha(current, next) // Check lexicon merge
                     if (merged != null) { // Successful merge
-                        val disambiguatedMerged = HindiLexicon.disambiguateWord(merged) // Disambiguate merged word
+                        val disambiguatedMerged = HindiLexicon.disambiguateWord(merged, confidence) // Disambiguate merged word
                         processedTokens.add(disambiguatedMerged) // Add merged word
                         i += 2 // Skip both merged tokens
                         continue // Next iteration
@@ -95,7 +106,7 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
                 } // End lookahead check
 //
                 // Disambiguate single token ('ख' vs 'रव', 'घ' vs 'ध', etc.)
-                val disambiguated = HindiLexicon.disambiguateWord(current) // Disambiguate single token
+                val disambiguated = HindiLexicon.disambiguateWord(current, confidence) // Disambiguate single token
                 processedTokens.add(disambiguated) // Add to token list
                 i++ // Advance pointer
             } // End tokens loop

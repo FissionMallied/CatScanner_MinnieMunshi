@@ -16,13 +16,15 @@ enum class TextAlignmentType { // Define enumeration of supported horizontal par
 } // Close TextAlignmentType enum
 
 /**
- * Single line of OCR text with bounding box and structural formatting metadata.
+ * Single line of OCR text with bounding box, recognition confidence, provenance, and formatting metadata.
  */
 data class OcrLineData( // Define immutable data holder for one recognized text line
     val text: String, // Recognized Unicode text content of this line
     val boundingBox: Rect? = null, // Pixel bounding rectangle of this line in the source image
     val isTitleOrHeading: Boolean = false, // True when font scale indicates a title or section heading
-    val endsWithPunctuation: Boolean = false // True when the line terminates with sentence punctuation
+    val endsWithPunctuation: Boolean = false, // True when the line terminates with sentence punctuation
+    val confidence: Float = 1.0f, // Per-line recognition confidence in 0.0..1.0 (from ML Kit or <2 GB Vision VLM)
+    val engineSource: String = "ML_KIT" // Provenance tag ("ML_KIT" or "VLM_VISION") for trace & routing
 ) // Close OcrLineData data class
 
 /**

@@ -22,8 +22,8 @@ import com.example.scanocr.ai.ProcessingEngine // Enum distinguishing on-device 
 import com.example.scanocr.ui.theme.* // Import dark brown, caramel accent, and frosted glass theme palette
 
 /**
- * Simple, elegant icon button for toggling between on-device AI
- * (PaddleOCR-VL, PP-OCRv6, Qwen2.5-VL 3B, Qwen3-VL 8B) and Google ML Kit.
+ * Simple, elegant icon button for toggling between on-device <2 GB Vision AI
+ * (Qwen2-VL 2B, InternVL3.5 2B / 1B, Apple FastVLM 0.5B) and fast Google ML Kit.
  * Changes dynamically from "✦ AI" to "⚡ ML" when touched.
  * Long press opens the AI Model Hub settings and download dialog.
  */

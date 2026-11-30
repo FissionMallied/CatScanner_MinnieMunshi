@@ -1,11 +1,16 @@
 package com.example.scanocr // Declare the root package namespace for the ScanOCR application
 
+import android.content.Context // Keep optional Android Context constructor parameter for caller compatibility
 import android.graphics.Bitmap // Import Android Bitmap class representing pixel buffers for OCR input
 import android.media.Image // Import Android hardware Image for zero-allocation live preview frame recognition
+import android.util.Log // Import Log for per-page OCR trace diagnostics
 import com.example.scanocr.conversion.IndicOrthographicCorrector // Import Indic orthographic corrector for Devanagari ligatures and lexicon disambiguation
 import com.example.scanocr.data.OcrBlockData // Import spatial paragraph/block layout model used for document reconstruction
 import com.example.scanocr.data.OcrLineData // Import line-level text and bounding-box layout model
 import com.example.scanocr.data.TextAlignmentType // Import horizontal paragraph alignment classification enum
+import com.example.scanocr.ocr.DevanagariTextQuality // Import Devanagari akshara well-formedness scorer
+import com.example.scanocr.ocr.OcrEngineSource // Import canonical engine attribution constants
+import com.example.scanocr.ocr.OcrPipelineTrace // Import per-page OCR trace diagnostics
 import com.google.mlkit.vision.common.InputImage // Import ML Kit InputImage wrapper used by on-device vision recognizers
 import com.google.mlkit.vision.text.TextRecognition // Import ML Kit TextRecognition factory entry point
 import com.google.mlkit.vision.text.TextRecognizer // Import ML Kit TextRecognizer client interface
@@ -31,19 +36,27 @@ enum class OcrMode { // Declare enum listing supported OCR recognition modes
 } // Close OcrMode enum class
 
 /**
- * Structured OCR output combining normalized full-page text with spatial paragraph layout blocks.
+ * Structured OCR output combining normalized full-page text, spatial paragraph layout blocks,
+ * preprocessed coordinate dimensions, and per-page multi-engine pipeline trace diagnostics.
  */
 data class OcrResult( // Declare immutable data carrier returned by detailed OCR operations
     val fullText: String?, // Hold canonical NFC-normalized full page text or null when no text is detected
-    val blocks: List<OcrBlockData> = emptyList() // Hold ordered spatial paragraph blocks with typography and alignment metadata
+    val blocks: List<OcrBlockData> = emptyList(), // Hold ordered spatial paragraph blocks with typography and alignment metadata
+    val imageWidth: Int = 0, // Width in pixels of the coordinate space used by block/line bounding boxes
+    val imageHeight: Int = 0, // Height in pixels of the coordinate space used by block/line bounding boxes
+    val trace: OcrPipelineTrace? = null // Optional OCR stage telemetry (ML Kit + optional <2 GB Vision VLM)
 ) // Close OcrResult data class
 
 /**
- * OcrService executes high-speed on-device text recognition and layout extraction using Google ML Kit.
- * Preprocesses each page once, shares a single InputImage across parallel recognizers in AUTO mode,
- * recycles temporary bitmaps immediately after inference, and supports live preview language detection.
+ * OcrService executes 100% on-device text recognition and native spatial paragraph extraction
+ * using Google ML Kit (Devanagari + Latin) with OpenCV Lab shadow-flattening and real per-line
+ * confidence scoring. Native ML Kit paragraph blocks are preserved intact for format-accurate Word
+ * document reconstruction without fragmented line boxes.
  */
-class OcrService { // Declare service class encapsulating ML Kit text recognizers and spatial layout analysis
+class OcrService( // Declare service class encapsulating ML Kit Devanagari & Latin recognizers
+    @Suppress("UNUSED_PARAMETER")
+    private val context: Context? = null // Optional Context kept for backward constructor compatibility
+) { // Open OcrService class body
 
     private val imageProcessor = ImageProcessor() // Instantiate ImageProcessor used for resolution capping and contrast preprocessing
 
@@ -183,10 +196,10 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
 
         val imgWidth = preprocessedBitmap.width // Capture preprocessed pixel width once before launching parallel inference coroutines
         val imgHeight = preprocessedBitmap.height // Capture preprocessed pixel height once before launching parallel inference coroutines
-        var inferenceFinished = false // Track whether both native ML Kit recognizers finished reading preprocessedBitmap pixels
+        var inferenceFinished = false // Track whether all native recognizers finished reading preprocessedBitmap pixels
 
-        val (hindiResult, englishResult) = try { // Ensure temporary preprocessedBitmap is recycled in finally after both await() calls complete
-            coroutineScope { // Open structured coroutine scope to execute Devanagari and Latin recognizers concurrently
+        try { // Ensure temporary preprocessedBitmap is recycled in finally after ML Kit completes
+            val (hindiResult, englishResult) = coroutineScope { // Open structured coroutine scope to execute Devanagari and Latin recognizers concurrently
                 val hindiDeferred = async(Dispatchers.IO) { // Launch Devanagari ML Kit recognizer asynchronously on IO pool
                     runRecognizerOnInputImage(inputImage, imgWidth, imgHeight, hindiRecognizer) // Run Devanagari model on shared InputImage
                 } // Close Devanagari async job
@@ -195,55 +208,63 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
                 } // Close Latin async job
                 val hRes = hindiDeferred.await() // Await completion of the Devanagari OCR recognition task
                 val eRes = englishDeferred.await() // Await completion of the Latin OCR recognition task
-                inferenceFinished = true // Record that both native ML Kit tasks have completed and no longer read preprocessedBitmap
                 Pair(hRes, eRes) // Return paired Devanagari and Latin OCR results from coroutineScope
             } // Close concurrent coroutineScope block
+
+            val hindiText = hindiResult.fullText?.trim() ?: "" // Extract trimmed Devanagari text string or empty string if null
+            val englishText = englishResult.fullText?.trim() ?: "" // Extract trimmed Latin text string or empty string if null
+
+            var devanagariCount = 0 // Initialize counter for Devanagari codepoints recognized by the Hindi/Marathi model
+            for (i in 0 until hindiText.length) { // Loop over Hindi recognizer text by primitive index without boxing Characters
+                val code = hindiText[i].code // Read integer Unicode codepoint at current character position
+                if (code in 0x0900..0x097F || code in 0xA8E0..0xA8FF) { // Check fast integer codepoint ranges for Devanagari and Devanagari Extended blocks
+                    devanagariCount++ // Increment Devanagari glyph count
+                } // Close Devanagari range check
+            } // Close Devanagari counting loop
+
+            var latinCount = 0 // Initialize counter for ASCII Latin letters recognized by the English/Latin model
+            for (i in 0 until englishText.length) { // Loop over English recognizer text by primitive index without boxing Characters
+                val code = englishText[i].code // Read integer Unicode codepoint at current character position
+                if (code in 0x0041..0x005A || code in 0x0061..0x007A) { // Check fast integer codepoint ranges for uppercase A-Z and lowercase a-z
+                    latinCount++ // Increment Latin alphabetic character count
+                } // Close Latin range check
+            } // Close Latin counting loop
+
+            val chosenResult: OcrResult // Declare holder for the winning recognizer's spatial OcrResult
+            val textForDetection: String // Declare holder for the text string passed into LanguageDetector
+
+            if (devanagariCount > 0 && devanagariCount >= latinCount * 0.4) { // Prefer Devanagari result when significant Indic glyphs exist relative to Latin noise
+                chosenResult = hindiResult // Select Devanagari spatial blocks and full text as winning result
+                textForDetection = hindiText // Use Devanagari text for Marathi vs Hindi language identification
+            } else if (latinCount > 0) { // Otherwise select Latin result when recognizable Latin characters are present
+                chosenResult = englishResult // Select Latin spatial blocks and full text as winning result
+                textForDetection = englishText // Use Latin text for language identification
+            } else { // Fall back when text consists only of numbers, punctuation, or non-Latin/non-Devanagari symbols
+                chosenResult = if (hindiText.length > englishText.length) hindiResult else englishResult // Pick whichever recognizer extracted more raw characters
+                textForDetection = chosenResult.fullText ?: "" // Extract non-null string from chosen fallback result for language detection
+            } // Close recognizer winner selection branches
+
+            val detectedLang = if (textForDetection.isNotBlank()) { // Run language identification only when extracted text contains non-whitespace characters
+                LanguageDetector.detectLanguage(textForDetection) // Detect exact language across English, Hindi, Marathi, Gujarati, Bangla, Kannada, Tamil, and Telugu
+            } else { // Skip language detector when no text was extracted from the page
+                DetectedLanguage.UNKNOWN // Report UNKNOWN language for blank or graphic-only pages
+            } // Close language identification conditional expression
+
+            val allLines = chosenResult.blocks.flatMap { it.lines }
+            val meanConf = if (allLines.isNotEmpty()) allLines.map { it.confidence }.average().toFloat() else 0f
+            val trace = OcrPipelineTrace(mlKitLineCount = allLines.size, meanConfidence = meanConf)
+            Log.i(
+                "ScanOCR_Pipeline",
+                "Stage 1 (MLKit): blocks=${chosenResult.blocks.size}, lines=${trace.mlKitLineCount}, " +
+                    "meanConf=${String.format(java.util.Locale.US, "%.2f", trace.meanConfidence)}, lang=${detectedLang.displayName}"
+            )
+            inferenceFinished = true // All native inference complete; temporary bitmap can now be safely recycled
+            return Pair(chosenResult.copy(trace = trace), detectedLang)
         } finally { // Execute deterministic memory cleanup after parallel recognizer tasks conclude
             if (inferenceFinished && preprocessedBitmap !== bitmap && !preprocessedBitmap.isRecycled) { // Verify bitmap is a distinct temporary copy and native inference is done
-                preprocessedBitmap.recycle() // Immediately free ~16 MB native pixel memory instead of waiting for garbage collection
+                preprocessedBitmap.recycle() // Immediately free native pixel memory instead of waiting for garbage collection
             } // Close temporary bitmap recycle guard
         } // Close try-finally block around parallel ML Kit inference
-
-        val hindiText = hindiResult.fullText?.trim() ?: "" // Extract trimmed Devanagari text string or empty string if null
-        val englishText = englishResult.fullText?.trim() ?: "" // Extract trimmed Latin text string or empty string if null
-
-        var devanagariCount = 0 // Initialize counter for Devanagari codepoints recognized by the Hindi/Marathi model
-        for (i in 0 until hindiText.length) { // Loop over Hindi recognizer text by primitive index without boxing Characters
-            val code = hindiText[i].code // Read integer Unicode codepoint at current character position
-            if (code in 0x0900..0x097F || code in 0xA8E0..0xA8FF) { // Check fast integer codepoint ranges for Devanagari and Devanagari Extended blocks
-                devanagariCount++ // Increment Devanagari glyph count
-            } // Close Devanagari range check
-        } // Close Devanagari counting loop
-
-        var latinCount = 0 // Initialize counter for ASCII Latin letters recognized by the English/Latin model
-        for (i in 0 until englishText.length) { // Loop over English recognizer text by primitive index without boxing Characters
-            val code = englishText[i].code // Read integer Unicode codepoint at current character position
-            if (code in 0x0041..0x005A || code in 0x0061..0x007A) { // Check fast integer codepoint ranges for uppercase A-Z and lowercase a-z
-                latinCount++ // Increment Latin alphabetic character count
-            } // Close Latin range check
-        } // Close Latin counting loop
-
-        val chosenResult: OcrResult // Declare holder for the winning recognizer's spatial OcrResult
-        val textForDetection: String // Declare holder for the text string passed into LanguageDetector
-
-        if (devanagariCount > 0 && devanagariCount >= latinCount * 0.4) { // Prefer Devanagari result when significant Indic glyphs exist relative to Latin noise
-            chosenResult = hindiResult // Select Devanagari spatial blocks and full text as winning result
-            textForDetection = hindiText // Use Devanagari text for Marathi vs Hindi language identification
-        } else if (latinCount > 0) { // Otherwise select Latin result when recognizable Latin characters are present
-            chosenResult = englishResult // Select Latin spatial blocks and full text as winning result
-            textForDetection = englishText // Use Latin text for language identification
-        } else { // Fall back when text consists only of numbers, punctuation, or non-Latin/non-Devanagari symbols
-            chosenResult = if (hindiText.length > englishText.length) hindiResult else englishResult // Pick whichever recognizer extracted more raw characters
-            textForDetection = chosenResult.fullText ?: "" // Extract non-null string from chosen fallback result for language detection
-        } // Close recognizer winner selection branches
-
-        val detected = if (textForDetection.isNotBlank()) { // Run language identification only when extracted text contains non-whitespace characters
-            LanguageDetector.detectLanguage(textForDetection) // Detect exact language across English, Hindi, Marathi, Gujarati, Bangla, Kannada, Tamil, and Telugu
-        } else { // Skip language detector when no text was extracted from the page
-            DetectedLanguage.UNKNOWN // Report UNKNOWN language for blank or graphic-only pages
-        } // Close language identification conditional expression
-
-        return Pair(chosenResult, detected) // Return winning spatial OCR result paired with the detected document language
     } // Close recognizeTextDetailedAuto suspending function
 
     /**
@@ -286,8 +307,11 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
                     OcrMode.OFF -> return@withContext OcrResult(null, emptyList()) // Return empty result if OFF
                 } // Close recognizer selection when expression
                 val result = runRecognizerOnInputImage(inputImage, imgWidth, imgHeight, recognizer) // Run ML Kit inference and spatial layout extraction
-                inferenceFinished = true // Mark native ML Kit inference complete so temporary bitmap can be safely recycled
-                result // Return extracted OcrResult from IO block
+                val allLines = result.blocks.flatMap { it.lines }
+                val meanConf = if (allLines.isNotEmpty()) allLines.map { it.confidence }.average().toFloat() else 0f
+                val trace = OcrPipelineTrace(mlKitLineCount = allLines.size, meanConfidence = meanConf)
+                inferenceFinished = true // Mark native inference complete so temporary bitmap can be safely recycled
+                result.copy(trace = trace) // Return extracted OcrResult with native ML Kit spatial blocks intact
             } // Close Dispatchers.IO block
         } finally { // Clean up temporary preprocessed bitmap if one was allocated
             if (inferenceFinished && preprocessedBitmap !== bitmap && !preprocessedBitmap.isRecycled) { // Check that prepared bitmap is a distinct unrecycled temporary copy
@@ -406,7 +430,23 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
                             val lineDataList = ArrayList<OcrLineData>(lines.size) // Pre-allocate OcrLineData list matching exact line count
                             for (lIdx in 0 until lines.size) { // Normalize and package each individual line in the block
                                 val line = lines[lIdx] // Access current ML Kit Line object
-                                val lineText = IndicOrthographicCorrector.correctText(line.text.trim()) // Polish text with Indic orthographic corrector and NFC normalization
+                                val rawLineText = line.text.trim()
+                                // Extract real ML Kit Text Recognition v2 per-line/per-element confidence
+                                val mlLineConf = try { line.confidence } catch (_: Throwable) { 0f }
+                                val lineConf = if (mlLineConf in 0.01f..1.0f) {
+                                    mlLineConf
+                                } else {
+                                    val elemConfs = line.elements.mapNotNull { el ->
+                                        val c = try { el.confidence } catch (_: Throwable) { 0f }
+                                        if (c in 0.01f..1.0f) c else null
+                                    }
+                                    if (elemConfs.isNotEmpty()) {
+                                        elemConfs.average().toFloat()
+                                    } else {
+                                        DevanagariTextQuality.score(rawLineText).coerceIn(0.35f, 0.85f)
+                                    }
+                                }
+                                val lineText = IndicOrthographicCorrector.correctText(rawLineText, lineConf) // Confidence-gated Indic orthographic polish
                                 val lastChar = if (lineText.isNotEmpty()) lineText[lineText.length - 1] else '\u0000' // Inspect terminal character in O(1) without multiple endsWith calls
                                 val endsWithPunc = lastChar == '.' || lastChar == '?' || lastChar == '!' || // Check standard ASCII sentence-ending punctuation
                                     lastChar == '।' || lastChar == '॥' || lastChar == ':' || // Check Indic single/double dandas and colon
@@ -416,7 +456,9 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
                                         text = lineText, // Store NFC-normalized line text
                                         boundingBox = line.boundingBox, // Preserve pixel bounding rectangle of the line
                                         isTitleOrHeading = isHeading, // Propagate block heading classification to line
-                                        endsWithPunctuation = endsWithPunc // Record terminal punctuation flag for paragraph reflow
+                                        endsWithPunctuation = endsWithPunc, // Record terminal punctuation flag for paragraph reflow
+                                        confidence = lineConf, // Record real ML Kit line confidence for hybrid routing
+                                        engineSource = OcrEngineSource.ML_KIT // Tag provenance
                                     ) // Close OcrLineData constructor call
                                 ) // Close lineDataList.add call
                             } // Close line mapping loop
@@ -440,7 +482,7 @@ class OcrService { // Declare service class encapsulating ML Kit text recognizer
                         } // Close block conversion loop
 
                         if (continuation.isActive) { // Ensure coroutine has not been cancelled before resuming continuation
-                            continuation.resume(OcrResult(fullText, ocrBlocks)) // Deliver populated OcrResult back to awaiting caller
+                            continuation.resume(OcrResult(fullText, ocrBlocks, imageWidth = imageWidth, imageHeight = imageHeight)) // Deliver populated OcrResult with coordinate dimensions
                         } // Close active continuation check
                     } // Close addOnSuccessListener callback lambda
                     .addOnFailureListener { e -> // Handle asynchronous ML Kit recognition failure cleanly

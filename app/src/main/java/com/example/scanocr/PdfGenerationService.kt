@@ -194,7 +194,7 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
 
     private val ocrService by lazy { // Lazily create OcrService only when pages require OCR processing before export
         ocrInitialized = true // Record that OcrService was initialized so close() releases its native recognizers
-        OcrService() // Instantiate ML Kit OcrService
+        OcrService(context.applicationContext) // Instantiate on-device Google ML Kit OcrService
     } // End lazy ocrService delegate
 
     /**
@@ -590,12 +590,13 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
             val run = paragraph.createRun() // Append a new XWPFRun inside the Word paragraph
             val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFC) // Normalize Indic Unicode characters to canonical NFC composition
             run.setText(normalized) // Set normalized line text on the Word run
-            run.fontSize = block.fontSizePt // Apply estimated typographic point size from OCR block height
-            run.isBold = block.isHeading // Enable bold weight when block was classified as a heading
-            run.fontFamily = "Nirmala UI, Mangal, Arial Unicode MS, Calibri, Arial" // Specify font stack supporting Devanagari, Indic scripts, and Latin
-            if (block.isHeading) { // Apply dark blue accent color to heading runs for visual hierarchy
-                run.color = "0D47A1" // Set hex RGB color #0D47A1 on heading text
-            } // End heading color check
+            com.example.scanocr.conversion.OoxmlStyleHelper.applyRunTypography(
+                run = run,
+                text = normalized,
+                fontSizePt = block.fontSizePt.coerceIn(8, 24).toDouble(),
+                isBold = block.isHeading,
+                colorHex = if (block.isHeading) "0D47A1" else null
+            ) // Apply real OOXML complex-script Devanagari & Latin typography (w:cs, w:szCs, w:lang)
             if (lIndex < lines.size - 1) { // Insert a line break after every line except the final line in the block
                 run.addBreak() // Preserve original intra-paragraph line wrapping inside the block
             } // End intra-block line break check

@@ -38,7 +38,7 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     val ocrMode: StateFlow<OcrMode> = _ocrMode.asStateFlow() // Public read-only StateFlow of active OCR mode
 
     private val imageProcessor = ImageProcessor() // Instantiate native OpenCV-backed image enhancement and perspective engine
-    private val ocrService = OcrService() // Instantiate multi-script ML Kit OCR and layout analysis service
+    private val ocrService = OcrService(appContext) // Instantiate on-device Google ML Kit OCR service
 
     companion object { // Hold static constants and default fallback crop bounds
         const val CAMERA_ID = "camera" // Identifier tag used for camera pipeline tracing

@@ -268,12 +268,15 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
         assertNull(page.originalBitmap) // Verify originalBitmap is null
     } // Close testScannedPageDataWithOriginalBitmap test
 
-    @Test // Mark AiModelType O(1) hash lookup test for Google PaliGemma 2 (3B)
-    fun testAiModelTypeRegistryLookup() { // Verify case-insensitive O(1) lookup and default fallback
-        assertEquals(AiModelType.PALIGEMMA_2_3B, AiModelType.fromId("paligemma_2_3b")) // Verify Google PaliGemma 2 (3B) lookup
-        assertEquals(AiModelType.PALIGEMMA_2_3B, AiModelType.fromId("PALIGEMMA_2_3B")) // Verify case-insensitive lookup
-        assertEquals(AiModelType.PALIGEMMA_2_3B, AiModelType.fromId(null)) // Verify null falls back to PALIGEMMA_2_3B
-        assertEquals(AiModelType.PALIGEMMA_2_3B, AiModelType.fromId("legacy_removed_model")) // Verify unknown ID fallback
+    @Test // Mark AiModelType O(1) hash lookup test for compact <2 GB on-device Vision models
+    fun testAiModelTypeRegistryLookup() { // Verify case-insensitive O(1) lookup and legacy >2 GB model fallback migration
+        assertEquals(AiModelType.QWEN2_VL_2B, AiModelType.fromId("qwen2_vl_2b"))
+        assertEquals(AiModelType.INTERNVL3_5_2B, AiModelType.fromId("INTERNVL3_5_2B"))
+        assertEquals(AiModelType.FASTVLM_0_5B, AiModelType.fromId("fastvlm_0_5b"))
+        assertEquals(AiModelType.INTERNVL3_5_1B, AiModelType.fromId("internvl3_5_1b"))
+        assertEquals(AiModelType.QWEN2_VL_2B, AiModelType.fromId(null)) // Null defaults to Qwen2-VL 2B (<2 GB)
+        assertEquals(AiModelType.QWEN2_VL_2B, AiModelType.fromId("gemma_4_e4b")) // Legacy >2 GB Gemma ID migrates cleanly
+        assertEquals(AiModelType.QWEN2_VL_2B, AiModelType.fromId("paligemma_2_3b")) // Legacy ID migrates cleanly
     } // Close testAiModelTypeRegistryLookup test
 
     @Test // Mark test for Two-Stage Hybrid Pipeline OCR architecture verification
@@ -506,18 +509,26 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
         engine.close() // Close engine resources
     } // Close testLayoutBoundingBoxGeometryAndReadingOrder test
 
-    @Test // Mark test verifying Google PaliGemma 2 (3B) AI model metadata
-    fun testAiModelTypePaliGemma2Metadata() { // Verify PALIGEMMA_2_3B has correct footprint, prompt prefix, and filenames
-        val modelType = AiModelType.PALIGEMMA_2_3B // Retrieve enum constant
-        assertEquals("paligemma_2_3b", modelType.id) // Verify ID
-        assertEquals("Google PaliGemma 2 (3B)", modelType.displayName) // Verify display name
-        assertEquals("3B VLM", modelType.parameterCount) // Verify parameter scale
-        assertEquals("ocr\n", modelType.promptPrefix) // Verify PaliGemma canonical OCR task prefix
-        assertEquals(1637, modelType.approxSizeMb) // Verify ~1.63 GB footprint
-        assertTrue(modelType.candidateFilenames.contains("paligemma2-3b-pt-224-q4.onnx")) // Verify primary ONNX filename
-        assertTrue(modelType.candidateFilenames.contains("decoder_model_merged_q4.onnx")) // Verify HuggingFace export filename
-        assertEquals(AiModelType.PALIGEMMA_2_3B, AiModelType.fromId("paligemma_2_3b")) // Verify O(1) resolution from string
-    } // Close testAiModelTypePaliGemma2Metadata test
+    @Test // Mark test verifying all on-device AI OCR models stay strictly under 2 GB
+    fun testAiModelTypeCompactUnder2GbMetadata() { // Verify every model is <2000 MB with verified LiteRT-LM HTTPS URLs
+        for (model in AiModelType.entries) {
+            assertTrue("${model.displayName} must be under 2 GB (got ${model.approxSizeMb} MB)", model.approxSizeMb < 2000)
+            assertTrue("${model.displayName} must use HTTPS", model.downloadUrl.startsWith("https://"))
+            assertTrue("${model.displayName} must end with .litertlm", model.defaultFilename.endsWith(".litertlm"))
+        }
+
+        val qwen = AiModelType.QWEN2_VL_2B
+        assertEquals("qwen2_vl_2b", qwen.id)
+        assertEquals("Qwen2-VL 2B", qwen.displayName)
+        assertEquals(1701, qwen.approxSizeMb)
+        assertTrue(qwen.candidateFilenames.contains("Qwen2-VL-2B.litertlm"))
+
+        val intern2b = AiModelType.INTERNVL3_5_2B
+        assertEquals("internvl3_5_2b", intern2b.id)
+        assertEquals(1541, intern2b.approxSizeMb)
+        assertTrue(intern2b.preferCpuVisionBackend)
+        assertEquals(AiModelType.INTERNVL3_5_2B, AiModelType.fromId("internvl3_5_2b"))
+    } // Close testAiModelTypeCompactUnder2GbMetadata test
 
     @Test // Mark test verifying fluid paragraph leading consolidation rule
     fun testFluidParagraphLeadingConsolidationRule() { // Verify delta Y <= fontSize * 1.35 groups lines into unified paragraph
@@ -533,13 +544,17 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
         assertFalse(shouldGroup2) // Confirm large vertical gap creates a distinct paragraph
     } // Close testFluidParagraphLeadingConsolidationRule test
 
-    @Test // Mark test verifying PaliGemma 2 task prompt prefix and format support
-    fun testPaliGemma2TaskPrefixAndFormats() { // Verify canonical OCR task prefix and multi-container aliases
-        val modelType = AiModelType.PALIGEMMA_2_3B // Retrieve enum constant
-        assertEquals("ocr\n", modelType.promptPrefix) // Verify PaliGemma canonical task prefix
-        assertTrue(modelType.candidateFilenames.contains("paligemma2-3b-pt-224.litertlm")) // Verify LiteRT alias
-        assertTrue(modelType.candidateFilenames.contains("paligemma2-3b-pt-224.task")) // Verify MediaPipe task alias
-    } // Close testPaliGemma2TaskPrefixAndFormats test
+    @Test // Mark test verifying FastVLM and InternVL3.5 1B ultra-light aliases
+    fun testCompactVlmFormatsAndAliases() { // Verify sub-1.2GB multimodal container aliases
+        val fastVlm = AiModelType.FASTVLM_0_5B
+        assertTrue(fastVlm.candidateFilenames.contains("FastVLM-0.5B.litertlm"))
+        assertTrue(fastVlm.approxSizeMb < 1200)
+
+        val intern1b = AiModelType.INTERNVL3_5_1B
+        assertTrue(intern1b.candidateFilenames.contains("InternVL3_5-1B.litertlm"))
+        assertTrue(intern1b.approxSizeMb < 850)
+        assertTrue(intern1b.preferCpuVisionBackend)
+    } // Close testCompactVlmFormatsAndAliases test
 
     @Test // Mark test verifying IndicBlockOcrEngine ligature refinement and lifecycle
     fun testIndicBlockOcrEngineTranscriptionAndLigatures() { // Verify Devanagari NFC ligature synthesis and engine cleanup
@@ -604,8 +619,14 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
 
     @Test // Mark test verifying AI model runtime frameworks and formats
     fun testAiModelTypeRuntimeFrameworkAndFormat() { // Verify runtime framework and file format classifications
-        assertEquals(com.example.scanocr.ai.AiRuntimeFramework.ONNX_RUNTIME, AiModelType.PALIGEMMA_2_3B.runtimeFramework) // Verify PaliGemma 2 runs on ONNX Runtime
-        assertEquals(".onnx", AiModelType.PALIGEMMA_2_3B.primaryFormat) // Verify .onnx format
+        assertEquals(com.example.scanocr.ai.AiRuntimeFramework.GOOGLE_LITERT, AiModelType.QWEN2_VL_2B.runtimeFramework)
+        assertEquals(".litertlm", AiModelType.QWEN2_VL_2B.primaryFormat)
+        assertEquals(com.example.scanocr.ai.AiRuntimeFramework.GOOGLE_LITERT, AiModelType.INTERNVL3_5_2B.runtimeFramework)
+        assertEquals(".litertlm", AiModelType.INTERNVL3_5_2B.primaryFormat)
+        assertEquals(com.example.scanocr.ai.AiRuntimeFramework.GOOGLE_LITERT, AiModelType.FASTVLM_0_5B.runtimeFramework)
+        assertEquals(".litertlm", AiModelType.FASTVLM_0_5B.primaryFormat)
+        assertEquals(com.example.scanocr.ai.AiRuntimeFramework.GOOGLE_LITERT, AiModelType.INTERNVL3_5_1B.runtimeFramework)
+        assertEquals(".litertlm", AiModelType.INTERNVL3_5_1B.primaryFormat)
     } // Close testAiModelTypeRuntimeFrameworkAndFormat test
 
     @Test // Mark test verifying DOCX generation omits all banners and headers

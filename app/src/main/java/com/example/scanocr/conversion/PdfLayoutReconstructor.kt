@@ -8,36 +8,37 @@ import com.example.scanocr.data.OcrBlockData // Reference OCR paragraph block da
 import com.example.scanocr.data.OcrLineData // Reference OCR recognized line data model
 import com.example.scanocr.data.ScannedPageData // Reference scanned document page data model
 import com.example.scanocr.data.TextAlignmentType // Reference horizontal alignment enum
-import kotlinx.coroutines.Dispatchers // Coroutine dispatchers for background IO execution
-import kotlinx.coroutines.withContext // Safe context switching to Dispatchers.IO
 import org.apache.poi.util.Units // Apache POI utility converting inches to OpenXML English Metric Units (EMUs)
 import org.apache.poi.xwpf.usermodel.BreakType // OpenXML explicit page break enumeration
 import org.apache.poi.xwpf.usermodel.ParagraphAlignment // OpenXML paragraph alignment enumeration
 import org.apache.poi.xwpf.usermodel.XWPFDocument // Apache POI root OpenXML Word document object
-import org.apache.poi.xwpf.usermodel.XWPFParagraph // OpenXML paragraph container holding styled text runs
-import org.apache.poi.xwpf.usermodel.XWPFTable // OpenXML table container for structured grid and column layouts
-import org.apache.poi.xwpf.usermodel.XWPFTableCell // OpenXML table cell container
+import org.apache.poi.xwpf.usermodel.XWPFParagraph // Apache POI paragraph container holding styled text runs
+import org.apache.poi.xwpf.usermodel.XWPFTable // Apache POI table container for structured grid and column layouts
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.STTabJc // OOXML tab stop alignment enum (RIGHT/CENTER)
 import java.io.BufferedOutputStream // 64 KB buffered output stream for high-performance disk writes
 import java.io.ByteArrayInputStream // Auto-closing input stream reading compressed JPEG byte arrays
 import java.io.ByteArrayOutputStream // In-memory buffer holding encoded JPEG bytes
 import java.io.File // Target file handle on filesystem
 import java.io.FileOutputStream // Raw file output stream for writing .docx files
 import java.math.BigInteger // BigInteger representing OpenXML twips dimensions (1/20th of a point)
-import java.text.Normalizer // Unicode NFC normalization for Indic matras and ligatures
 import kotlin.math.abs // Absolute value function for coordinate deltas
 import kotlin.math.max // Maximum function for bounding box bounds
 import kotlin.math.min // Minimum function for bounding box bounds
 
 /**
- * PdfLayoutReconstructor reconstructs format-accurate Microsoft Word (.docx) documents
- * from scanned PDF and image pages using clean-room algorithms:
- * 1. IndicDocLayout 133 MB / Heuristic segmentation into Paragraphs, Headings, Tables, Columns, Headers, Footers.
- * 2. Multi-column topological XY-cut reading order sorting.
- * 3. Fluid paragraph leading consolidation: lines where Delta y <= fontSize * 1.35 are unified
- *    into contiguous paragraphs, eliminating the "every line is a paragraph" flaw.
- * 4. Native Word table reconstruction: detects table grids, partitions OCR lines into rows/cells,
- *    and generates native OpenXML tables with styled cell borders.
- * 5. Multi-script typography preserving Devanagari (Nirmala UI / Mangal) and English (Calibri / Arial).
+ * PdfLayoutReconstructor reconstructs format-accurate, editable-first Microsoft Word (.docx)
+ * documents from scanned PDF and image pages:
+ * 1. Editable-first layout: omits giant full-page scan photos by default (embeds ONLY cropped
+ *    non-text figures/maps/diagrams detected via OpenCV inline at their real Y position, or the
+ *    full page when a page has zero OCR text).
+ * 2. OpenCV line-grid ruled table extraction + X-coordinate column alignment preserving empty
+ *    cells and fixed OOXML `<w:tblGrid>` / `<w:tcW>` proportional widths.
+ * 3. Native OOXML right-aligned tab stops (`<w:tabs><w:tab w:val="right"/></w:tabs>`) for
+ *    left/right split metadata, date, and signature rows.
+ * 4. Band-based multi-column XY-cut reading order via `IndicDocLayoutEngine`.
+ * 5. Genuine OOXML complex-script Devanagari & Indic typography (`w:rFonts w:cs`, `w:szCs`,
+ *    `w:bCs`, `w:lang w:bidi="hi-IN"`) so Microsoft Word, LibreOffice, and Google Docs render
+ *    Devanagari at exact calibrated point sizes.
  */
 class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents from scanned pages
     private val context: Context? = null, // Optional Android context for storage access and system services
@@ -47,22 +48,26 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
 
     companion object { // Define formatting, buffer, and typography constants
         private const val IO_BUFFER_SIZE = 65536 // 64 KB buffered output stream size
-        private const val JPEG_QUALITY = 95 // 95% JPEG quality for crisp visual document embedding
+        private const val JPEG_QUALITY = 92 // High-clarity JPEG quality for cropped figures
         private const val INITIAL_JPEG_BUFFER = 262144 // 256 KB initial byte buffer for JPEG compression
-        private const val FONT_STACK_INDIC = "Nirmala UI, Mangal, Arial Unicode MS, Calibri, Arial" // Font stack for Indic scripts
-        private const val FONT_STACK_LATIN = "Calibri, Arial" // Font stack for English and Latin scripts
         private const val ACCENT_COLOR_TITLE = "0D47A1" // Navy blue accent for primary titles
         private const val ACCENT_COLOR_HEADING = "1565C0" // Royal blue accent for section headings
-        private const val BORDER_COLOR_TABLE = "D3D3D3" // Light grey border color for table grids
+        private const val BORDER_COLOR_TABLE = "BDBDBD" // Clean medium-light grey border color for ruled table grids
     } // End of companion object
 
     /**
-     * Reconstruct and write a layout-accurate DOCX file to targetFile.
+     * Reconstruct and write a layout-accurate, editable-first DOCX file to [targetFile].
+     *
+     * @param embedFullPageImage Defaults to `false` (pure editable Word document embedding only
+     *   cropped non-text diagrams/figures). Set `true` only if you want full-page scan images pasted
+     *   above the editable text on every page.
      */
-    fun reconstructToDocx( // Build Word document using IndicDocLayout and Apache POI
+    @JvmOverloads
+    fun reconstructToDocx( // Build Word document using IndicDocLayout, OpenCV grid/figure analysis, and Apache POI
         pages: List<ScannedPageData>, // Ordered list of scanned document pages
         targetFile: File, // Destination .docx File on disk
-        format: PdfGenerationService.DocumentFormat = PdfGenerationService.DocumentFormat.A4 // Physical page size
+        format: PdfGenerationService.DocumentFormat = PdfGenerationService.DocumentFormat.A4, // Physical page size
+        embedFullPageImage: Boolean = false // Editable-first by default: omit giant top scan photo when text exists
     ): Boolean { // Return true if successful, false on exception
         return try { // Guard document reconstruction against exceptions
             XWPFDocument().use { document -> // Create and auto-close XWPFDocument
@@ -73,7 +78,7 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
                         insertPageBreak(document) // Add OpenXML page break
                     } // End inter-page break
 
-                    reconstructSinglePage(document, page, pageIndex, format) // Render page visual and layout elements
+                    reconstructSinglePage(document, page, pageIndex, format, embedFullPageImage) // Render page elements
                 } // End pages loop
 
                 BufferedOutputStream(FileOutputStream(targetFile), IO_BUFFER_SIZE).use { bos -> // Wrap FileOutputStream in 64 KB buffer
@@ -131,54 +136,125 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
         document: XWPFDocument, // Word document
         page: ScannedPageData, // Page data model
         pageIndex: Int, // 0-based page index
-        format: PdfGenerationService.DocumentFormat // Paper format
-    ) { // Render visual scan, section header, and structured layout elements
+        format: PdfGenerationService.DocumentFormat, // Paper format
+        embedFullPageImage: Boolean // Whether to paste full scan photo at top
+    ) { // Render editable structured elements (plus cropped figures or full scan only if requested/image-only)
         val bitmap = page.bitmap // Retrieve page bitmap
-        val imgW = (bitmap?.width ?: 1).coerceAtLeast(1) // Positive pixel width
-        val imgH = (bitmap?.height ?: 1).coerceAtLeast(1) // Positive pixel height
+        val imgW = (bitmap?.width ?: inferWidthFromBlocks(page.ocrBlocks)).coerceAtLeast(1) // Positive pixel width
+        val imgH = (bitmap?.height ?: inferHeightFromBlocks(page.ocrBlocks)).coerceAtLeast(1) // Positive pixel height
 
         val usableWidthTwips = when (format) { // Calculate printable content width in twips
             PdfGenerationService.DocumentFormat.A4 -> 11906 - 1440 // 10466 twips for A4
             PdfGenerationService.DocumentFormat.USLEGAL -> 12240 - 1440 // 10800 twips for Legal
         } // End usableWidthTwips
 
-        // 1. Embed visual scanned image at top of page
-        if (bitmap != null) { // Embed image if bitmap exists
-            embedPageImage(document, bitmap, pageIndex, usableWidthTwips, !page.ocrText.isNullOrBlank()) // Add visual image
-        } // End bitmap check
-
         val ocrBlocks = page.ocrBlocks // Read OCR blocks
-        if (ocrBlocks.isNullOrEmpty() && page.ocrText.isNullOrBlank()) { // Exit if page has no text
-            return // Page complete
-        } // End empty text check
+        val hasText = !ocrBlocks.isNullOrEmpty() || !page.ocrText.isNullOrBlank()
+        val langOverride = mapDetectedLanguageToCode(page.detectedLanguage)
 
-        // 2. Obtain layout bounding boxes via IndicDocLayout or Heuristic engine (Two-Stage Hybrid Pipeline)
-        val layoutBoxes = if (layoutEngine != null && bitmap != null) { // Prefer IndicDocLayout engine
-            layoutEngine.detectLayout(bitmap, ocrBlocks.orEmpty()) // Detect layout boxes
-        } else if (bitmap != null) { // Fallback to heuristic layout detection
-            IndicDocLayoutEngine().use { it.detectLayoutHeuristically(bitmap, ocrBlocks.orEmpty()) } // Run heuristic segmenter
-        } else { // Blank boxes fallback
-            emptyList() // Empty list
-        } // End layoutBoxes resolution
+        // 1. Editable-first mode: embed full-page scan ONLY when explicitly requested OR page has zero OCR text
+        if (bitmap != null && (embedFullPageImage || !hasText)) {
+            embedPageImage(document, bitmap, pageIndex, usableWidthTwips, hasTextBelow = hasText)
+        }
 
-        // 4. Render layout regions in topological reading order
-        if (layoutBoxes.isNotEmpty() && !ocrBlocks.isNullOrEmpty()) { // Render structured layout boxes
-            renderLayoutBoxes(document, bitmap, layoutBoxes, ocrBlocks, imgW, imgH, usableWidthTwips) // Render layout
-        } else if (!ocrBlocks.isNullOrEmpty()) { // Fallback to block rendering
-            for (block in ocrBlocks) { // Render each block
-                val p = document.createParagraph() // Create paragraph
-                renderBlockParagraph(p, block, usableWidthTwips, imgW) // Render block content with 2D placement
-            } // End blocks loop
-        } else { // Check raw text fallback
-            val rawOcr = page.ocrText // Read OCR text snapshot
-            if (!rawOcr.isNullOrBlank()) { // Fallback to raw text
-                renderRawTextFallback(document, rawOcr) // Render raw text
-            } // End raw text check
-        } // End layout branches
+        if (!hasText) return // Image-only page complete
+
+        // 2. Pre-detect physical ruled tables once per page via OpenCV morphology (exact row/col coordinates)
+        val ruledGrids = if (bitmap != null) {
+            OpenCvTableAndFigureDetector.detectRuledTables(bitmap)
+        } else {
+            emptyList()
+        }
+
+        // 3. Obtain layout bounding boxes via IndicDocLayout / OpenCV-assisted heuristic engine
+        val layoutBoxes = if (layoutEngine != null && bitmap != null) {
+            layoutEngine.detectLayout(bitmap, ocrBlocks.orEmpty())
+        } else if (bitmap != null) {
+            IndicDocLayoutEngine().use { it.detectLayoutHeuristically(bitmap, ocrBlocks.orEmpty()) }
+        } else if (!ocrBlocks.isNullOrEmpty()) {
+            buildHeuristicBoxesWithoutBitmap(ocrBlocks, imgW, imgH)
+        } else {
+            emptyList()
+        }
+
+        // 4. Render layout regions in topological multi-column reading order
+        if (layoutBoxes.isNotEmpty() && !ocrBlocks.isNullOrEmpty()) {
+            renderLayoutBoxes(
+                document = document,
+                pageBitmap = bitmap,
+                pageIndex = pageIndex,
+                layoutBoxes = layoutBoxes,
+                ruledGrids = ruledGrids,
+                ocrBlocks = ocrBlocks,
+                pageWidth = imgW,
+                pageHeight = imgH,
+                usableWidthTwips = usableWidthTwips,
+                langOverride = langOverride
+            )
+        } else if (!ocrBlocks.isNullOrEmpty()) {
+            for (block in ocrBlocks) {
+                val p = document.createParagraph()
+                renderBlockParagraph(p, block, usableWidthTwips, imgW, langOverride)
+            }
+        } else {
+            val rawOcr = page.ocrText
+            if (!rawOcr.isNullOrBlank()) {
+                renderRawTextFallback(document, rawOcr, langOverride)
+            }
+        }
     } // End reconstructSinglePage
 
+    private fun inferWidthFromBlocks(blocks: List<OcrBlockData>?): Int {
+        val maxRight = blocks?.mapNotNull { it.boundingBox?.right }?.maxOrNull() ?: 0
+        return if (maxRight > 100) maxRight + 40 else 1000
+    }
+
+    private fun inferHeightFromBlocks(blocks: List<OcrBlockData>?): Int {
+        val maxBottom = blocks?.mapNotNull { it.boundingBox?.bottom }?.maxOrNull() ?: 0
+        return if (maxBottom > 100) maxBottom + 40 else 1400
+    }
+
+    private fun mapDetectedLanguageToCode(displayName: String?): String? {
+        if (displayName.isNullOrBlank()) return null
+        val lower = displayName.lowercase()
+        return when {
+            lower.contains("marathi") -> "mr"
+            lower.contains("hindi") -> "hi"
+            lower.contains("gujarati") -> "gu"
+            lower.contains("bangla") || lower.contains("bengali") -> "bn"
+            lower.contains("kannada") -> "kn"
+            lower.contains("tamil") -> "ta"
+            lower.contains("telugu") -> "te"
+            lower.contains("english") -> "en"
+            else -> null
+        }
+    }
+
     /**
-     * Embeds the visual scanned page image scaled to fit the page width.
+     * Pure-JVM heuristic layout box creation when page bitmap is null (e.g., unit tests or text-only imports).
+     */
+    private fun buildHeuristicBoxesWithoutBitmap(
+        blocks: List<OcrBlockData>,
+        pageWidth: Int,
+        pageHeight: Int
+    ): List<LayoutBoundingBox> {
+        val raw = mutableListOf<LayoutBoundingBox>()
+        for (block in blocks) {
+            val rect = block.boundingBox ?: continue
+            val cat = when {
+                block.isHeading && block.fontSizePt >= 16 -> LayoutCategory.TITLE
+                block.isHeading && block.fontSizePt >= 13 -> LayoutCategory.SECTION_HEADING
+                block.isHeading -> LayoutCategory.SUB_HEADING
+                else -> LayoutCategory.PARAGRAPH
+            }
+            raw.add(LayoutBoundingBox(rect, cat, 0.9f))
+        }
+        return if (raw.isNotEmpty()) DocxLayoutGeometry.orderMultiColumnBands(raw, pageWidth, pageHeight) else emptyList()
+    }
+
+    /**
+     * Embeds a full scanned page image scaled to fit the page width (used only for image-only pages
+     * or when `embedFullPageImage = true`).
      */
     private fun embedPageImage( // Embed compressed JPEG picture in a centered paragraph
         document: XWPFDocument, // Word document
@@ -187,7 +263,7 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
         usableWidthTwips: Int, // Printable width in twips
         hasTextBelow: Boolean // Whether editable text follows on the same page
     ) { // Add JPEG picture run to document
-        val imgBytes = compressBitmapToJpeg(bitmap) // Compress to 95% JPEG byte array
+        val imgBytes = compressBitmapToJpeg(bitmap) // Compress to JPEG byte array
         val p = document.createParagraph() // Centered image paragraph
         p.alignment = ParagraphAlignment.CENTER // Center align
         val r = p.createRun() // Image run
@@ -196,7 +272,7 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
         val aspectRatio = bitmap.height.toDouble() / bitmap.width.toDouble().coerceAtLeast(1.0) // Aspect ratio
         var heightInches = widthInches * aspectRatio // Proportional height
 
-        val maxHeightInches = if (hasTextBelow) 4.5 else 9.0 // Cap image height to leave space for text
+        val maxHeightInches = if (hasTextBelow) 4.5 else 9.0 // Cap image height
         if (heightInches > maxHeightInches) { // Scale down if too tall
             val scale = maxHeightInches / heightInches // Uniform scale factor
             widthInches *= scale // Scale width
@@ -218,337 +294,470 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
     } // End embedPageImage
 
     /**
+     * Crops a detected genuine figure/diagram/map region from [pageBitmap] and embeds it inline
+     * at its exact reading-order vertical position inside the editable Word document.
+     */
+    private fun embedCroppedFigure( // Crop and embed a non-text visual diagram/map region cleanly
+        document: XWPFDocument,
+        pageBitmap: Bitmap?,
+        box: LayoutBoundingBox,
+        pageIndex: Int,
+        figureIndex: Int,
+        pageWidth: Int,
+        usableWidthTwips: Int
+    ) {
+        if (pageBitmap == null || pageBitmap.isRecycled) return
+        val l = box.left.coerceIn(0, pageBitmap.width - 1)
+        val t = box.top.coerceIn(0, pageBitmap.height - 1)
+        val r = box.right.coerceIn(l + 1, pageBitmap.width)
+        val b = box.bottom.coerceIn(t + 1, pageBitmap.height)
+        val w = r - l
+        val h = b - t
+        if (w < 40 || h < 40) return
+
+        val cropped = try {
+            Bitmap.createBitmap(pageBitmap, l, t, w, h)
+        } catch (_: Exception) {
+            return
+        }
+        try {
+            val imgBytes = compressBitmapToJpeg(cropped)
+            val p = document.createParagraph()
+            p.alignment = ParagraphAlignment.CENTER
+            p.spacingBefore = 100
+            p.spacingAfter = 100
+            val run = p.createRun()
+
+            // Scale proportionally to its physical width fraction on the page (clamped neatly)
+            val widthFraction = (w.toDouble() / pageWidth.toDouble().coerceAtLeast(1.0)).coerceIn(0.28, 0.90)
+            var widthInches = (usableWidthTwips / 1440.0) * widthFraction
+            val aspect = h.toDouble() / w.toDouble().coerceAtLeast(1.0)
+            var heightInches = widthInches * aspect
+            val maxFigureHeightIn = 4.8
+            if (heightInches > maxFigureHeightIn) {
+                val s = maxFigureHeightIn / heightInches
+                widthInches *= s
+                heightInches = maxFigureHeightIn
+            }
+
+            ByteArrayInputStream(imgBytes).use { stream ->
+                run.addPicture(
+                    stream,
+                    XWPFDocument.PICTURE_TYPE_JPEG,
+                    "page_${pageIndex + 1}_figure_${figureIndex + 1}.jpg",
+                    Units.toEMU(widthInches),
+                    Units.toEMU(heightInches)
+                )
+            }
+        } finally {
+            if (!cropped.isRecycled) cropped.recycle()
+        }
+    } // End embedCroppedFigure
+
+    /**
      * Renders detected layout boxes in sequential reading order:
-     * - Dispatches TABLE boxes to native Word table reconstruction.
-     * - Dispatches multi-column sections to borderless layout tables.
-     * - Dispatches headings and paragraphs with fluid leading consolidation.
+     * - Dispatches FIGURE boxes to cropped inline diagram embedding.
+     * - Dispatches TABLE boxes to OpenCV-ruled or X-aligned Word table reconstruction.
+     * - Dispatches headings, headers/footers, right-tabbed rows, and fluid paragraphs.
      */
     private fun renderLayoutBoxes( // Dispatch layout boxes to appropriate Word element builders
         document: XWPFDocument, // Word document
         pageBitmap: Bitmap?, // Scanned page bitmap
-        layoutBoxes: List<LayoutBoundingBox>, // Classified bounding boxes
+        pageIndex: Int, // 0-based page index
+        layoutBoxes: List<LayoutBoundingBox>, // Classified bounding boxes in reading order
+        ruledGrids: List<RuledTableGrid>, // OpenCV-detected physical ruled table grids
         ocrBlocks: List<OcrBlockData>, // OCR text blocks
         pageWidth: Int, // Page pixel width
         pageHeight: Int, // Page pixel height
-        usableWidthTwips: Int // Printable width in twips
+        usableWidthTwips: Int, // Printable width in twips
+        langOverride: String? // Optional page BCP-47 language override
     ) { // Iterate layout boxes and reconstruct native elements
         val consumedBlocks = mutableSetOf<OcrBlockData>() // Track blocks consumed by layout regions
+        var figureCounter = 0
 
         for (box in layoutBoxes) { // Iterate boxes in reading order
-            // Find OCR blocks intersecting or contained within this layout box
-            val enclosedBlocks = ocrBlocks.filter { block -> // Filter blocks inside box
-                val r = block.boundingBox // Get block rect
-                r != null && box.rect.intersects(r.left, r.top, r.right, r.bottom) // Intersection test
-            } // End filter
+            if (box.category == LayoutCategory.FIGURE || box.category == LayoutCategory.CHART) {
+                embedCroppedFigure(document, pageBitmap, box, pageIndex, figureCounter++, pageWidth, usableWidthTwips)
+                continue
+            }
+
+            // Find OCR blocks not yet consumed whose center or significant area lies inside this layout box
+            val enclosedBlocks = ocrBlocks.filter { block ->
+                if (block in consumedBlocks) return@filter false
+                val r = block.boundingBox ?: return@filter false
+                box.contains(r.centerX(), r.centerY()) || box.intersects(r)
+            }
 
             if (enclosedBlocks.isEmpty()) continue // Skip empty layout regions
             consumedBlocks.addAll(enclosedBlocks) // Mark blocks as consumed
 
             when (box.category) { // Branch on layout category
-                LayoutCategory.TABLE -> { // Render native Word table grid
-                    reconstructTableGrid(document, pageBitmap, box, enclosedBlocks, usableWidthTwips, pageWidth, pageHeight) // Build table
+                LayoutCategory.TABLE -> { // Render native Word table grid with exact X-column alignment
+                    val matchingGrid = ruledGrids.firstOrNull { g ->
+                        val ox = max(0, min(g.right, box.right) - max(g.left, box.left))
+                        val oy = max(0, min(g.bottom, box.bottom) - max(g.top, box.top))
+                        ox > 0 && oy > 0
+                    }
+                    reconstructTableGrid(
+                        document = document,
+                        pageBitmap = pageBitmap,
+                        tableBox = box,
+                        ruledGrid = matchingGrid,
+                        blocks = enclosedBlocks,
+                        usableWidthTwips = usableWidthTwips,
+                        pageWidth = pageWidth,
+                        langOverride = langOverride
+                    )
                 } // End TABLE
-                LayoutCategory.TITLE, LayoutCategory.SECTION_HEADING, LayoutCategory.SUB_HEADING -> { // Render styled heading
-                    renderHeading(document, pageBitmap, box, enclosedBlocks, usableWidthTwips, pageWidth) // Build heading
+                LayoutCategory.TITLE, LayoutCategory.SECTION_HEADING, LayoutCategory.SUB_HEADING -> {
+                    renderHeading(document, pageBitmap, box, enclosedBlocks, usableWidthTwips, pageWidth, langOverride)
                 } // End headings
-                LayoutCategory.HEADER -> { // Render page header
-                    renderHeaderOrFooter(document, enclosedBlocks, isHeader = true) // Build header
+                LayoutCategory.HEADER -> {
+                    renderHeaderOrFooter(document, enclosedBlocks, isHeader = true, langOverride = langOverride)
                 } // End HEADER
-                LayoutCategory.FOOTER, LayoutCategory.PAGE_NUMBER -> { // Render page footer
-                    renderHeaderOrFooter(document, enclosedBlocks, isHeader = false) // Build footer
+                LayoutCategory.FOOTER, LayoutCategory.PAGE_NUMBER -> {
+                    renderHeaderOrFooter(document, enclosedBlocks, isHeader = false, langOverride = langOverride)
                 } // End FOOTER
-                else -> { // Standard paragraph or multi-line prose block
-                    renderFluidParagraph(document, enclosedBlocks, usableWidthTwips, pageWidth) // Apply fluid leading consolidation
+                else -> {
+                    renderFluidParagraph(document, enclosedBlocks, usableWidthTwips, pageWidth, langOverride)
                 } // End default paragraph
             } // End category when
         } // End layoutBoxes loop
 
-        // Render any orphan blocks that were not enclosed in a layout box
-        val remainingBlocks = ocrBlocks.filter { it !in consumedBlocks } // Find unconsumed blocks
-        for (orphan in remainingBlocks) { // Process orphan blocks
-            val p = document.createParagraph() // Create paragraph
-            renderBlockParagraph(p, orphan, usableWidthTwips, pageWidth) // Render block
-        } // End remaining blocks
+        // Render any orphan blocks not enclosed in a layout box
+        val remainingBlocks = ocrBlocks.filter { it !in consumedBlocks }
+        for (orphan in remainingBlocks) {
+            val p = document.createParagraph()
+            renderBlockParagraph(p, orphan, usableWidthTwips, pageWidth, langOverride)
+        }
     } // End renderLayoutBoxes
 
     /**
-     * Fluid paragraph leading consolidation:
-     * Consolidates consecutive OCR lines where vertical delta <= fontSize * 1.35 into contiguous
-     * paragraph runs, avoiding the common bug of creating an empty paragraph per line.
+     * Fluid paragraph leading consolidation with native right-aligned tab-stop support:
+     * - Groups horizontally paired left + flush-right lines on the same visual row into a single
+     *   Word paragraph with a genuine OOXML `<w:tabs><w:tab w:val="right" w:pos="..."/></w:tabs>`.
+     * - Consolidates consecutive wrapped body lines where `Delta y <= lineHeight * 1.35` into
+     *   contiguous paragraphs with proper single-space separation and real `w:cs` Devanagari fonts.
      */
-    private fun renderFluidParagraph( // Consolidate lines into flowing paragraphs
+    private fun renderFluidParagraph( // Consolidate lines into flowing paragraphs and right-tabbed rows
         document: XWPFDocument, // Word document
         blocks: List<OcrBlockData>, // Blocks belonging to this paragraph region
         usableWidthTwips: Int = 10466, // Printable page width in twips
-        pageWidth: Int = 1 // Source page pixel width
-    ) { // Merge lines and emit formatted paragraphs
-        val allLines = blocks.flatMap { it.lines }.sortedBy { it.boundingBox?.top ?: 0 } // Sort lines top-to-bottom
-        if (allLines.isEmpty()) return // Exit if empty
+        pageWidth: Int = 1, // Source page pixel width
+        langOverride: String? = null
+    ) {
+        val rawLines = blocks.flatMap { block ->
+            block.lines.map { line -> Pair(block, line) }
+        }.filter { it.second.text.isNotBlank() }
+        if (rawLines.isEmpty()) return
 
-        var currentParagraph: XWPFParagraph? = null // Active paragraph
-        var prevLine: OcrLineData? = null // Previous line reference
+        // Convert to spatial TextLineBox where bounding boxes are available to detect split left/right tab rows
+        val hasBoxes = rawLines.all { it.second.boundingBox != null }
+        if (hasBoxes && pageWidth > 0) {
+            val lineBoxes = rawLines.map { (blk, ln) ->
+                val b = ln.boundingBox!!
+                TextLineBox(
+                    text = ln.text.trim(),
+                    left = b.left,
+                    top = b.top,
+                    right = b.right,
+                    bottom = b.bottom,
+                    isHeading = ln.isTitleOrHeading || blk.isHeading,
+                    fontSizePt = blk.fontSizePt.coerceIn(8, 22),
+                    confidence = ln.confidence
+                )
+            }
+            val visualRows = DocxLayoutGeometry.groupLinesIntoVisualRows(lineBoxes)
+            var currentParagraph: XWPFParagraph? = null
+            var prevRowBottom = Int.MIN_VALUE
+            var prevRowLeft = Int.MIN_VALUE
+            var prevRowHeight = 24
+            val firstBlock = blocks.firstOrNull()
+            val detectedAlignment = firstBlock?.alignment ?: TextAlignmentType.LEFT
 
-        for (line in allLines) { // Walk through sorted lines
-            val lineText = line.text.trim() // Trim line text
-            if (lineText.isBlank()) continue // Skip blank lines
+            for (rowLines in visualRows) {
+                val splitRow = DocxLayoutGeometry.detectSplitTabRow(rowLines, pageWidth, usableWidthTwips)
+                if (splitRow != null) {
+                    // Emit dedicated paragraph with genuine OOXML right-aligned tab stop
+                    currentParagraph = null
+                    val tabPara = document.createParagraph()
+                    tabPara.spacingBefore = 60
+                    tabPara.spacingAfter = 40
+                    tabPara.alignment = ParagraphAlignment.LEFT
+                    OoxmlStyleHelper.applyTabStop(tabPara, splitRow.tabPosTwips, STTabJc.RIGHT)
 
-            val box = line.boundingBox // Line pixel bounding box
-            val prevBox = prevLine?.boundingBox // Previous line bounding box
+                    val leftRaw = splitRow.leftLines.joinToString(" ") { it.text }
+                    val rightRaw = splitRow.rightLines.joinToString(" ") { it.text }
+                    val leftNorm = blockOcrEngine?.refineIndicText(leftRaw) ?: IndicOrthographicCorrector.correctText(leftRaw)
+                    val rightNorm = blockOcrEngine?.refineIndicText(rightRaw) ?: IndicOrthographicCorrector.correctText(rightRaw)
+                    val rowPt = splitRow.leftLines.firstOrNull()?.fontSizePt?.toDouble() ?: 11.0
+                    val rowBold = splitRow.leftLines.any { it.isHeading }
 
-            val isNewParagraph = if (prevBox != null && box != null) { // Evaluate fluid leading condition
-                val deltaY = box.top - prevBox.bottom // Measure vertical pixel gap between lines
-                val estimatedLineHeight = (prevBox.bottom - prevBox.top).coerceAtLeast(1) // Baseline line height
-                val maxLeadingThreshold = estimatedLineHeight * 1.35f // 1.35x leading threshold
-                val indentDelta = abs(box.left - prevBox.left) // Measure horizontal indentation shift
-                deltaY > maxLeadingThreshold || indentDelta > 20 // New paragraph if gap or indent is large
-            } else { // First line starts a new paragraph
-                true // Initialize first paragraph
-            } // End isNewParagraph check
+                    val leftRun = tabPara.createRun()
+                    leftRun.setText(leftNorm)
+                    OoxmlStyleHelper.applyRunTypography(leftRun, leftNorm, rowPt, rowBold, overrideLangCode = langOverride)
+                    leftRun.addTab()
 
-            if (isNewParagraph || currentParagraph == null) { // Start a fresh Word paragraph
-                currentParagraph = document.createParagraph() // Create paragraph
-                currentParagraph.spacingBefore = if (prevLine == null) 80 else 40 // Spacing before paragraph
-                currentParagraph.spacingAfter = 40 // Spacing after paragraph
-                val firstBlock = blocks.firstOrNull() // Reference first block
-                val detectedAlignment = firstBlock?.alignment ?: TextAlignmentType.LEFT // Alignment
-                currentParagraph.alignment = mapAlignment(detectedAlignment) // Set alignment
+                    val rightRun = tabPara.createRun()
+                    rightRun.setText(rightNorm)
+                    OoxmlStyleHelper.applyRunTypography(rightRun, rightNorm, rowPt, splitRow.rightLines.any { it.isHeading }, overrideLangCode = langOverride)
 
-                // Apply 2D plane horizontal left indentation matching physical paper coordinates
-                if (box != null && pageWidth > 0) { // Check line bounding box and valid page width
-                    val lineLeftRatio = (box.left.toFloat() / pageWidth).coerceIn(0f, 0.85f) // Compute left margin ratio
-                    if (lineLeftRatio > 0.04f && detectedAlignment != TextAlignmentType.CENTER) { // Indent if placed past base margin
-                        val indentTwips = ((lineLeftRatio - 0.04f) * usableWidthTwips).toInt() // Convert ratio to twips
-                        currentParagraph.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt()) // Apply left indent
-                    } // End lineLeftRatio check
-                } // End box check
-            } // End currentParagraph initialization
+                    prevRowBottom = rowLines.maxOf { it.bottom }
+                    prevRowLeft = rowLines.minOf { it.left }
+                    prevRowHeight = max(1, prevRowBottom - rowLines.minOf { it.top })
+                    continue
+                }
 
-            val run = currentParagraph.createRun() // Create run in current paragraph
-            val normalized = blockOcrEngine?.refineIndicText(lineText) ?: IndicOrthographicCorrector.correctText(lineText) // Normalize Indic script matras via corrector
-            val hasIndic = normalized.any { it.code in 0x0900..0x0D7F } // Check for Indic script characters
-            run.setText(normalized) // Set text
-            run.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Select appropriate font stack
+                // Normal visual row: merge fragments left-to-right into one logical line
+                val mergedText = rowLines.joinToString(" ") { it.text }.trim()
+                if (mergedText.isEmpty()) continue
+                val rowTop = rowLines.minOf { it.top }
+                val rowBottom = rowLines.maxOf { it.bottom }
+                val rowLeft = rowLines.minOf { it.left }
+                val rowHeight = max(1, rowBottom - rowTop)
 
-            // Proportional relative font sizing based on bounding box height
-            val blockFontSize = blocks.firstOrNull()?.fontSizePt ?: 11 // Read block font size metadata
-            val lineBoxHeight = line.boundingBox?.height() ?: 0 // Read line bounding box height
-            val relativePt = if (lineBoxHeight > 0 && pageWidth > 0) { // Estimate font size from relative glyph height
-                val heightRatio = lineBoxHeight.toFloat() / (pageWidth * 1.414f) // Estimate relative height on A4/Letter
-                when { // Classify font size
-                    heightRatio > 0.035f -> 18 // Large title (>3.5% page height)
-                    heightRatio > 0.024f -> 14 // Major heading (>2.4% page height)
-                    heightRatio > 0.018f -> 12 // Subheading (>1.8% page height)
-                    heightRatio < 0.012f -> 9 // Small caption/footnote (<1.2% page height)
-                    else -> blockFontSize.coerceIn(10, 12) // Standard body text
-                } // End when
-            } else { // Fallback to block font size
-                blockFontSize.coerceIn(9, 20) // Use block font size
-            } // End relativePt resolution
-            run.fontSize = relativePt // Apply proportional font size
-            if (line.isTitleOrHeading || relativePt >= 14) { // Apply bold weight to headings and titles
-                run.isBold = true // Bold weight
-            } // End heading bold check
+                val isNewParagraph = if (currentParagraph != null && prevRowBottom != Int.MIN_VALUE) {
+                    val deltaY = rowTop - prevRowBottom
+                    val maxLeadingThreshold = prevRowHeight * 1.35f
+                    val indentDelta = abs(rowLeft - prevRowLeft)
+                    deltaY > maxLeadingThreshold || indentDelta > max(24, (pageWidth * 0.03f).toInt())
+                } else {
+                    true
+                }
 
-            if (!isNewParagraph) { // If continuing in the same paragraph, add a trailing space
-                run.setText(" ") // Separation space between consolidated lines
-            } // End space separator
+                if (isNewParagraph || currentParagraph == null) {
+                    currentParagraph = document.createParagraph()
+                    currentParagraph.spacingBefore = if (prevRowBottom == Int.MIN_VALUE) 80 else 40
+                    currentParagraph.spacingAfter = 40
+                    currentParagraph.alignment = mapAlignment(detectedAlignment)
 
-            prevLine = line // Update prevLine reference
-        } // End lines loop
+                    val lineLeftRatio = (rowLeft.toFloat() / pageWidth).coerceIn(0f, 0.85f)
+                    if (lineLeftRatio > 0.04f && detectedAlignment != TextAlignmentType.CENTER && detectedAlignment != TextAlignmentType.RIGHT) {
+                        val indentTwips = ((lineLeftRatio - 0.04f) * usableWidthTwips).toInt()
+                        currentParagraph.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt())
+                    }
+                }
+
+                val normalized = blockOcrEngine?.refineIndicText(mergedText)
+                    ?: IndicOrthographicCorrector.correctText(mergedText, rowLines.map { it.confidence }.average().toFloat())
+                val displayText = if (!isNewParagraph) " $normalized" else normalized // Clean space separator BEFORE continuation line!
+
+                val run = currentParagraph.createRun()
+                run.setText(displayText)
+                val fontSizePt = estimateLineFontSizePt(rowLines.first().fontSizePt, rowHeight, pageWidth)
+                val isBold = rowLines.any { it.isHeading } || fontSizePt >= 14
+                OoxmlStyleHelper.applyRunTypography(
+                    run = run,
+                    text = displayText,
+                    fontSizePt = fontSizePt.toDouble(),
+                    isBold = isBold,
+                    overrideLangCode = langOverride
+                )
+
+                prevRowBottom = rowBottom
+                prevRowLeft = rowLeft
+                prevRowHeight = rowHeight
+            }
+            return
+        }
+
+        // Fallback when line bounding boxes are absent
+        for ((block, line) in rawLines) {
+            val p = document.createParagraph()
+            p.spacingBefore = 40
+            p.spacingAfter = 40
+            p.alignment = mapAlignment(block.alignment)
+            val normalized = blockOcrEngine?.refineIndicText(line.text.trim())
+                ?: IndicOrthographicCorrector.correctText(line.text.trim(), line.confidence)
+            val run = p.createRun()
+            run.setText(normalized)
+            OoxmlStyleHelper.applyRunTypography(
+                run = run,
+                text = normalized,
+                fontSizePt = block.fontSizePt.coerceIn(9, 20).toDouble(),
+                isBold = line.isTitleOrHeading || block.isHeading,
+                overrideLangCode = langOverride
+            )
+        }
     } // End renderFluidParagraph
 
+    private fun estimateLineFontSizePt(blockFontSize: Int, lineBoxHeight: Int, pageWidth: Int): Int {
+        if (blockFontSize in 8..24) {
+            // Prefer calibrated TypographyEstimator size stored on the block
+            return blockFontSize
+        }
+        return if (lineBoxHeight > 0 && pageWidth > 0) {
+            val heightRatio = lineBoxHeight.toFloat() / (pageWidth * 1.414f)
+            when {
+                heightRatio > 0.035f -> 18
+                heightRatio > 0.024f -> 14
+                heightRatio > 0.018f -> 12
+                heightRatio < 0.012f -> 9
+                else -> 11
+            }
+        } else {
+            11
+        }
+    }
+
     /**
-     * Inspects the page bitmap within the layout region to detect whether visible grid lines
-     * or table ruling borders are physically present in the original document image.
-     * Returns true only if genuine ruling lines (horizontal/vertical lines) are detected,
-     * preventing artificial grid lines on plain text, forms, or borderless tables.
+     * Inspects the page bitmap within [rect] to detect whether visible grid lines or table ruling
+     * borders are physically present in the original document image.
+     * Uses fast OpenCV morphological line detection when OpenCV is available, falling back to
+     * scanline dark-run analysis otherwise.
      */
     fun hasVisibleGridLines(bitmap: Bitmap?, rect: Rect): Boolean { // Check for physical grid lines in image
-        if (bitmap == null || rect.width() <= 20 || rect.height() <= 20) return false // Require non-null bitmap with reasonable dimensions
-        val clampedL = rect.left.coerceIn(0, bitmap.width - 1) // Clamp left boundary to bitmap width
-        val clampedT = rect.top.coerceIn(0, bitmap.height - 1) // Clamp top boundary to bitmap height
-        val clampedR = rect.right.coerceIn(clampedL + 1, bitmap.width) // Clamp right boundary to bitmap width
-        val clampedB = rect.bottom.coerceIn(clampedT + 1, bitmap.height) // Clamp bottom boundary to bitmap height
-        val regionW = clampedR - clampedL // Compute region width in pixels
-        val regionH = clampedB - clampedT // Compute region height in pixels
-        if (regionW < 30 || regionH < 30) return false // Skip degenerate regions under 30x30 pixels
+        if (bitmap == null || rect.width() <= 20 || rect.height() <= 20) return false
+        OpenCvTableAndFigureDetector.hasVisibleGridLinesOpenCv(bitmap, rect)?.let { return it }
 
-        val stepY = max(2, regionH / 60) // Step vertically sampling up to 60 horizontal scanlines
-        var horizontalLineCount = 0 // Count detected continuous horizontal ruling lines
+        val clampedL = rect.left.coerceIn(0, bitmap.width - 1)
+        val clampedT = rect.top.coerceIn(0, bitmap.height - 1)
+        val clampedR = rect.right.coerceIn(clampedL + 1, bitmap.width)
+        val clampedB = rect.bottom.coerceIn(clampedT + 1, bitmap.height)
+        val regionW = clampedR - clampedL
+        val regionH = clampedB - clampedT
+        if (regionW < 30 || regionH < 30) return false
 
-        // Sample horizontal scanlines to find continuous dark ruling lines
-        var y = clampedT + 4 // Start slightly inside top edge
-        while (y < clampedB - 4) { // Traverse vertical scan range
-            var darkRun = 0 // Track continuous dark pixel sequence length
-            var maxDarkRun = 0 // Track longest continuous dark pixel sequence
-            var darkPixelCount = 0 // Total dark pixels along this scanline
+        val stepY = max(2, regionH / 60)
+        var horizontalLineCount = 0
+        var y = clampedT + 4
+        while (y < clampedB - 4) {
+            var darkRun = 0
+            var maxDarkRun = 0
+            var darkPixelCount = 0
+            for (x in clampedL until clampedR) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                val luminance = (r * 299 + g * 587 + b * 114) / 1000
+                if (luminance < 140) {
+                    darkPixelCount++
+                    darkRun++
+                    if (darkRun > maxDarkRun) maxDarkRun = darkRun
+                } else {
+                    darkRun = 0
+                }
+            }
+            if (maxDarkRun > (regionW * 0.35f) && darkPixelCount > (regionW * 0.40f)) {
+                horizontalLineCount++
+                y += 6
+            } else {
+                y += stepY
+            }
+        }
 
-            for (x in clampedL until clampedR) { // Scan pixels across horizontal scanline
-                val pixel = bitmap.getPixel(x, y) // Read ARGB pixel
-                val r = (pixel shr 16) and 0xFF // Extract red component
-                val g = (pixel shr 8) and 0xFF // Extract green component
-                val b = pixel and 0xFF // Extract blue component
-                val luminance = (r * 299 + g * 587 + b * 114) / 1000 // Compute perceived luminance
-                if (luminance < 140) { // Test if pixel is significantly darker than background paper
-                    darkPixelCount++ // Increment dark pixel count
-                    darkRun++ // Increment continuous dark run
-                    if (darkRun > maxDarkRun) maxDarkRun = darkRun // Update maximum continuous run
-                } else { // Light background pixel
-                    darkRun = 0 // Reset continuous run counter
-                } // End luminance check
-            } // End horizontal scan
+        val stepX = max(2, regionW / 60)
+        var verticalLineCount = 0
+        var x = clampedL + 4
+        while (x < clampedR - 4) {
+            var darkRun = 0
+            var maxDarkRun = 0
+            var darkPixelCount = 0
+            for (scanY in clampedT until clampedB) {
+                val pixel = bitmap.getPixel(x, scanY)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                val luminance = (r * 299 + g * 587 + b * 114) / 1000
+                if (luminance < 140) {
+                    darkPixelCount++
+                    darkRun++
+                    if (darkRun > maxDarkRun) maxDarkRun = darkRun
+                } else {
+                    darkRun = 0
+                }
+            }
+            if (maxDarkRun > (regionH * 0.35f) && darkPixelCount > (regionH * 0.40f)) {
+                verticalLineCount++
+                x += 6
+            } else {
+                x += stepX
+            }
+        }
 
-            // A visible horizontal ruling line spans continuously across at least 35% of the table width
-            if (maxDarkRun > (regionW * 0.35f) && darkPixelCount > (regionW * 0.40f)) { // Identify ruling line
-                horizontalLineCount++ // Increment ruling line count
-                y += 6 // Skip ahead to avoid double-counting thick lines
-            } else { // No line at this scanline
-                y += stepY // Step to next scanline
-            } // End line check
-        } // End horizontal scanlines loop
-
-        val stepX = max(2, regionW / 60) // Step horizontally sampling up to 60 vertical scanlines
-        var verticalLineCount = 0 // Count detected continuous vertical ruling lines
-
-        // Sample vertical scanlines to find continuous dark ruling lines
-        var x = clampedL + 4 // Start slightly inside left edge
-        while (x < clampedR - 4) { // Traverse horizontal scan range
-            var darkRun = 0 // Track continuous dark pixel sequence length
-            var maxDarkRun = 0 // Track longest continuous dark pixel sequence
-            var darkPixelCount = 0 // Total dark pixels along this scanline
-
-            for (scanY in clampedT until clampedB) { // Scan pixels down vertical scanline
-                val pixel = bitmap.getPixel(x, scanY) // Read ARGB pixel
-                val r = (pixel shr 16) and 0xFF // Extract red component
-                val g = (pixel shr 8) and 0xFF // Extract green component
-                val b = pixel and 0xFF // Extract blue component
-                val luminance = (r * 299 + g * 587 + b * 114) / 1000 // Compute perceived luminance
-                if (luminance < 140) { // Test if pixel is significantly darker than background paper
-                    darkPixelCount++ // Increment dark pixel count
-                    darkRun++ // Increment continuous dark run
-                    if (darkRun > maxDarkRun) maxDarkRun = darkRun // Update maximum continuous run
-                } else { // Light background pixel
-                    darkRun = 0 // Reset continuous run counter
-                } // End luminance check
-            } // End vertical scan
-
-            // A visible vertical ruling line spans continuously down at least 35% of the table height
-            if (maxDarkRun > (regionH * 0.35f) && darkPixelCount > (regionH * 0.40f)) { // Identify vertical ruling line
-                verticalLineCount++ // Increment ruling line count
-                x += 6 // Skip ahead to avoid double-counting thick lines
-            } else { // No line at this scanline
-                x += stepX // Step to next scanline
-            } // End line check
-        } // End vertical scanlines loop
-
-        // A genuine visible table grid requires both horizontal and vertical ruling lines, or at least 3 horizontal lines
-        return (horizontalLineCount >= 2 && verticalLineCount >= 1) || horizontalLineCount >= 3 // Return true only if physical grid exists
+        return (horizontalLineCount >= 2 && verticalLineCount >= 1) || horizontalLineCount >= 3
     } // End hasVisibleGridLines
 
     /**
-     * Reconstructs a native Word table grid from OCR blocks detected within a TABLE layout region.
+     * Reconstructs a native Word table grid from OCR lines inside [tableBox]:
+     * - Uses OpenCV [ruledGrid] horizontal/vertical ruling coordinates when physically ruled.
+     * - Uses X-coordinate column interval clustering (`DocxLayoutGeometry.alignLinesToColumnGrid`)
+     *   for borderless tables so missing cells NEVER shift right-hand columns left.
+     * - Writes fixed `<w:tblGrid>` + `<w:tcW>` proportional widths and real OOXML `w:cs` fonts.
      */
-    private fun reconstructTableGrid( // Partition blocks into rows and columns and emit native OpenXML table
-        document: XWPFDocument, // Word document
-        pageBitmap: Bitmap?, // Scanned page bitmap to inspect for physical ruling lines
-        tableBox: LayoutBoundingBox, // Table bounding region
-        blocks: List<OcrBlockData>, // OCR blocks falling inside table
-        usableWidthTwips: Int, // Printable width in twips
-        pageWidth: Int, // Source page pixel width
-        pageHeight: Int // Source page pixel height
-    ) { // Group blocks into row clusters and column cells
-        if (blocks.isEmpty()) return // Skip empty table
+    private fun reconstructTableGrid( // Partition lines into exact X-aligned cells and emit fixed-grid OOXML table
+        document: XWPFDocument,
+        pageBitmap: Bitmap?,
+        tableBox: LayoutBoundingBox,
+        ruledGrid: RuledTableGrid?,
+        blocks: List<OcrBlockData>,
+        usableWidthTwips: Int,
+        pageWidth: Int,
+        langOverride: String?
+    ) {
+        if (blocks.isEmpty()) return
 
-        // 1. Group blocks into horizontal row bands based on vertical overlap
-        val sortedBlocks = blocks.sortedBy { it.boundingBox?.top ?: 0 } // Sort blocks top-to-bottom
-        val rows = mutableListOf<MutableList<OcrBlockData>>() // Accumulate rows
+        // Extract individual line boxes (preserving spatial accuracy even if blocks grouped multi-column lines)
+        val lineBoxes = blocks.flatMap { blk ->
+            if (blk.lines.isNotEmpty()) {
+                blk.lines.mapNotNull { ln ->
+                    val b = ln.boundingBox ?: blk.boundingBox ?: return@mapNotNull null
+                    val txt = ln.text.trim()
+                    if (txt.isEmpty()) return@mapNotNull null
+                    TextLineBox(txt, b.left, b.top, b.right, b.bottom, ln.isTitleOrHeading || blk.isHeading, blk.fontSizePt, ln.confidence)
+                }
+            } else {
+                emptyList()
+            }
+        }
+        if (lineBoxes.isEmpty()) return
 
-        for (block in sortedBlocks) { // Walk blocks
-            val bRect = block.boundingBox ?: continue // Read box
-            var placed = false // Placement flag
+        val hasVisibleBorders = ruledGrid?.hasVisibleBorders ?: hasVisibleGridLines(pageBitmap, tableBox.rect)
+        val alignedGrid = if (ruledGrid != null) {
+            DocxLayoutGeometry.assignLinesToRuledGrid(lineBoxes, ruledGrid)
+        } else {
+            DocxLayoutGeometry.alignLinesToColumnGrid(lineBoxes, pageWidth, hasVisibleBorders)
+        }
 
-            for (row in rows) { // Check existing row clusters
-                val rowRep = row.first().boundingBox ?: continue // Row representative box
-                val overlapTop = max(bRect.top, rowRep.top) // Overlap top
-                val overlapBottom = min(bRect.bottom, rowRep.bottom) // Overlap bottom
-                val overlapH = max(0, overlapBottom - overlapTop) // Overlap height
-                val minH = min(bRect.height(), rowRep.height()).coerceAtLeast(1) // Shorter box height
+        val numRows = alignedGrid.rows.size
+        val numCols = alignedGrid.columns.size.coerceAtLeast(1)
+        if (numRows == 0) return
 
-                if ((overlapH.toFloat() / minH) > 0.40f) { // Vertical overlap exceeds 40%
-                    row.add(block) // Add block to this row
-                    placed = true // Mark placed
-                    break // Stop checking rows
-                } // End overlap check
-            } // End rows loop
+        val table = document.createTable(numRows, numCols)
+        applyTableBorders(table, alignedGrid.hasVisibleBorders)
 
-            if (!placed) { // Start new row
-                rows.add(mutableListOf(block)) // New row list
-            } // End !placed
-        } // End blocks loop
+        val colWidthsTwips = DocxLayoutGeometry.computeProportionalColumnWidths(alignedGrid.columns, usableWidthTwips)
+        OoxmlStyleHelper.applyFixedTableColumnWidths(table, colWidthsTwips, usableWidthTwips)
 
-        if (rows.isEmpty()) return // Ensure rows exist
+        for (rIndex in 0 until numRows) {
+            val row = table.getRow(rIndex) ?: table.createRow()
+            val rowCells = alignedGrid.rows[rIndex]
+            for (cIndex in 0 until numCols) {
+                val cell = row.getCell(cIndex) ?: row.addNewTableCell()
+                val cellLines = rowCells.getOrNull(cIndex).orEmpty()
+                val p = cell.paragraphs.firstOrNull() ?: cell.addParagraph()
+                p.spacingBefore = 30
+                p.spacingAfter = 30
 
-        // Sort cells within each row horizontally from left to right
-        for (row in rows) { // Sort cells in each row
-            row.sortBy { it.boundingBox?.left ?: 0 } // Sort left-to-right
-        } // End row sort loop
-
-        val maxCols = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1 // Determine table column count
-        val table = document.createTable(rows.size, maxCols) // Create OpenXML table
-        val hasVisibleBorders = hasVisibleGridLines(pageBitmap, tableBox.rect) // Detect physical ruling lines in original image
-        applyTableBorders(table, hasVisibleBorders) // Style with borders only if physically present in image
-
-        // Compute proportional column widths based on cell bounding boxes
-        val colWidthsTwips = IntArray(maxCols) { usableWidthTwips / maxCols } // Default equal distribution
-        val colSpanPix = IntArray(maxCols) // Accumulate pixel spans for each column
-        for (row in rows) { // Inspect column cell bounding boxes
-            for (cIndex in 0 until min(maxCols, row.size)) { // Traverse cells in row
-                val cellBox = row[cIndex].boundingBox // Read cell bounding box
-                if (cellBox != null && cellBox.width() > 0) { // Check valid width
-                    colSpanPix[cIndex] = max(colSpanPix[cIndex], cellBox.width()) // Record max cell width in column
-                } // End valid width check
-            } // End cells loop
-        } // End rows loop
-
-        val totalColPix = colSpanPix.sum() // Sum column pixel widths
-        if (totalColPix > 0) { // If column widths were measured
-            var remainingTwips = usableWidthTwips // Track remaining budget
-            for (c in 0 until maxCols - 1) { // Compute width for all but last column
-                val w = ((colSpanPix[c].toFloat() / totalColPix.toFloat()) * usableWidthTwips).toInt().coerceAtLeast(600) // Proportional twips
-                colWidthsTwips[c] = w // Store column width
-                remainingTwips -= w // Deduct from remaining budget
-            } // End cols loop
-            colWidthsTwips[maxCols - 1] = remainingTwips.coerceAtLeast(600) // Assign remainder to final column
-        } // End totalColPix check
-
-        for ((rIndex, rowBlocks) in rows.withIndex()) { // Populate table rows
-            val row = table.getRow(rIndex) ?: table.createRow() // Get or create row
-            for (cIndex in 0 until maxCols) { // Populate columns
-                val cell = row.getCell(cIndex) ?: row.addNewTableCell() // Get or create cell
-                try { // Set cell width
-                    cell.setWidth(colWidthsTwips[cIndex].toString()) // Set proportional twips width
-                } catch (_: Exception) { // Ignore unsupported schema exceptions
-                } // End cell width try-catch
-
-                val cellBlock = rowBlocks.getOrNull(cIndex) // Get block for this cell
-                val p = cell.paragraphs.firstOrNull() ?: cell.addParagraph() // Get cell paragraph
-                p.spacingBefore = 30 // Subtle cell padding
-                p.spacingAfter = 30 // Subtle cell padding
-
-                if (cellBlock != null) { // Populate text if block exists
-                    val cellText = cellBlock.lines.joinToString(" ") { it.text } // Join line text for table cell
-                    val text = blockOcrEngine?.refineIndicText(cellText) ?: IndicOrthographicCorrector.correctText(cellText) // Normalize text via corrector
-                    val r = p.createRun() // Create run
-                    r.setText(text) // Set text
-                    val hasIndic = text.any { it.code in 0x0900..0x0D7F } // Check for Indic
-                    r.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Font stack
-                    r.fontSize = 10 // 10pt compact table font
-                    if (rIndex == 0) { // Bold header row
-                        r.isBold = true // Bold weight
-                    } // End header row check
-                } // End cellBlock check
-            } // End cols loop
-        } // End rows loop
+                if (cellLines.isNotEmpty()) {
+                    val joined = cellLines.joinToString(" ") { it.text }
+                    val meanConf = cellLines.map { it.confidence }.average().toFloat()
+                    val text = blockOcrEngine?.refineIndicText(joined) ?: IndicOrthographicCorrector.correctText(joined, meanConf)
+                    val r = p.createRun()
+                    r.setText(text)
+                    val isHeaderRow = rIndex == 0 && numRows >= 2
+                    val cellPt = cellLines.first().fontSizePt.coerceIn(9, 12).toDouble()
+                    OoxmlStyleHelper.applyRunTypography(
+                        run = r,
+                        text = text,
+                        fontSizePt = cellPt,
+                        isBold = isHeaderRow || cellLines.any { it.isHeading },
+                        overrideLangCode = langOverride
+                    )
+                }
+            }
+        }
     } // End reconstructTableGrid
 
     /**
@@ -556,172 +765,179 @@ class PdfLayoutReconstructor( // Reconstructs format-accurate DOCX documents fro
      * or NONE (borderless layout table) if no physical grid lines exist in the original image.
      */
     private fun applyTableBorders(table: XWPFTable, hasVisibleBorders: Boolean) { // Set borders or borderless alignment grid
-        try { // Configure borders via POI setters
-            if (!hasVisibleBorders) { // Borderless layout table requested when physical grid is absent
-                table.removeBorders() // Strip all template borders completely using POI helper
-            } // End borderless check
-            val borderType = if (hasVisibleBorders) XWPFTable.XWPFBorderType.SINGLE else XWPFTable.XWPFBorderType.NONE // Choose border type
-            val borderSize = if (hasVisibleBorders) 4 else 0 // 4 eighths of a pt or 0
-            val borderColor = if (hasVisibleBorders) BORDER_COLOR_TABLE else "auto" // Grey or auto/invisible
-            table.setTopBorder(borderType, borderSize, 0, borderColor) // Top border
-            table.setBottomBorder(borderType, borderSize, 0, borderColor) // Bottom border
-            table.setLeftBorder(borderType, borderSize, 0, borderColor) // Left border
-            table.setRightBorder(borderType, borderSize, 0, borderColor) // Right border
-            table.setInsideHBorder(borderType, borderSize, 0, borderColor) // Inside horizontal borders
-            table.setInsideVBorder(borderType, borderSize, 0, borderColor) // Inside vertical borders
-        } catch (_: Exception) { // Fallback if schema differs
-        } // End try-catch
+        try {
+            if (!hasVisibleBorders) {
+                table.removeBorders()
+            }
+            val borderType = if (hasVisibleBorders) XWPFTable.XWPFBorderType.SINGLE else XWPFTable.XWPFBorderType.NONE
+            val borderSize = if (hasVisibleBorders) 4 else 0
+            val borderColor = if (hasVisibleBorders) BORDER_COLOR_TABLE else "auto"
+            table.setTopBorder(borderType, borderSize, 0, borderColor)
+            table.setBottomBorder(borderType, borderSize, 0, borderColor)
+            table.setLeftBorder(borderType, borderSize, 0, borderColor)
+            table.setRightBorder(borderType, borderSize, 0, borderColor)
+            table.setInsideHBorder(borderType, borderSize, 0, borderColor)
+            table.setInsideVBorder(borderType, borderSize, 0, borderColor)
+        } catch (_: Exception) {
+        }
     } // End applyTableBorders
 
     /**
-     * Render a styled heading paragraph.
+     * Render a styled heading paragraph with real OOXML complex-script Devanagari typography.
      */
     private fun renderHeading( // Build bold styled heading with prominent typography
-        document: XWPFDocument, // Word document
-        pageBitmap: Bitmap?, // Scanned page bitmap
-        box: LayoutBoundingBox, // Heading layout box
-        blocks: List<OcrBlockData>, // Contained blocks
-        usableWidthTwips: Int = 10466, // Printable width in twips
-        pageWidth: Int = 1 // Source page pixel width
-    ) { // Create heading paragraph with accent color and spacing
-        val p = document.createParagraph() // Create heading paragraph
-        p.spacingBefore = 180 // 9pt space before heading
-        p.spacingAfter = 80 // 4pt space after heading
-        p.alignment = if (box.category == LayoutCategory.TITLE) ParagraphAlignment.CENTER else ParagraphAlignment.LEFT // Center titles, left-align others
+        document: XWPFDocument,
+        pageBitmap: Bitmap?,
+        box: LayoutBoundingBox,
+        blocks: List<OcrBlockData>,
+        usableWidthTwips: Int = 10466,
+        pageWidth: Int = 1,
+        langOverride: String? = null
+    ) {
+        val p = document.createParagraph()
+        p.spacingBefore = 180
+        p.spacingAfter = 80
+        p.alignment = if (box.category == LayoutCategory.TITLE) ParagraphAlignment.CENTER else ParagraphAlignment.LEFT
 
-        // 2D horizontal placement for headings if not centered
-        if (box.category != LayoutCategory.TITLE && pageWidth > 0) { // Position left-aligned headings
-            val leftRatio = (box.left.toFloat() / pageWidth).coerceIn(0f, 0.85f) // Compute left ratio
-            if (leftRatio > 0.04f) { // Indent if positioned past base margin
-                val indentTwips = ((leftRatio - 0.04f) * usableWidthTwips).toInt() // Convert ratio to twips
-                p.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt()) // Set left indent
-            } // End leftRatio check
-        } // End 2D placement check
+        if (box.category != LayoutCategory.TITLE && pageWidth > 0) {
+            val leftRatio = (box.left.toFloat() / pageWidth).coerceIn(0f, 0.85f)
+            if (leftRatio > 0.04f) {
+                val indentTwips = ((leftRatio - 0.04f) * usableWidthTwips).toInt()
+                p.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt())
+            }
+        }
 
-        val combinedText = if (blockOcrEngine != null) { // Prefer IndicBlockOCR transcription
-            blockOcrEngine.transcribeBlock(pageBitmap, box, blocks) // Transcribe block with zero ligature fragmentation
-        } else { // Fallback to direct OCR line concatenation
-            blocks.flatMap { it.lines }.joinToString(" ") { it.text.trim() } // Combine heading text from lines
-        } // End combinedText resolution
-        val normalized = IndicOrthographicCorrector.correctText(combinedText) // Canonical Unicode NFC and orthographic correction
-        val r = p.createRun() // Create run
-        r.setText(normalized) // Set text
-        r.isBold = true // Bold weight
-        val hasIndic = normalized.any { it.code in 0x0900..0x0D7F } // Check for Indic script
-        r.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Select font stack
+        val combinedText = if (blockOcrEngine != null) {
+            blockOcrEngine.transcribeBlock(pageBitmap, box, blocks)
+        } else {
+            blocks.flatMap { it.lines }.joinToString(" ") { it.text.trim() }
+        }
+        val normalized = IndicOrthographicCorrector.correctText(combinedText)
+        val r = p.createRun()
+        r.setText(normalized)
 
-        when (box.category) { // Select font size and accent color
-            LayoutCategory.TITLE -> { // Main title
-                r.fontSize = 18 // 18pt font size
-                r.color = ACCENT_COLOR_TITLE // Navy blue
-            } // End TITLE
-            LayoutCategory.SECTION_HEADING -> { // Major heading
-                r.fontSize = 14 // 14pt font size
-                r.color = ACCENT_COLOR_HEADING // Royal blue
-            } // End SECTION_HEADING
-            else -> { // Minor subheading
-                r.fontSize = 12 // 12pt font size
-                r.color = ACCENT_COLOR_HEADING // Royal blue
-            } // End SUB_HEADING
-        } // End when
+        val (pt, colorHex) = when (box.category) {
+            LayoutCategory.TITLE -> Pair(18.0, ACCENT_COLOR_TITLE)
+            LayoutCategory.SECTION_HEADING -> Pair(14.0, ACCENT_COLOR_HEADING)
+            else -> Pair(12.0, ACCENT_COLOR_HEADING)
+        }
+        OoxmlStyleHelper.applyRunTypography(
+            run = r,
+            text = normalized,
+            fontSizePt = pt,
+            isBold = true,
+            colorHex = colorHex,
+            overrideLangCode = langOverride
+        )
     } // End renderHeading
 
     /**
-     * Render running page header or footer text.
+     * Render running page header or footer text with proper OOXML complex-script typography.
      */
     private fun renderHeaderOrFooter( // Build small subtle header or footer paragraph
-        document: XWPFDocument, // Word document
-        blocks: List<OcrBlockData>, // Contained blocks
-        isHeader: Boolean // True for header, false for footer
-    ) { // Create subtle running header or footer
-        val p = document.createParagraph() // Create paragraph
-        p.spacingBefore = if (isHeader) 40 else 160 // Top spacing
-        p.spacingAfter = if (isHeader) 160 else 40 // Bottom spacing
-        p.alignment = if (isHeader) ParagraphAlignment.RIGHT else ParagraphAlignment.CENTER // Align header right, footer center
+        document: XWPFDocument,
+        blocks: List<OcrBlockData>,
+        isHeader: Boolean,
+        langOverride: String? = null
+    ) {
+        val p = document.createParagraph()
+        p.spacingBefore = if (isHeader) 40 else 160
+        p.spacingAfter = if (isHeader) 160 else 40
+        p.alignment = if (isHeader) ParagraphAlignment.RIGHT else ParagraphAlignment.CENTER
 
-        val text = blocks.flatMap { it.lines }.joinToString(" ") { it.text.trim() } // Combine text from all block lines
-        val normalized = IndicOrthographicCorrector.correctText(text) // Polish header or footer text via corrector
-        val r = p.createRun() // Create run
-        r.setText(normalized) // Set normalized text
-        r.fontSize = 9 // 9pt small text
-        val hasIndic = normalized.any { it.code in 0x0900..0x0D7F } // Check for Indic script characters
-        r.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Select appropriate font stack
-        r.color = "757575" // Subtle medium grey color
+        val text = blocks.flatMap { it.lines }.joinToString(" ") { it.text.trim() }
+        val normalized = IndicOrthographicCorrector.correctText(text)
+        val r = p.createRun()
+        r.setText(normalized)
+        OoxmlStyleHelper.applyRunTypography(
+            run = r,
+            text = normalized,
+            fontSizePt = 9.0,
+            isBold = false,
+            colorHex = "757575",
+            overrideLangCode = langOverride
+        )
     } // End renderHeaderOrFooter
 
     /**
-     * Render a standard OcrBlockData into a Word paragraph preserving lines, indentation, and alignment.
+     * Render a standard OcrBlockData into a Word paragraph preserving lines, indentation, alignment,
+     * and genuine OOXML complex-script Devanagari typography.
      */
     private fun renderBlockParagraph( // Populate Word paragraph from OcrBlockData
-        paragraph: XWPFParagraph, // Target paragraph
-        block: OcrBlockData, // Source block
-        usableWidthTwips: Int = 10466, // Printable page width in twips
-        pageWidth: Int = 1 // Source page pixel width
-    ) { // Set alignment, indentation, and styled text runs
-        paragraph.spacingBefore = 80 // 4pt top spacing
-        paragraph.spacingAfter = 40 // 2pt bottom spacing
-        paragraph.alignment = mapAlignment(block.alignment) // Map alignment
+        paragraph: XWPFParagraph,
+        block: OcrBlockData,
+        usableWidthTwips: Int = 10466,
+        pageWidth: Int = 1,
+        langOverride: String? = null
+    ) {
+        paragraph.spacingBefore = 80
+        paragraph.spacingAfter = 40
+        paragraph.alignment = mapAlignment(block.alignment)
 
-        // Set 2D plane horizontal indentation matching original paper placement
-        val blockLeftPx = block.boundingBox?.left ?: (block.relativeLeftPercent * pageWidth).toInt() // Get left coordinate
-        val leftRatio = (blockLeftPx.toFloat() / pageWidth.coerceAtLeast(1)).coerceIn(0f, 0.85f) // Compute left ratio
-        if (leftRatio > 0.04f && block.alignment != TextAlignmentType.CENTER) { // Indent if positioned past base margin and not centered
-            val indentTwips = ((leftRatio - 0.04f) * usableWidthTwips).toInt() // Convert ratio to twips
-            paragraph.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt()) // Set left indent
-        } // End leftRatio check
+        val blockLeftPx = block.boundingBox?.left ?: (block.relativeLeftPercent * pageWidth).toInt()
+        val leftRatio = (blockLeftPx.toFloat() / pageWidth.coerceAtLeast(1)).coerceIn(0f, 0.85f)
+        if (leftRatio > 0.04f && block.alignment != TextAlignmentType.CENTER && block.alignment != TextAlignmentType.RIGHT) {
+            val indentTwips = ((leftRatio - 0.04f) * usableWidthTwips).toInt()
+            paragraph.indentationLeft = indentTwips.coerceIn(0, (usableWidthTwips * 0.70f).toInt())
+        }
 
-        for ((lIndex, line) in block.lines.withIndex()) { // Walk lines
-            val r = paragraph.createRun() // Create run
-            val normalized = IndicOrthographicCorrector.correctText(line.text.trim()) // Canonical NFC and Indic orthographic correction
-            r.setText(normalized) // Set text
-            r.fontSize = block.fontSizePt.coerceIn(8, 24) // Point size
-            r.isBold = block.isHeading // Bold weight
-            val hasIndic = normalized.any { it.code in 0x0900..0x0D7F } // Check for Indic
-            r.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Font stack
-            if (block.isHeading) { // Accent heading color
-                r.color = ACCENT_COLOR_TITLE // Navy blue
-            } // End heading color
-            if (lIndex < block.lines.size - 1) { // Add line break between lines
-                r.addBreak() // Preserve intra-block line break
-            } // End break check
-        } // End lines loop
+        for ((lIndex, line) in block.lines.withIndex()) {
+            val r = paragraph.createRun()
+            val normalized = IndicOrthographicCorrector.correctText(line.text.trim(), line.confidence)
+            r.setText(normalized)
+            OoxmlStyleHelper.applyRunTypography(
+                run = r,
+                text = normalized,
+                fontSizePt = block.fontSizePt.coerceIn(8, 24).toDouble(),
+                isBold = block.isHeading || line.isTitleOrHeading,
+                colorHex = if (block.isHeading) ACCENT_COLOR_TITLE else null,
+                overrideLangCode = langOverride
+            )
+            if (lIndex < block.lines.size - 1) {
+                r.addBreak()
+            }
+        }
     } // End renderBlockParagraph
 
     /**
      * Fallback to rendering plain text chunks into paragraphs.
      */
-    private fun renderRawTextFallback(document: XWPFDocument, text: String) { // Render raw text split on double newlines
-        val paragraphs = text.split("\n\n").filter { it.isNotBlank() } // Split paragraphs
-        for (para in paragraphs) { // Walk paragraphs
-            val p = document.createParagraph() // Create paragraph
-            p.spacingAfter = 80 // Bottom spacing
-            val r = p.createRun() // Create run
-            val normalized = IndicOrthographicCorrector.correctText(para.trim()) // Polish text via Indic orthographic corrector
-            r.setText(normalized) // Set text
-            r.fontSize = 11 // 11pt
-            val hasIndic = normalized.any { it.code in 0x0900..0x0D7F } // Check for Indic
-            r.fontFamily = if (hasIndic) FONT_STACK_INDIC else FONT_STACK_LATIN // Font stack
-        } // End paragraphs loop
+    private fun renderRawTextFallback(document: XWPFDocument, text: String, langOverride: String? = null) {
+        val paragraphs = text.split("\n\n").filter { it.isNotBlank() }
+        for (para in paragraphs) {
+            val p = document.createParagraph()
+            p.spacingAfter = 80
+            val r = p.createRun()
+            val normalized = IndicOrthographicCorrector.correctText(para.trim())
+            r.setText(normalized)
+            OoxmlStyleHelper.applyRunTypography(
+                run = r,
+                text = normalized,
+                fontSizePt = 11.0,
+                isBold = false,
+                overrideLangCode = langOverride
+            )
+        }
     } // End renderRawTextFallback
 
     /**
-     * Compress bitmap to 95% JPEG byte array using 256 KB pre-sized buffer.
+     * Compress bitmap to JPEG byte array using 256 KB pre-sized buffer.
      */
-    private fun compressBitmapToJpeg(bitmap: Bitmap): ByteArray { // Compress bitmap efficiently
-        val stream = ByteArrayOutputStream(INITIAL_JPEG_BUFFER) // 256 KB memory buffer
-        bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream) // Encode JPEG
-        return stream.toByteArray() // Return byte array
+    private fun compressBitmapToJpeg(bitmap: Bitmap): ByteArray {
+        val stream = ByteArrayOutputStream(INITIAL_JPEG_BUFFER)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)
+        return stream.toByteArray()
     } // End compressBitmapToJpeg
 
     /**
      * Map TextAlignmentType to POI ParagraphAlignment.
      */
-    private fun mapAlignment(alignment: TextAlignmentType): ParagraphAlignment { // Convert alignment enum
-        return when (alignment) { // Match alignment
-            TextAlignmentType.CENTER -> ParagraphAlignment.CENTER // Center
-            TextAlignmentType.RIGHT -> ParagraphAlignment.RIGHT // Right
-            TextAlignmentType.JUSTIFY -> ParagraphAlignment.BOTH // Justified
-            TextAlignmentType.LEFT -> ParagraphAlignment.LEFT // Left
-        } // End when
+    private fun mapAlignment(alignment: TextAlignmentType): ParagraphAlignment {
+        return when (alignment) {
+            TextAlignmentType.CENTER -> ParagraphAlignment.CENTER
+            TextAlignmentType.RIGHT -> ParagraphAlignment.RIGHT
+            TextAlignmentType.JUSTIFY -> ParagraphAlignment.BOTH
+            TextAlignmentType.LEFT -> ParagraphAlignment.LEFT
+        }
     } // End mapAlignment
 } // End PdfLayoutReconstructor class

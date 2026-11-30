@@ -722,14 +722,158 @@ class ImageProcessor { // Declare core computer-vision and document-enhancement 
      * Preprocesses a document Bitmap for ML Kit OCR recognition by capping resolution at 2048px
      * and applying grayscale high-contrast enhancement to maximize character edge legibility.
      */
-    fun prepareForOcr(bitmap: Bitmap): Bitmap { // Prepare crisp contrast-boosted grayscale Bitmap tailored for OCR inference
-        val optimized = optimizeResolution(bitmap, maxDimension = 2048) // Downscale oversized camera images to <=2048px max dimension
-        val result = applyColorMatrixFallback(optimized, saturation = 0f, contrast = 1.45f, brightness = 10f) // Render grayscale 1.45x contrast boost via hardware-accelerated ColorMatrix
+    fun prepareForOcr(bitmap: Bitmap): Bitmap { // Prepare shadow-flattened high-resolution Bitmap tailored for OCR
+        val optimized = optimizeResolution(bitmap, maxDimension = 3072) // Preserve thin Devanagari matras up to 3072px max dimension
+        val result = if (isOpenCvInitialized) { // Use empirically verified OpenCV shadow flattening when native library is loaded
+            try {
+                flattenShadowsForOcrOpenCv(optimized) // Remove diagonal camera shadows without crushing faint Devanagari strokes
+            } catch (e: Throwable) {
+                e.printStackTrace()
+                applyColorMatrixFallback(optimized, saturation = 0f, contrast = 1.25f, brightness = 6f)
+            }
+        } else {
+            applyColorMatrixFallback(optimized, saturation = 0f, contrast = 1.25f, brightness = 6f)
+        }
         if (optimized !== bitmap && optimized !== result && !optimized.isRecycled) { // Check if optimizeResolution allocated an intermediate scaled bitmap
-            optimized.recycle() // Recycle intermediate scaled bitmap immediately to prevent ~16 MB temporary heap retention
+            optimized.recycle() // Recycle intermediate scaled bitmap immediately to prevent temporary heap retention
         } // Close intermediate bitmap cleanup check
         return result // Return OCR-ready preprocessed Bitmap
     } // Close prepareForOcr method
+
+    /**
+     * Prepares a cropped low-confidence line/strip region for multimodal Gemma 4 / Gemma 3n Vision:
+     * - Applies local Lab illumination flattening so faint ink/pencil strokes stand out cleanly.
+     * - Upscales small strips so Devanagari matras are legible to the vision encoder (min height 128px,
+     *   capped at 768px max side to keep vision token count and mobile latency compact).
+     * - Adds a clean 12px white quiet-zone border so edge characters/matras are never clipped.
+     */
+    fun prepareCropForVlm(crop: Bitmap): Bitmap { // Enhance and frame a low-confidence crop for Gemma Vision
+        val flattened = if (isOpenCvInitialized) {
+            try {
+                flattenShadowsForOcrOpenCv(crop, claheClip = 1.8)
+            } catch (_: Throwable) {
+                crop.copy(Bitmap.Config.ARGB_8888, false) ?: crop
+            }
+        } else {
+            crop.copy(Bitmap.Config.ARGB_8888, false) ?: crop
+        }
+
+        val w = flattened.width.coerceAtLeast(1)
+        val h = flattened.height.coerceAtLeast(1)
+        val maxSideCap = 768f
+        val minTargetH = 128f
+        var scale = 1.0f
+        if (h < minTargetH && max(w, h) * (minTargetH / h) <= maxSideCap) {
+            scale = (minTargetH / h).coerceAtMost(2.5f)
+        }
+        if (max(w, h) * scale > maxSideCap) {
+            scale = maxSideCap / max(w, h).toFloat()
+        }
+
+        val scaledW = (w * scale).toInt().coerceAtLeast(1)
+        val scaledH = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = if (scaledW != w || scaledH != h) {
+            Bitmap.createScaledBitmap(flattened, scaledW, scaledH, true)
+        } else {
+            flattened
+        }
+
+        val pad = 12
+        val padded = Bitmap.createBitmap(scaled.width + pad * 2, scaled.height + pad * 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(padded)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(scaled, pad.toFloat(), pad.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+
+        if (scaled !== flattened && !scaled.isRecycled) scaled.recycle()
+        if (flattened !== crop && !flattened.isRecycled) flattened.recycle()
+        return padded
+    } // Close prepareCropForVlm method
+
+    /**
+     * Native OpenCV illumination-flattening pipeline empirically verified on shadowed Devanagari scans:
+     * Estimates smooth paper illumination at 1/4 scale via morphological closing + Gaussian blur,
+     * divides the Lab L-channel by the estimated background (scaling to 245), and applies gentle CLAHE.
+     */
+    private fun flattenShadowsForOcrOpenCv(bitmap: Bitmap, claheClip: Double = 1.6): Bitmap {
+        val soft = ensureSoftwareArgbBitmap(bitmap)
+        var rgbaMat: Mat? = null
+        var rgbMat: Mat? = null
+        var labMat: Mat? = null
+        var smallL: Mat? = null
+        var kernel: Mat? = null
+        var bgSmall: Mat? = null
+        var bgFull: Mat? = null
+        var lFloat: Mat? = null
+        var bgFloat: Mat? = null
+        var normFloat: Mat? = null
+        var normByte: Mat? = null
+        var enhancedL: Mat? = null
+        var outRgba: Mat? = null
+        val channels = ArrayList<Mat>(3)
+
+        try {
+            rgbaMat = Mat()
+            Utils.bitmapToMat(soft, rgbaMat)
+            rgbMat = Mat()
+            labMat = Mat()
+            Imgproc.cvtColor(rgbaMat, rgbMat, Imgproc.COLOR_RGBA2RGB)
+            Imgproc.cvtColor(rgbMat, labMat, Imgproc.COLOR_RGB2Lab)
+            Core.split(labMat, channels)
+            val lChan = channels[0]
+
+            val h = lChan.rows()
+            val w = lChan.cols()
+            val sw = (w / 4).coerceAtLeast(32)
+            val sh = (h / 4).coerceAtLeast(32)
+
+            smallL = Mat()
+            Imgproc.resize(lChan, smallL, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            val kSize = (minOf(sw, sh) / 14).coerceIn(11, 23).let { if (it % 2 == 0) it + 1 else it }
+            kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kSize.toDouble(), kSize.toDouble()))
+            bgSmall = Mat()
+            Imgproc.morphologyEx(smallL, bgSmall, Imgproc.MORPH_CLOSE, kernel)
+            Imgproc.GaussianBlur(bgSmall, bgSmall, Size(0.0, 0.0), 9.0)
+
+            bgFull = Mat()
+            Imgproc.resize(bgSmall, bgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            Core.max(bgFull, Scalar(1.0), bgFull) // Prevent division by zero in pitch-black borders
+
+            lFloat = Mat()
+            bgFloat = Mat()
+            normFloat = Mat()
+            normByte = Mat()
+            lChan.convertTo(lFloat, CvType.CV_32F)
+            bgFull.convertTo(bgFloat, CvType.CV_32F)
+            Core.divide(lFloat, bgFloat, normFloat, 245.0)
+            normFloat.convertTo(normByte, CvType.CV_8UC1) // Saturates cleanly to [0, 255]
+
+            enhancedL = Mat()
+            val clahe = Imgproc.createCLAHE(claheClip, Size(8.0, 8.0))
+            clahe.apply(normByte, enhancedL)
+
+            outRgba = Mat()
+            Imgproc.cvtColor(enhancedL, outRgba, Imgproc.COLOR_GRAY2RGBA)
+            val outBmp = Bitmap.createBitmap(soft.width, soft.height, Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(outRgba, outBmp)
+            return outBmp
+        } finally {
+            for (ch in channels) ch.release()
+            outRgba?.release()
+            enhancedL?.release()
+            normByte?.release()
+            normFloat?.release()
+            bgFloat?.release()
+            lFloat?.release()
+            bgFull?.release()
+            bgSmall?.release()
+            kernel?.release()
+            smallL?.release()
+            labMat?.release()
+            rgbMat?.release()
+            rgbaMat?.release()
+            if (soft !== bitmap && !soft.isRecycled) soft.recycle()
+        }
+    } // Close flattenShadowsForOcrOpenCv method
 
     /**
      * Renders a single-pass Android ColorMatrix saturation, contrast, and brightness transform onto a new ARGB_8888 Bitmap.

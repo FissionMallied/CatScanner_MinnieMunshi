@@ -1,26 +1,27 @@
 package com.example.scanocr.ai // Declare package for on-device AI runtime frameworks
-// Comment line
-/** // Begin Javadoc comment for AiRuntimeFramework
- * Supported on-device execution frameworks powering ScanOCR AI models: // Documentation summary line 1
- * 1. GOOGLE_LITERT: Google's official LiteRT / MediaPipe GenAI mobile runtime (.litertlm / .task). // Documentation description line 2
- * 2. ONNX_RUNTIME: Microsoft ONNX Runtime Mobile for quantized Google PaliGemma 2 (3B) inference (.onnx). // Documentation description line 3
- */ // End Javadoc comment
+
+/**
+ * Supported on-device execution frameworks powering ScanOCR models:
+ * 1. GOOGLE_LITERT: Google LiteRT-LM (.litertlm) for compact (<2 GB) multimodal Vision-Language Models
+ *    (Qwen2-VL 2B, InternVL3.5 2B / 1B, Apple FastVLM 0.5B).
+ * 2. ONNX_RUNTIME: Optional Microsoft ONNX Runtime Mobile for local layout analysis models (.onnx).
+ */
 enum class AiRuntimeFramework( // Define execution runtime classification for local AI models
     val displayName: String, // Human-readable framework name for UI display
     val defaultExtension: String, // Canonical model file extension associated with runtime
     val description: String // Concise description of runtime capabilities and acceleration
 ) { // Begin AiRuntimeFramework entries
-    GOOGLE_LITERT( // Google's official LiteRT / MediaPipe GenAI mobile neural runtime
-        displayName = "Google LiteRT", // Display label shown in model cards and UI status
+    GOOGLE_LITERT( // Google's official LiteRT-LM mobile neural runtime
+        displayName = "Google LiteRT-LM", // Display label shown in model cards and UI status
         defaultExtension = ".litertlm", // File extension for LiteRT-LM binary weight containers
-        description = "Google's official on-device runtime with OpenCL GPU and XNNPACK CPU acceleration." // Runtime details
+        description = "Google's official on-device multimodal runtime with GPU and XNNPACK CPU acceleration for <2 GB Vision-Language Models." // Runtime details
     ), // End GOOGLE_LITERT entry
-// Blank separator line
-    ONNX_RUNTIME( // Microsoft ONNX Runtime Mobile for high-performance neural models
+
+    ONNX_RUNTIME( // Optional Microsoft ONNX Runtime Mobile for local layout analysis
         displayName = "ONNX Runtime", // Display label shown in model cards and UI status
         defaultExtension = ".onnx", // File extension for Open Neural Network Exchange graph files
-        description = "Microsoft ONNX Runtime Mobile optimized for Google PaliGemma 2 (3B) quantized execution." // Runtime details
+        description = "Microsoft ONNX Runtime Mobile for optional local document layout analysis." // Runtime details
     ); // End ONNX_RUNTIME entry and enum list
-// Blank separator line
+
     val badgeLabel: String get() = "$displayName ($defaultExtension)" // Composite label for UI chips and cards
 } // Close AiRuntimeFramework enum

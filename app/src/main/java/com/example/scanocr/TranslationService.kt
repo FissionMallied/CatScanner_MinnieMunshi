@@ -7,9 +7,14 @@ import android.graphics.Color // Import Color.WHITE constant for high-contrast P
 import android.graphics.pdf.PdfRenderer // Import Android native PdfRenderer to rasterize PDF pages into bitmaps
 import android.media.MediaScannerConnection // Import MediaScannerConnection to index newly generated translated DOCX files
 import android.os.ParcelFileDescriptor // Import ParcelFileDescriptor for read-only native PDF file access
+import com.example.scanocr.ai.AiModelManager // Access active OCR engine ONLY for PDF OCR stage (NEVER for translation)
+import com.example.scanocr.ai.ProcessingEngine // Check OCR mode ONLY for PDF OCR stage (translation is 100% ML Kit)
+import com.example.scanocr.conversion.DocxRunTranslator // Non-destructive run-aware DOCX translator preserving drawings, breaks, tabs, and styles
 import com.example.scanocr.data.OcrBlockData // Import OcrBlockData representing spatial paragraph layout blocks
 import com.example.scanocr.data.OcrLineData // Import OcrLineData representing individual translated text lines
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData representing translated pages returned for visual review
+import com.example.scanocr.ocr.PdfRenderSizer // Crisp high-DPI PDF rasterization sizing for accurate Devanagari OCR
+import com.example.scanocr.ocr.TranslationTextChunker // Sentence-aware ML Kit chunking & multi-page language voting
 import com.google.mlkit.common.model.DownloadConditions // Import DownloadConditions to configure ML Kit translation model downloads
 import com.google.mlkit.nl.translate.TranslateLanguage // Import TranslateLanguage constants for Marathi, Hindi, Tamil, and other language codes
 import com.google.mlkit.nl.translate.Translation // Import ML Kit Translation entry point for creating Translator clients
@@ -158,7 +163,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
     private var ocrInitialized = false // Track whether lazy OcrService was instantiated so close() only cleans up if used
     private val ocrService by lazy { // Lazily instantiate OcrService only when PDF page OCR is required
         ocrInitialized = true // Record OcrService initialization for safe disposal in close()
-        OcrService() // Create ML Kit OcrService instance
+        OcrService(context.applicationContext) // Create on-device ML Kit OcrService instance
     } // End lazy ocrService delegate
 
     private var pdfServiceInitialized = false // Track whether lazy PdfGenerationService was instantiated
@@ -240,11 +245,13 @@ class TranslationService(private val context: Context) { // Construct Translatio
     } // End ensureSingleModelDownloaded helper
 
     /**
-     * Translate text to target language exclusively using Google ML Kit on-device translation.
-     * AI models are reserved strictly for OCR, ensuring 100% ML Kit translation accuracy.
-     * Accurately bridges through English (source -> English -> target) if a direct Indian language pair is unavailable in ML Kit.
+     * Translate text to target language exclusively using Google ML Kit on-device neural translation.
+     * AI/LLM models are NEVER used for translation.
+     * Automatically splits long paragraphs at sentence boundaries (`।`, `॥`, `.`, `?`, `!`, `;`)
+     * while preserving explicit line breaks and leaving pure-numeric/date tokens verbatim.
+     * Accurately bridges through English (source -> English -> target) when needed for Indian pairs.
      */
-    suspend fun translateText( // Translate a paragraph or block string from sourceLanguage into targetLanguage using Google ML Kit
+    suspend fun translateText( // Translate text strictly via Google ML Kit with sentence-aware chunking
         text: String, // Source Unicode text to translate
         targetLanguage: SupportedTranslationLanguage, // Desired target language configuration
         sourceLanguage: String = TranslateLanguage.HINDI // Source ML Kit language code (defaults to Hindi)
@@ -252,21 +259,30 @@ class TranslationService(private val context: Context) { // Construct Translatio
         if (text.isBlank()) return@withContext text // Return whitespace/empty strings immediately without invoking inference
         if (sourceLanguage.equals(targetLanguage.code, ignoreCase = true)) return@withContext text // Return original text when source and target languages match
 
-        val directTranslated = translateDirect(text, sourceLanguage, targetLanguage.code) // Attempt direct ML Kit translation
-        if (directTranslated != null) return@withContext directTranslated // Return direct translation result when successful
-
-        if (sourceLanguage != TranslateLanguage.ENGLISH && targetLanguage.code != TranslateLanguage.ENGLISH) { // Bridge through English for Indian language pairs
-            val enIntermediate = translateDirect(text, sourceLanguage, TranslateLanguage.ENGLISH) // Step 1: Translate source to English
-            if (!enIntermediate.isNullOrBlank()) { // Ensure English intermediate translation succeeded
-                val tgtFinal = translateDirect(enIntermediate, TranslateLanguage.ENGLISH, targetLanguage.code) // Step 2: Translate English intermediate to target
-                if (!tgtFinal.isNullOrBlank()) { // Ensure final translation succeeded
-                    return@withContext tgtFinal // Return bridged translation
-                } // End final target check
-            } // End intermediate check
-        } // End English bridging
-
-        text // Fall back gracefully to original text if ML Kit translation fails on a segment
+        TranslationTextChunker.translatePreservingLineBreaks(text) { chunk ->
+            translateSingleChunkWithMlKit(chunk, targetLanguage, sourceLanguage)
+        }
     } // End translateText method
+
+    private suspend fun translateSingleChunkWithMlKit( // Single-chunk ML Kit translation (direct or English-bridged; zero AI)
+        chunk: String,
+        targetLanguage: SupportedTranslationLanguage,
+        sourceLanguage: String
+    ): String {
+        val directTranslated = translateDirect(chunk, sourceLanguage, targetLanguage.code)
+        if (!directTranslated.isNullOrBlank()) return directTranslated
+
+        if (sourceLanguage != TranslateLanguage.ENGLISH && targetLanguage.code != TranslateLanguage.ENGLISH) {
+            val enIntermediate = translateDirect(chunk, sourceLanguage, TranslateLanguage.ENGLISH)
+            if (!enIntermediate.isNullOrBlank()) {
+                val tgtFinal = translateDirect(enIntermediate, TranslateLanguage.ENGLISH, targetLanguage.code)
+                if (!tgtFinal.isNullOrBlank()) {
+                    return tgtFinal
+                }
+            }
+        }
+        return chunk
+    } // End translateSingleChunkWithMlKit
 
     /**
      * Execute a single direct ML Kit translation step on Dispatchers.IO.
@@ -381,115 +397,135 @@ class TranslationService(private val context: Context) { // Construct Translatio
     } // End inspectDocxLanguage helper
 
     /**
-     * Render page 0 of a PDF at 1x scale (capped at max 1400px) for fast, low-memory language inspection.
-     * Caller MUST recycle the returned Bitmap inside a try/finally block!
+     * Render up to 3 representative PDF pages (start, middle, end) at capped crisp OCR scale
+     * so an English stamp or cover page on page 0 never misclassifies a multi-page Indic PDF.
+     * Caller MUST recycle every returned Bitmap inside a try/finally block!
      */
-    private fun renderFirstPdfPageForInspection(file: File): Bitmap? { // Rasterize PDF page 0 at 1x capped resolution (~4-8x fewer pixels than 2x)
-        var pfd: ParcelFileDescriptor? = null // Hold ParcelFileDescriptor for guaranteed closure in finally block
-        var renderer: PdfRenderer? = null // Hold PdfRenderer for guaranteed closure in finally block
-        return try { // Guard native PDF opening and rendering against malformed or locked PDFs
-            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) // Open read-only OS file descriptor on target PDF
-            renderer = PdfRenderer(pfd) // Create native Android PdfRenderer
-            if (renderer.pageCount <= 0) { // Return null immediately if PDF contains zero pages
-                return null // Exit early when there is no page 0 to render
-            } // End zero-page check
+    private fun renderSamplePdfPagesForInspection(file: File): List<Bitmap> { // Sample start, middle, and last PDF pages safely
+        var pfd: ParcelFileDescriptor? = null
+        var renderer: PdfRenderer? = null
+        val bitmaps = mutableListOf<Bitmap>()
+        return try {
+            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(pfd)
+            val pageCount = renderer.pageCount
+            if (pageCount <= 0) return emptyList()
 
-            val page = renderer.openPage(0) // Open page 0 for quick language sampling
-            try { // Guarantee PdfRenderer.Page closes before PdfRenderer closes
-                val rawWidth = page.width.coerceAtLeast(1) // Read native 1x page width in points (at least 1px)
-                val rawHeight = page.height.coerceAtLeast(1) // Read native 1x page height in points (at least 1px)
-                val maxDim = maxOf(rawWidth, rawHeight) // Determine larger page dimension to test against 1400px cap
-                val scale = if (maxDim > MAX_INSPECTION_DIMENSION) { // Downscale proportionally only if 1x dimension exceeds 1400px
-                    MAX_INSPECTION_DIMENSION.toFloat() / maxDim.toFloat() // Compute scale factor capping longest edge at 1400px
-                } else { // Keep native 1x resolution when already within 1400px
-                    1f // Use 1.0x scale instead of expensive 2.0x scale
-                } // End scale calculation
-                val width = (rawWidth * scale).toInt().coerceAtLeast(1) // Calculate bounded target pixel width
-                val height = (rawHeight * scale).toInt().coerceAtLeast(1) // Calculate bounded target pixel height
-                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate lightweight inspection bitmap
-                val canvas = Canvas(bitmap) // Attach Canvas to fill opaque white background
-                canvas.drawColor(Color.WHITE) // Fill white background so transparent PDF text renders with high contrast
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) // Render page 0 glyphs onto inspection bitmap
-                bitmap // Return rendered bitmap to caller for OCR and mandatory recycling
-            } finally { // Always close page 0 even if bitmap allocation or rendering throws
-                page.close() // Release native PdfRenderer.Page handle
-            } // End inner try-finally for page 0
-        } catch (e: Exception) { // Catch any IOException, SecurityException, or corrupt PDF error
-            e.printStackTrace() // Log rendering error for diagnostics
-            null // Return null on failure
-        } finally { // Always release PdfRenderer and ParcelFileDescriptor handles
-            try { // Close PdfRenderer safely
-                renderer?.close() // Release native PdfRenderer resources
-            } catch (e: Exception) { // Catch secondary close exceptions
-                e.printStackTrace() // Log renderer close exception
-            } // End renderer close try-catch
-            try { // Close ParcelFileDescriptor independently
-                pfd?.close() // Release OS file descriptor
-            } catch (e: Exception) { // Catch descriptor close exceptions
-                e.printStackTrace() // Log descriptor close exception
-            } // End pfd close try-catch
-        } // End outer try-catch-finally
-    } // End renderFirstPdfPageForInspection helper
+            val indices = TranslationTextChunker.pickInspectionPageIndices(pageCount)
+            for (pageIdx in indices) {
+                val page = renderer.openPage(pageIdx)
+                try {
+                    val (w, h) = PdfRenderSizer.computeOcrRenderSize(
+                        page.width,
+                        page.height,
+                        maxLongSidePx = MAX_INSPECTION_DIMENSION,
+                        maxPixels = 2_400_000
+                    )
+                    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bitmap)
+                    canvas.drawColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmaps.add(bitmap)
+                } finally {
+                    page.close()
+                }
+            }
+            bitmaps
+        } catch (e: Exception) {
+            e.printStackTrace()
+            bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            emptyList()
+        } finally {
+            try { renderer?.close() } catch (e: Exception) { e.printStackTrace() }
+            try { pfd?.close() } catch (e: Exception) { e.printStackTrace() }
+        }
+    } // End renderSamplePdfPagesForInspection helper
 
     /**
-     * Inspect a PDF's language via iText OcrLanguage metadata, sibling .docx, or 1x page-0 OCR with bitmap recycling.
+     * Collect up to 60 paragraphs, tables, headers, and footers from a DOCX for accurate whole-document
+     * script and language voting (prevents cover-page misclassification).
      */
-    private suspend fun inspectPdfLanguage(file: File): DocumentLanguageStatus { // Fast three-tier PDF script status check with zero bitmap leaks
+    private fun extractDocxLanguageSample(document: XWPFDocument): String { // Whole-document DOCX text sample
+        val sb = StringBuilder(2048)
+        for (p in document.paragraphs.take(60)) {
+            val t = p.text
+            if (t.isNotBlank()) {
+                sb.append(t).append(' ')
+                if (sb.length >= 4000) break
+            }
+        }
+        if (sb.length < 4000) {
+            for (table in document.tables.take(6)) {
+                for (row in table.rows.take(15)) {
+                    for (cell in row.tableCells) {
+                        val t = cell.text
+                        if (!t.isNullOrBlank()) {
+                            sb.append(t).append(' ')
+                            if (sb.length >= 4000) break
+                        }
+                    }
+                    if (sb.length >= 4000) break
+                }
+                if (sb.length >= 4000) break
+            }
+        }
+        return sb.toString()
+    } // End extractDocxLanguageSample helper
+
+    /**
+     * Inspect a PDF's language via iText OcrLanguage metadata, sibling .docx, or multi-page AUTO OCR
+     * (start, middle, end pages) with guaranteed bitmap recycling so page-0 stamps never misclassify Hindi PDFs.
+     */
+    private suspend fun inspectPdfLanguage(file: File): DocumentLanguageStatus { // Three-tier PDF script status check
         try { // Step A: Check embedded iText OcrLanguage metadata in <1ms without rendering
-            PdfReader(file).use { reader -> // Open iText PdfReader inside .use block
-                PdfDocument(reader).use { pdfDoc -> // Wrap reader in auto-closing iText PdfDocument
-                    val ocrLang = pdfDoc.documentInfo.getMoreInfo("OcrLanguage") // Read custom OcrLanguage metadata key
-                    if (ocrLang.equals("HINDI", ignoreCase = true) || ocrLang.equals("MARATHI", ignoreCase = true)) { // Match Devanagari metadata tags
-                        return DocumentLanguageStatus.HINDI // Return HINDI immediately without touching PdfRenderer
-                    } // End Devanagari metadata match
-                    if (ocrLang.equals("ENGLISH", ignoreCase = true)) { // Match English metadata tag
-                        return DocumentLanguageStatus.ENGLISH // Return ENGLISH immediately without touching PdfRenderer
-                    } // End English metadata match
-                } // Automatically close PdfDocument
-            } // Automatically close PdfReader
-        } catch (_: Exception) { // Ignore metadata read errors on external/encrypted PDFs and fall through
-        } // End Step A metadata check
+            PdfReader(file).use { reader ->
+                PdfDocument(reader).use { pdfDoc ->
+                    val ocrLang = pdfDoc.documentInfo.getMoreInfo("OcrLanguage")
+                    if (ocrLang.equals("HINDI", ignoreCase = true) || ocrLang.equals("MARATHI", ignoreCase = true)) {
+                        return DocumentLanguageStatus.HINDI
+                    }
+                    if (ocrLang.equals("ENGLISH", ignoreCase = true)) {
+                        return DocumentLanguageStatus.ENGLISH
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
 
-        val parentDir = file.parentFile // Step B: Check companion .docx file in the same directory if saved together
-        if (parentDir != null) { // Verify parent directory reference is available
-            val siblingDocx = File(parentDir, "${file.nameWithoutExtension}.docx") // Construct path to sibling .docx with identical base name
-            if (siblingDocx.exists() && siblingDocx.isFile) { // Check whether companion .docx exists on disk
-                val siblingStatus = inspectDocxLanguage(siblingDocx) // Inspect text directly from sibling .docx in ~2ms
-                if (siblingStatus != DocumentLanguageStatus.EMPTY_OR_UNKNOWN) { // Return immediately when sibling .docx yielded a valid status
-                    return siblingStatus // Return fast sibling DOCX script status without rendering PDF
-                } // End valid sibling status check
-            } // End sibling .docx existence check
-        } // End Step B sibling DOCX check
+        val parentDir = file.parentFile // Step B: Check companion .docx file in the same directory
+        if (parentDir != null) {
+            val siblingDocx = File(parentDir, "${file.nameWithoutExtension}.docx")
+            if (siblingDocx.exists() && siblingDocx.isFile) {
+                val siblingStatus = inspectDocxLanguage(siblingDocx)
+                if (siblingStatus != DocumentLanguageStatus.EMPTY_OR_UNKNOWN) {
+                    return siblingStatus
+                }
+            }
+        }
 
-        val bitmap = renderFirstPdfPageForInspection(file) ?: return DocumentLanguageStatus.EMPTY_OR_UNKNOWN // Step C: Render page 0 at 1x (max 1400px)
-        return try { // Run OCR inspection while guaranteeing bitmap.recycle() in finally block
-            val textSample = ocrService.recognizeText(bitmap, OcrMode.ENGLISH) ?: "" // Run quick initial Latin OCR pass on 1x bitmap
-            val devanagariCount = textSample.count { ch -> ch.code in 0x0900..0x097F || ch.code in 0xA8E0..0xA8FF } // Count Devanagari codepoints
-            val englishCount = textSample.count { ch -> ch in 'a'..'z' || ch in 'A'..'Z' } // Count ASCII Latin letters
-
-            if (devanagariCount > 0) { // Classify as HINDI when Devanagari characters appear
-                DocumentLanguageStatus.HINDI // Yield HINDI status
-            } else if (englishCount >= 5) { // Classify as ENGLISH when at least 5 Latin characters are recognized
-                DocumentLanguageStatus.ENGLISH // Yield ENGLISH status
-            } else { // Run secondary Devanagari OCR pass when Latin pass produced fewer than 5 Latin letters
-                val hindiTextSample = ocrService.recognizeText(bitmap, OcrMode.HINDI) ?: "" // Run Devanagari ML Kit recognizer on 1x page-0 bitmap
-                val hindiDevanagari = hindiTextSample.count { ch -> ch.code in 0x0900..0x097F || ch.code in 0xA8E0..0xA8FF } // Count Devanagari codepoints
-                if (hindiDevanagari > 0) { // Classify as HINDI if Devanagari glyphs were detected
-                    DocumentLanguageStatus.HINDI // Yield HINDI status
-                } else if (hindiTextSample.any { ch -> ch in 'a'..'z' || ch in 'A'..'Z' }) { // Classify as ENGLISH if Latin characters exist
-                    DocumentLanguageStatus.ENGLISH // Yield ENGLISH status
-                } else { // Neither recognizer found script characters on page 0
-                    DocumentLanguageStatus.EMPTY_OR_UNKNOWN // Yield EMPTY_OR_UNKNOWN status
-                } // End secondary Devanagari classification
-            } // End primary script classification
-        } catch (e: Exception) { // Catch any ML Kit OCR runtime error
-            e.printStackTrace() // Log stack trace for debugging
-            DocumentLanguageStatus.EMPTY_OR_UNKNOWN // Safely fall back to EMPTY_OR_UNKNOWN
-        } finally { // Guarantee temporary 1x inspection bitmap is ALWAYS recycled after OCR completes
-            if (!bitmap.isRecycled) { // Check that bitmap has not already been recycled
-                bitmap.recycle() // Immediately free native bitmap pixel memory so zero bitmaps leak
-            } // End recycled check
-        } // End try-catch-finally around page-0 OCR
+        // Step C: Sample up to 3 pages across the PDF with dual-script AUTO OCR (never short-circuit on page-0 English stamps!)
+        val bitmaps = renderSamplePdfPagesForInspection(file)
+        if (bitmaps.isEmpty()) return DocumentLanguageStatus.EMPTY_OR_UNKNOWN
+        return try {
+            val samples = mutableListOf<String>()
+            for (bmp in bitmaps) {
+                val (res, _) = ocrService.recognizeTextDetailedAuto(bmp)
+                val txt = res.fullText
+                if (!txt.isNullOrBlank()) samples.add(txt)
+            }
+            val detected = TranslationTextChunker.detectDocumentLanguageFromSamples(samples)
+            when (detected) {
+                DetectedLanguage.HINDI, DetectedLanguage.MARATHI -> DocumentLanguageStatus.HINDI
+                DetectedLanguage.ENGLISH -> DocumentLanguageStatus.ENGLISH
+                DetectedLanguage.UNKNOWN -> DocumentLanguageStatus.EMPTY_OR_UNKNOWN
+                else -> DocumentLanguageStatus.HINDI // Other Indic script — not English
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            DocumentLanguageStatus.EMPTY_OR_UNKNOWN
+        } finally {
+            bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
     } // End inspectPdfLanguage helper
 
     /**
@@ -525,90 +561,93 @@ class TranslationService(private val context: Context) { // Construct Translatio
             } // End suffix match check
         } // End translated suffix loop
 
-        if (file.extension.equals("docx", ignoreCase = true)) { // Inspect .docx files directly from paragraph and table text
-            try { // Guard DOCX reading against malformed archive exceptions
-                FileInputStream(file).use { fis -> // Open DOCX FileInputStream with automatic closure
-                    XWPFDocument(fis).use { document -> // Open XWPFDocument inside .use block so POI resources never leak
-                        val paraSample = document.paragraphs.take(15).joinToString(" ") { it.text } // Sample first 15 paragraphs for language identification
-                        val sample = if (paraSample.isNotBlank()) { // Use paragraph sample when non-blank
-                            paraSample // Adopt sampled paragraph text
-                        } else { // Fall back to sampling initial table cells when text is stored inside tables
-                            document.tables.take(3).flatMap { it.rows.take(5) }.flatMap { it.tableCells }.joinToString(" ") { it.text } // Sample table cells
-                        } // End DOCX text sample extraction
-                        if (sample.isNotBlank()) { // Run multi-lingual detector when readable text was found
-                            return@withContext LanguageDetector.detectLanguage(sample) // Detect Marathi, Hindi, Tamil, Gujarati, Bangla, Kannada, Telugu, or English
-                        } // End non-blank sample check
-                    } // Automatically close XWPFDocument
-                } // Automatically close FileInputStream
-            } catch (e: Exception) { // Catch any IOException or POI parsing exception
-                e.printStackTrace() // Log DOCX inspection error
-            } // End DOCX inspection try-catch
-        } else if (file.extension.equals("pdf", ignoreCase = true)) { // Inspect PDF files using metadata and sibling DOCX before rendering page 0
-            var metadataLang: String? = null // Store optional OcrLanguage metadata value extracted from PDF header
-            try { // Step 1: Read PDF OcrLanguage metadata via iText PdfReader/PdfDocument in <1ms
-                PdfReader(file).use { reader -> // Open iText PdfReader inside .use block
-                    PdfDocument(reader).use { pdfDoc -> // Open iText PdfDocument inside .use block
-                        metadataLang = pdfDoc.documentInfo.getMoreInfo("OcrLanguage") // Query embedded OcrLanguage info entry
-                    } // Automatically close PdfDocument
-                } // Automatically close PdfReader
-            } catch (_: Exception) { // Ignore metadata errors on external or encrypted PDFs and continue to sibling/render checks
-            } // End Step 1 PDF metadata read
+        if (file.extension.equals("docx", ignoreCase = true)) { // Inspect .docx files across up to 60 paragraphs & tables
+            try {
+                FileInputStream(file).use { fis ->
+                    XWPFDocument(fis).use { document ->
+                        val sample = extractDocxLanguageSample(document)
+                        if (sample.isNotBlank()) {
+                            return@withContext LanguageDetector.detectLanguage(sample)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        } else if (file.extension.equals("pdf", ignoreCase = true)) { // Inspect PDF files using metadata, sibling DOCX, or multi-page AUTO OCR
+            var metadataLang: String? = null
+            try {
+                PdfReader(file).use { reader ->
+                    PdfDocument(reader).use { pdfDoc ->
+                        metadataLang = pdfDoc.documentInfo.getMoreInfo("OcrLanguage")
+                    }
+                }
+            } catch (_: Exception) {
+            }
 
-            if (!metadataLang.isNullOrBlank() && !metadataLang.equals("UNKNOWN", ignoreCase = true)) { // Process non-empty embedded language metadata
-                if (metadataLang.equals("ENGLISH", ignoreCase = true)) { // Return immediately when metadata confirms ENGLISH
-                    return@withContext DetectedLanguage.ENGLISH // 50x faster return skipping PdfRenderer and ML Kit OCR completely
-                } // End English metadata fast path
-                if (!metadataLang.equals("HINDI", ignoreCase = true)) { // Check specific Indian language enum names (e.g., MARATHI, TAMIL, GUJARATI)
-                    val matched = DetectedLanguage.entries.firstOrNull { entry -> // Match metadata tag against DetectedLanguage entries
-                        entry != DetectedLanguage.UNKNOWN && (entry.name.equals(metadataLang, ignoreCase = true) || entry.code.equals(metadataLang, ignoreCase = true)) // Match name or ISO code
-                    } // End DetectedLanguage lookup
-                    if (matched != null) { // Return immediately when exact language metadata match is found
-                        return@withContext matched // Fast-return specific Indian language without rendering page 0
-                    } // End matched metadata check
-                } // End non-HINDI specific metadata check
-            } // End metadata fast-path evaluation
+            if (!metadataLang.isNullOrBlank() && !metadataLang.equals("UNKNOWN", ignoreCase = true)) {
+                if (metadataLang.equals("ENGLISH", ignoreCase = true)) {
+                    return@withContext DetectedLanguage.ENGLISH
+                }
+                if (!metadataLang.equals("HINDI", ignoreCase = true)) {
+                    val matched = DetectedLanguage.entries.firstOrNull { entry ->
+                        entry != DetectedLanguage.UNKNOWN && (entry.name.equals(metadataLang, ignoreCase = true) || entry.code.equals(metadataLang, ignoreCase = true))
+                    }
+                    if (matched != null) {
+                        return@withContext matched
+                    }
+                }
+            }
 
-            val parentDir = file.parentFile // Step 2: Check sibling .docx file in the same folder before rendering page 0
-            if (parentDir != null) { // Ensure parent directory exists
-                val siblingDocx = File(parentDir, "${file.nameWithoutExtension}.docx") // Locate companion .docx saved alongside this PDF
-                if (siblingDocx.exists() && siblingDocx.isFile) { // Proceed if companion .docx exists on disk
-                    try { // Read text sample from sibling .docx (also disambiguates legacy HINDI metadata vs MARATHI)
-                        FileInputStream(siblingDocx).use { fis -> // Open sibling .docx FileInputStream safely
-                            XWPFDocument(fis).use { document -> // Open sibling XWPFDocument safely
-                                val sample = document.paragraphs.take(15).joinToString(" ") { it.text } // Sample first 15 paragraphs
-                                if (sample.isNotBlank()) { // Run language detector if sibling .docx has text
-                                    val siblingDetected = LanguageDetector.detectLanguage(sample) // Identify exact language from sibling text
-                                    if (siblingDetected != DetectedLanguage.UNKNOWN) { // Return valid language detected from sibling .docx
-                                        return@withContext siblingDetected // Fast-return without rendering PDF page 0
-                                    } // End valid sibling language check
-                                } // End non-blank sibling sample check
-                            } // Automatically close sibling XWPFDocument
-                        } // Automatically close sibling FileInputStream
-                    } catch (e: Exception) { // Ignore sibling read errors and fall back safely
-                        e.printStackTrace() // Log sibling DOCX error
-                    } // End sibling DOCX try-catch
-                } // End sibling DOCX existence check
-            } // End Step 2 sibling DOCX check
+            val parentDir = file.parentFile
+            if (parentDir != null) {
+                val siblingDocx = File(parentDir, "${file.nameWithoutExtension}.docx")
+                if (siblingDocx.exists() && siblingDocx.isFile) {
+                    try {
+                        FileInputStream(siblingDocx).use { fis ->
+                            XWPFDocument(fis).use { document ->
+                                val sample = extractDocxLanguageSample(document)
+                                if (sample.isNotBlank()) {
+                                    val siblingDetected = LanguageDetector.detectLanguage(sample)
+                                    if (siblingDetected != DetectedLanguage.UNKNOWN) {
+                                        return@withContext siblingDetected
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+            }
 
-            if (metadataLang.equals("HINDI", ignoreCase = true)) { // Return HINDI from metadata when no sibling .docx overrode it to Marathi
-                return@withContext DetectedLanguage.HINDI // Fast-return HINDI without rendering page 0
-            } // End HINDI metadata fallback
+            if (metadataLang.equals("HINDI", ignoreCase = true)) {
+                return@withContext DetectedLanguage.HINDI
+            }
 
-            val bitmap = renderFirstPdfPageForInspection(file) // Step 3: Render page 0 at 1x scale (max 1400px) only for unindexed external PDFs
-            if (bitmap != null) { // Run auto-OCR detection when page 0 bitmap rendered successfully
-                try { // Ensure bitmap.recycle() ALWAYS runs in finally after OCR finishes
-                    val (_, detected) = ocrService.recognizeTextDetailedAuto(bitmap) // Run dual-script OCR and language detection on 1x bitmap
-                    if (detected != DetectedLanguage.UNKNOWN) { // Return detected language if recognized
-                        return@withContext detected // Yield detected language from page 0 OCR
-                    } // End non-UNKNOWN OCR detection check
-                } catch (e: Exception) { // Catch any OCR runtime exception
-                    e.printStackTrace() // Log OCR error stack trace
-                } finally { // Always recycle temporary 1x inspection bitmap to prevent native memory leaks
-                    if (!bitmap.isRecycled) { // Verify bitmap is not already recycled
-                        bitmap.recycle() // Free native bitmap memory immediately
-                    } // End bitmap recycled check
-                } // End try-catch-finally around page-0 OCR
-            } // End non-null bitmap check
+            // Step 3: Sample up to 3 pages (start, middle, end) with AUTO dual-script OCR to prevent page-0 misclassification
+            val bitmaps = renderSamplePdfPagesForInspection(file)
+            if (bitmaps.isNotEmpty()) {
+                try {
+                    val samples = mutableListOf<String>()
+                    for (bmp in bitmaps) {
+                        val (res, _) = ocrService.recognizeTextDetailedAuto(bmp)
+                        val txt = res.fullText
+                        if (!txt.isNullOrBlank()) samples.add(txt)
+                    }
+                    val combined = samples.joinToString("\n")
+                    if (combined.isNotBlank()) {
+                        val detected = LanguageDetector.detectLanguage(combined)
+                        if (detected != DetectedLanguage.UNKNOWN) {
+                            return@withContext detected
+                        }
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                } finally {
+                    bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+                }
+            }
         } // End DOCX vs PDF extension branching
         DetectedLanguage.UNKNOWN // Return UNKNOWN if language could not be determined
     } // End inspectDocumentDetectedLanguage method
@@ -680,46 +719,15 @@ class TranslationService(private val context: Context) { // Construct Translatio
 
             FileInputStream(file).use { fis -> // Open source DOCX stream in .use block so descriptor never leaks
                 XWPFDocument(fis).use { document -> // Open XWPFDocument in .use block so POI package always closes cleanly
-                    for (paragraph in document.paragraphs) { // Translate all top-level body paragraphs preserving font size and bold weight
-                        val originalText = paragraph.text // Extract combined text of all runs in current paragraph
-                        if (originalText.isNotBlank()) { // Skip empty spacing paragraphs
-                            val translatedText = translateText(originalText, targetLanguage, sourceLanguage) // Translate paragraph text via Google ML Kit
-                            translatedParagraphs.add(translatedText) // Record translated paragraph for preview page rendering
-
-                            val fontSize = paragraph.runs.firstOrNull()?.fontSizeAsDouble ?: 11.0 // Preserve original run font size or default to 11pt
-                            val isBold = paragraph.runs.firstOrNull()?.isBold ?: false // Preserve original run bold styling
-
-                            while (paragraph.runs.isNotEmpty()) { // Clear existing source-language runs from paragraph
-                                paragraph.removeRun(0) // Remove run at index 0 until empty
-                            } // End run removal loop
-
-                            val run = paragraph.createRun() // Create clean replacement run for translated text
-                            run.setText(translatedText) // Populate translated Unicode string
-                            run.setFontSize(fontSize) // Restore paragraph point size
-                            run.isBold = isBold // Restore bold emphasis flag
-                            run.fontFamily = targetLanguage.preferredFontFamily // Apply script-appropriate Indian or Latin font family
-                        } // End non-blank paragraph check
-                    } // End body paragraphs translation loop
-
-                    for (table in document.tables) { // Translate text inside all Word table cells
-                        for (row in table.rows) { // Iterate over each row in current table
-                            for (cell in row.tableCells) { // Iterate over each cell in current row
-                                for (paragraph in cell.paragraphs) { // Iterate over each paragraph inside current cell
-                                    val originalText = paragraph.text // Extract source text of table cell paragraph
-                                    if (originalText.isNotBlank()) { // Translate only non-blank cell paragraphs
-                                        val translatedText = translateText(originalText, targetLanguage, sourceLanguage) // Translate cell text
-                                        while (paragraph.runs.isNotEmpty()) { // Remove old source-language runs from cell paragraph
-                                            paragraph.removeRun(0) // Remove first run repeatedly
-                                        } // End cell run removal loop
-                                        val run = paragraph.createRun() // Create replacement run inside table cell paragraph
-                                        run.setText(translatedText) // Set translated cell text
-                                        run.setFontSize(10.0) // Apply compact 10pt table font size
-                                        run.fontFamily = targetLanguage.preferredFontFamily // Apply script-appropriate target font family
-                                    } // End non-blank cell paragraph check
-                                } // End cell paragraphs loop
-                            } // End row cells loop
-                        } // End table rows loop
-                    } // End tables translation loop
+                    // Non-destructive run-aware ML Kit translation preserving drawings/figures, page breaks,
+                    // line breaks, tabs, bold/italic/color, nested tables, headers, footers, and OOXML w:cs fonts.
+                    val collected = DocxRunTranslator.translateDocumentInPlace(
+                        document = document,
+                        targetLanguage = targetLanguage
+                    ) { chunk ->
+                        translateText(chunk, targetLanguage, sourceLanguage) // Strictly Google ML Kit Translate (zero AI)
+                    }
+                    translatedParagraphs.addAll(collected)
 
                     BufferedOutputStream(FileOutputStream(targetFile), IO_BUFFER_SIZE).use { bos -> // Wrap output FileOutputStream in 64 KB BufferedOutputStream
                         document.write(bos) // Write translated OpenXML Word package through fast buffered stream
@@ -784,84 +792,156 @@ class TranslationService(private val context: Context) { // Construct Translatio
             renderer = PdfRenderer(pfd) // Initialize Android native PdfRenderer
             val pageCount = renderer.pageCount // Read total number of pages to translate
 
-            val translatedPages = mutableListOf<ScannedPageData>() // Accumulate translated ScannedPageData items across all PDF pages
-            val ocrMode = if (sourceLanguage == TranslateLanguage.HINDI || sourceLanguage == TranslateLanguage.MARATHI) { // Select Devanagari recognizer for BOTH Hindi and Marathi
-                OcrMode.HINDI // Run Devanagari ML Kit recognizer (fixes bug where Marathi previously ran Latin OcrMode.ENGLISH)
-            } else { // For Tamil, Gujarati, Bangla, Kannada, Telugu, English, or mixed documents
-                OcrMode.AUTO // Run automatic dual-script OCR mode for accurate multi-script recognition
-            } // End ocrMode selection
+            val aiManager = AiModelManager.getInstance(context)
+            val useVisionOcr = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isVisionModelReady
+            val translatedPages = mutableListOf<ScannedPageData>()
+            var resolvedSourceLang = sourceLanguage
 
-            for (i in 0 until pageCount) { // Process each PDF page sequentially from 0 to pageCount - 1
-                val page = renderer.openPage(i) // Open PDF page i in native PdfRenderer
-                val bitmap = try { // Guarantee PdfRenderer.Page closes even if bitmap allocation or rendering throws
-                    val width = (page.width * 2).coerceAtLeast(1) // Render at crisp 2x width for full-page OCR and embedded DOCX visual
-                    val height = (page.height * 2).coerceAtLeast(1) // Render at crisp 2x height for full-page OCR and embedded DOCX visual
-                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate ARGB_8888 page bitmap
-                    val canvas = Canvas(bmp) // Attach Canvas to paint white paper background
-                    canvas.drawColor(Color.WHITE) // Fill white background prior to PDF page rendering
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) // Render PDF page onto bitmap
-                    bmp // Yield rendered 2x page bitmap
-                } finally { // Always close PdfRenderer.Page before moving on
-                    page.close() // Release native page handle
-                } // End try-finally around page render
+            for (i in 0 until pageCount) { // Stream page-by-page to keep peak RAM bounded even on 24+ page PDFs
+                val page = renderer.openPage(i)
+                val ocrBitmap = try {
+                    val (width, height) = PdfRenderSizer.computeOcrRenderSize(page.width, page.height)
+                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    canvas.drawColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } finally {
+                    page.close()
+                }
 
-                val ocrResult = ocrService.recognizeTextDetailed(bitmap, ocrMode) // Extract spatial OCR paragraph blocks using script-appropriate ocrMode
+                // Step 1: Structure-preserving OCR (Google ML Kit + optional <2 GB LiteRT-LM Vision OCR ONLY)
+                val (stage1Result, pageLang) = ocrService.recognizeTextDetailedAuto(ocrBitmap)
+                val ocrResult = if (useVisionOcr) {
+                    // NOTE: On-device Vision VLM is invoked strictly for OCR on low-confidence crops, NEVER for translation!
+                    aiManager.inferenceService?.processTwoStageHybridOcr(ocrBitmap, stage1Result, pageLang, i + 1) ?: stage1Result
+                } else {
+                    stage1Result
+                }
 
-                val translatedBlocks = ocrResult.blocks.map { block -> // Translate each OCR block as a cohesive paragraph preserving context and word order
-                    val blockText = block.lines.joinToString(" ") { it.text.trim() } // Join wrapped lines inside block into complete sentences
-                    val translatedBlockText = if (blockText.isNotBlank()) { // Translate non-blank paragraph text
-                        translateText(blockText, targetLanguage, sourceLanguage) // Translate paragraph via Google ML Kit
-                    } else { // Preserve empty string for blank blocks
-                        "" // Yield empty string
-                    } // End block translation check
+                // Step 2: Confirm per-page / document source language from actual OCR output (prevents page-0 stamp misclassification)
+                val pageText = ocrResult.fullText.orEmpty()
+                val ocrDetectedLang = LanguageDetector.detectFromScriptAndText(pageText)
+                val pageSourceLang = when (ocrDetectedLang) {
+                    DetectedLanguage.HINDI -> TranslateLanguage.HINDI
+                    DetectedLanguage.MARATHI -> TranslateLanguage.MARATHI
+                    DetectedLanguage.GUJARATI -> TranslateLanguage.GUJARATI
+                    DetectedLanguage.BANGLA -> TranslateLanguage.BENGALI
+                    DetectedLanguage.KANNADA -> TranslateLanguage.KANNADA
+                    DetectedLanguage.TAMIL -> TranslateLanguage.TAMIL
+                    DetectedLanguage.TELUGU -> TranslateLanguage.TELUGU
+                    DetectedLanguage.ENGLISH -> TranslateLanguage.ENGLISH
+                    else -> resolvedSourceLang
+                }
+                if (!pageSourceLang.equals(resolvedSourceLang, ignoreCase = true) && ocrDetectedLang != DetectedLanguage.UNKNOWN) {
+                    resolvedSourceLang = pageSourceLang
+                    ensureModelDownloaded(resolvedSourceLang, targetLanguage)
+                }
 
-                    val translatedLines = if (translatedBlockText.isNotBlank()) { // Wrap translated paragraph text into an OcrLineData entry
-                        listOf( // Single cohesive translated line entry inheriting block spatial bounds
-                            OcrLineData( // Construct translated OcrLineData
-                                text = translatedBlockText, // Store translated block text
-                                boundingBox = block.boundingBox, // Preserve block bounding box coordinates
-                                isTitleOrHeading = block.isHeading, // Preserve heading classification
-                                endsWithPunctuation = true // Mark complete translated paragraph as terminated
-                            ) // End OcrLineData construction
-                        ) // End single-element translated line list
-                    } else { // Return empty line list when block had no text
-                        emptyList() // Yield empty list
-                    } // End translatedLines construction
+                // Step 3: Translate every block strictly via Google ML Kit Translate (NEVER AI!), preserving spatial geometry
+                val translatedBlocks = ocrResult.blocks.map { block ->
+                    val blockJoined = block.lines.joinToString(" ") { it.text.trim() }
+                    val blockScript = LanguageDetector.detectFromScriptAndText(blockJoined)
+                    val effectiveBlockSource = when {
+                        blockScript != DetectedLanguage.UNKNOWN && blockScript.code.equals(targetLanguage.code, ignoreCase = true) ->
+                            targetLanguage.code // Already in target language -> keep verbatim
+                        else -> pageSourceLang
+                    }
 
-                    OcrBlockData( // Reconstruct spatial OcrBlockData preserving original layout geometry and alignment
-                        lines = translatedLines, // Attach translated line list
-                        boundingBox = block.boundingBox, // Preserve pixel bounding box for vertical gap and column segmentation
-                        alignment = block.alignment, // Preserve left, center, right, or justified alignment
-                        isHeading = block.isHeading, // Preserve heading emphasis
-                        fontSizePt = block.fontSizePt, // Preserve estimated typographic font point size
-                        relativeTopPercent = block.relativeTopPercent, // Preserve relative top coordinate percentage
-                        relativeLeftPercent = block.relativeLeftPercent, // Preserve relative left indentation percentage
-                        relativeWidthPercent = block.relativeWidthPercent // Preserve relative width percentage for 2-column detection
-                    ) // End OcrBlockData construction
-                } // End mapping over page OCR blocks
+                    val isTabularOrSplit = block.lines.size >= 2 && block.lines.zipWithNext().any { (a, b) ->
+                        val ba = a.boundingBox
+                        val bb = b.boundingBox
+                        ba != null && bb != null &&
+                            com.example.scanocr.conversion.DocxLayoutGeometry.verticalOverlapRatio(ba.top, ba.bottom, bb.top, bb.bottom) >= 0.42f
+                    }
 
-                val translatedFullText = translatedBlocks.joinToString("\n\n") { b -> // Assemble full translated page text separated by blank lines
-                    b.lines.joinToString(" ") { it.text } // Join lines within each translated block
-                } // End translatedFullText assembly
+                    val translatedLines = if (isTabularOrSplit) {
+                        block.lines.mapNotNull { ln ->
+                            val raw = ln.text.trim()
+                            if (raw.isEmpty()) return@mapNotNull null
+                            val tr = translateText(raw, targetLanguage, effectiveBlockSource) // Strictly Google ML Kit
+                            ln.copy(text = tr)
+                        }
+                    } else if (blockJoined.isNotBlank()) {
+                        val translatedBlockText = translateText(blockJoined, targetLanguage, effectiveBlockSource) // Strictly Google ML Kit
+                        if (translatedBlockText.isNotBlank()) {
+                            listOf(
+                                OcrLineData(
+                                    text = translatedBlockText,
+                                    boundingBox = block.boundingBox,
+                                    isTitleOrHeading = block.isHeading,
+                                    endsWithPunctuation = true
+                                )
+                            )
+                        } else {
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
 
-                val origCopy = try { // Safely duplicate page bitmap for viewer/review non-destructive filter support
-                    bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap // Copy ARGB_8888 bitmap or reuse rendered bitmap
-                } catch (_: Exception) { // Gracefully handle memory pressure
-                    bitmap // Reuse rendered bitmap reference
-                } // End safe bitmap copy
+                    OcrBlockData(
+                        lines = translatedLines,
+                        boundingBox = block.boundingBox,
+                        alignment = block.alignment,
+                        isHeading = block.isHeading,
+                        fontSizePt = block.fontSizePt,
+                        relativeTopPercent = block.relativeTopPercent,
+                        relativeLeftPercent = block.relativeLeftPercent,
+                        relativeWidthPercent = block.relativeWidthPercent
+                    )
+                }
 
-                translatedPages.add( // Append translated page model to list
-                    ScannedPageData( // Construct ScannedPageData with original visual scan and translated structured blocks
-                        bitmap = bitmap, // Store rendered page bitmap
-                        originalBitmap = origCopy, // Store reference bitmap copy
-                        imagePath = null, // No separate raw cache path needed for PDF-sourced pages
-                        pageNumber = i + 1, // Assign 1-based page number
-                        ocrText = translatedFullText, // Store full translated page text
-                        ocrBlocks = translatedBlocks, // Store layout-accurate translated OCR blocks
-                        detectedLanguage = targetLanguage.displayName // Store target language display name
-                    ) // End ScannedPageData construction
-                ) // End translatedPages.add call
-            } // End loop over PDF pages
+                val translatedFullText = translatedBlocks.joinToString("\n\n") { b ->
+                    b.lines.joinToString(" ") { it.text }
+                }
+
+                // Keep memory-efficient bitmap matching OCR coordinate space (or scaled proportionally for multi-page safety)
+                val maxKeepDim = if (pageCount > 6) 1600 else 2800
+                val longSide = maxOf(ocrBitmap.width, ocrBitmap.height)
+                val keptBitmap = if (longSide > maxKeepDim) {
+                    val s = maxKeepDim.toFloat() / longSide.toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        ocrBitmap,
+                        (ocrBitmap.width * s).toInt().coerceAtLeast(1),
+                        (ocrBitmap.height * s).toInt().coerceAtLeast(1),
+                        true
+                    )
+                    if (scaled !== ocrBitmap && !ocrBitmap.isRecycled) ocrBitmap.recycle()
+                    scaled
+                } else {
+                    ocrBitmap
+                }
+                val scaledBlocks = if (keptBitmap.width != ocrResult.imageWidth && ocrResult.imageWidth > 0 && ocrResult.imageHeight > 0) {
+                    val sx = keptBitmap.width.toFloat() / ocrResult.imageWidth.toFloat()
+                    val sy = keptBitmap.height.toFloat() / ocrResult.imageHeight.toFloat()
+                    translatedBlocks.map { blk ->
+                        val scaledRect = blk.boundingBox?.let { r ->
+                            android.graphics.Rect((r.left * sx).toInt(), (r.top * sy).toInt(), (r.right * sx).toInt(), (r.bottom * sy).toInt())
+                        }
+                        val scaledLines = blk.lines.map { ln ->
+                            ln.copy(boundingBox = ln.boundingBox?.let { r ->
+                                android.graphics.Rect((r.left * sx).toInt(), (r.top * sy).toInt(), (r.right * sx).toInt(), (r.bottom * sy).toInt())
+                            })
+                        }
+                        blk.copy(lines = scaledLines, boundingBox = scaledRect)
+                    }
+                } else {
+                    translatedBlocks
+                }
+
+                translatedPages.add(
+                    ScannedPageData(
+                        bitmap = keptBitmap,
+                        originalBitmap = keptBitmap,
+                        imagePath = null,
+                        pageNumber = i + 1,
+                        ocrText = translatedFullText,
+                        ocrBlocks = scaledBlocks,
+                        detectedLanguage = targetLanguage.displayName
+                    )
+                )
+            }
 
             val documentsDir = pdfService.getDocumentsDirectory() // Reuse lazy pdfService to resolve Documents/ScanOCR directory
             val baseName = cleanTranslatedSuffix(file.nameWithoutExtension) // Sanitize base filename and remove prior _Translated suffixes
