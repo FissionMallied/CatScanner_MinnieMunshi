@@ -5,7 +5,7 @@
 [![Compile SDK](https://img.shields.io/badge/Compile_SDK-API_37-4285F4.svg)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4.0-7F52FF.svg?logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4.svg?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
-[![Unit Tests](https://img.shields.io/badge/JVM_Unit_Tests-113%2F113_Passing-00C853.svg)](BENCHMARKS.md)
+[![Unit Tests](https://img.shields.io/badge/JVM_Unit_Tests-115%2F115_Passing-00C853.svg)](BENCHMARKS.md)
 [![16 KB Page Size](https://img.shields.io/badge/16_KB_Page_Size-15%2F15_SOs_Compliant-00C853.svg)](https://developer.android.com/16kb-page-size)
 [![Tesseract 5 + Leptonica](https://img.shields.io/badge/Tesseract_5_LSTM-tesseract4android_4.9.0-2E7D32.svg)](https://github.com/adaptech-cz/Tesseract4Android)
 [![Neural Layout ONNX](https://img.shields.io/badge/Layout_ONNX-Bodhan_AI_IndicOCR_%7C_DocLayout--YOLO-0097A7.svg)](https://huggingface.co/adidsh/indic-ocr-int8-onnx)
@@ -18,10 +18,10 @@ Built specifically for English and Devanagari legal, municipal, revenue, commerc
 
 1. **⚡ `ML+T` — Hybrid Google ML Kit + Tesseract 5 Targeted Verification (`ProcessingEngine.ML_KIT`, Default)**: Runs a dedicated 6-stage Google ML Kit OCR pipeline (`Devanagari` + `Latin`) reinforced by **Tesseract 5 LSTM** (`tesseract4android:4.9.0`) targeted verification on weak 2× line crops, zoomed numeric/PAN/GSTIN/date/currency tokens (with safe character whitelists), 90°/180°/270° sideways-scan rescue, and faint missed-ink zones.
 2. **◈ `TESS` — Pure Tesseract 5 + Leptonica + Neural Layout (`ProcessingEngine.TESSERACT`)**: Performs **100% Tesseract 5 LSTM OCR** (**zero Google ML Kit OCR calls**) using native **Leptonica** (`Skew.findSkew`, uniform-background-guarded `AdaptiveMap.backgroundNormMorph`, `Enhance.unsharpMasking`), neural ONNX layout segmentation, and **layout-first per-table-cell Tesseract recognition**.
-3. **✦ `AI` — Compact `<2 GB` Vision Hybrid (`ProcessingEngine.AI`)**: Layers layout-aware, timeout-guarded in-place escalation via **five compact `<2 GB` `.litertlm` Vision-Language Models** (`Qwen2-VL 2B`, `Qwen3.5 0.8B VL`, `InternVL3.5 2B`, `Apple FastVLM 0.5B`, `InternVL3.5 1B`) on **Google LiteRT-LM `0.19.1`** strictly for handwritten and heavily degraded strips plus missed handwritten ink-zone recovery—with hardware-aware Exynos/Mali CPU routing and circuit-breaker hang protection.
+3. **✦ `AI` — Compact `<2 GB` Vision Hybrid (`ProcessingEngine.AI`)**: Layers layout-aware, timeout-guarded in-place escalation via **five compact `<2 GB` `.litertlm` Vision-Language Models** (`Qwen2-VL 2B`, `Qwen3.5 0.8B VL`, `InternVL3.5 2B`, `Apple FastVLM 0.5B`, `InternVL3.5 1B`) on **Google LiteRT-LM `0.19.1`** strictly for handwritten and heavily degraded strips plus missed handwritten ink-zone recovery—with **Option 1 ARM Mali-G78 OpenCL GPU acceleration** (`Auto` | `Mali GPU` | `CPU Only`, probed with automatic CPU fallback) and circuit-breaker hang protection.
 4. **Strictly Non-AI Offline Translation**: Runs **exclusively** via **Google ML Kit Translate `17.0.3`** enhanced with deterministic legal/revenue glossary masking, protected numeric tokens, and layout-first cell-by-cell table preservation.
 
-> 📊 **Full Empirical Benchmarks & Exynos/Mali GPU Research**: See **[BENCHMARKS.md](BENCHMARKS.md)** for the complete 12-configuration `Photo.pdf` emulator matrix, pulled `.docx` audits, latency/RAM telemetry, and Samsung Galaxy S21 Ultra Exynos 2100 / Mali-G78 findings.
+> 📊 **Full Empirical Benchmarks & Live S21 Ultra GPU Comparison**: See **[BENCHMARKS.md](BENCHMARKS.md)** for the complete 12-configuration `Photo.pdf` emulator matrix, pulled `.docx` audits, and **live Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / ARM Mali-G78 MP14)** side-by-side GPU throughput benchmarks across **LiteRT-LM Option 1**, **Alibaba MNN 3.6.2**, and **`llama.cpp` 1.1.0-dev**.
 
 ---
 
@@ -65,8 +65,8 @@ Implemented in [`TesseractOcrEngine.kt`](app/src/main/java/com/example/scanocr/o
 #### C. Compact `<2 GB` Vision AI Hybrid (`✦ AI` — Google LiteRT-LM `0.19.1`)
 Unified under [`DocumentOcrCoordinator.kt`](app/src/main/java/com/example/scanocr/ocr/DocumentOcrCoordinator.kt) + [`AiInferenceService.kt`](app/src/main/java/com/example/scanocr/ai/AiInferenceService.kt):
 - **Layout-Aware Escalation (`CropEscalationPlanner`)**: Uses the precomputed `PageLayoutModel` to skip figure/map interiors, respect OpenCV ruled table column boundaries, omit corrupt Devanagari draft hints (`score < 0.78`), and attach cross-page sliding context **only when the current strip has a readable OCR anchor** (`!ocrHint.isNullOrBlank()`), preventing cross-page text echoes on blurry handwriting.
-- **Hang-Proof Native Execution & Exynos/Mali Protection**:
-  - **Hardware-Aware Backend Routing (`shouldPreferCpuOnlyBackend`)**: Routes Samsung Exynos (`SM-G998B` S21 Ultra / Mali-G78, `s5e*`, `slsi`, `xclipse`), ARM Mali, MediaTek, Pixel Tensor, and emulators directly to deterministic multi-threaded CPU XNNPACK—eliminating Mali OpenCL `clFinish` deadlocks while keeping GPU acceleration on Qualcomm Snapdragon Adreno devices.
+- **Hang-Proof Native Execution & Option 1 Exynos / Mali-G78 OpenCL GPU Support**:
+  - **Hardware-Aware Backend Routing & Option 1 Mali GPU (`AiGpuBackendPolicy.kt`)**: Declares vendor `<uses-native-library android:name="libOpenCL.so" android:required="false" />` in `AndroidManifest.xml` (unlocking `libOpenCL.so` on Android 12–15 One UI) and exposes a 3-mode **Hardware Backend** selector (`Auto` | `Mali GPU` | `CPU Only`) inside `AiModelSetupDialog`. `Auto` routes Qualcomm Adreno to GPU and Exynos/Mali/MediaTek/Tensor/emulators safely to multi-threaded CPU XNNPACK; opting into **`Mali GPU`** runs **Option 1** (`FP16` OpenCL GPU decoder + GPU vision for `Qwen2-VL 2B` or CPU vision when `preferCpuVisionBackend = true`) guarded by a **90 s cold OpenCL compile watchdog**, a **25 s 1-token async warmup probe**, persistent pass/fail caching (`AiGpuProbeStore`), and automatic CPU fallback. On a physical **Samsung Galaxy S21 Ultra (`SM-G998B`, Mali-G78 `r38p0`)**, Option 1 accelerates `Qwen2-VL 2B` to **`141.1 / 17.2 tok/s`** text (**7.53×** decode speedup) and **`157.4 / 11.3 tok/s`** multimodal OCR (**`4.55 s` TTFT** vs. `>90 s` timeout on CPU ViT). Keep `Qwen3.5 0.8B VL` on `Auto`/`CPU Only` on Mali-G78 due to its 25,703-node OpenCL graph compile time.
   - **Non-Blocking Streaming + Hard Cancellation**: Uses `conv.sendMessageAsync()` wrapped in `withTimeoutOrNull` (`22 s` crop / `10 s` numeric on phones), calling `conv.cancelProcess()` immediately on timeout or streaming loop detection (`detectEarlyLoopInStreamingText`), reinforced by `RepetitionPenaltyConfig(1.15f)` and a **2-failure circuit breaker (`vlmCircuitBroken`)** that falls back cleanly to ML Kit so export always finishes.
   - **Bounded Per-Page VLM Budget**: Caps AI escalation to top `6` low-confidence strips, `2` missed handwritten ink zones, and `2` zoomed numeric verifications within a `45 s/page` physical-device budget.
   - **Serialized Native Lifecycle (`modelLifecycleMutex`)**: Prevents concurrent native LiteRT-LM initializations and prunes stale `litertlm_cache` artifacts automatically.
@@ -107,11 +107,11 @@ Active across **all three OCR modes** (`⚡ ML+T`, `◈ TESS`, `✦ AI`) via [`I
 
 ## 📊 Verified Unit Test & Live `Photo.pdf` Benchmark Highlights
 
-All metrics below were measured directly across the **113-test host-JVM suite** and live on Android **Pixel 7 Pro (API 33 `x86_64`)** against both clean synthetic/invoice/affidavit samples and the real 24-page **`Photo.pdf`** (`106.9 MiB`, `288×432 pt` phone-scanned Indian High Court / revenue dossier). Full 12-configuration tables, text audits, and known limitations are documented in **[BENCHMARKS.md](BENCHMARKS.md)**.
+All metrics below were measured directly across the **115-test host-JVM suite**, live on Android **Pixel 7 Pro (API 33 `x86_64`)** against clean synthetic/invoice/affidavit samples and the real 24-page **`Photo.pdf`** (`106.9 MiB`, `288×432 pt` phone-scanned Indian High Court / revenue dossier), and live on a physical **Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / Mali-G78 MP14 `r38p0`, Android 15)**. Full tables, text audits, and known limitations are documented in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 | Benchmark / Suite | Configuration | Verified Result |
 | :--- | :--- | :--- |
-| **Host-JVM Unit Tests** (8 test classes) | Pure-JVM Core Logic | **113 / 113 passed** (`0` failures, `0` skipped) |
+| **Host-JVM Unit Tests** (8 test classes) | Pure-JVM Core Logic | **115 / 115 passed** (`0` failures, `0` skipped) |
 | **Clean 300-DPI Flat Invoice + 3×3 Table** | `⚡ ML+T` & `◈ TESS` | **CER `0.2427%`** in both engines, `1` 3×3 table, `0` false pictures |
 | **Amazon Tax Invoice Photo (`1979×2800`)** | `⚡ ML+T` (3 consecutive runs) | **`20 / 20` critical fields**, `1` bordered table + `3` 2-col bands, **`0.0000%` drift** |
 | **`Photo.pdf` 8 Archetype Pages** | **`⚡ ML+T` + `Bodhan IndicOCR`** ★ | **5,698 chars** (**3,207** Devanagari), **14 tables / 277 cells**, **0 giant false figs**, **25.6 KB** valid A4 `.docx`, `Mar→Hin` smoothed |
@@ -119,6 +119,7 @@ All metrics below were measured directly across the **113-test host-JVM suite** 
 | **`Photo.pdf` 8 Archetype Pages** | **`◈ TESS` + `OpenCV Heuristic`** | **3.5×–6.6× faster** (`4.43 s/page`), `devaQ = 0.9733`, **0 Bengali bleed**, **211 MB** peak RAM *(collapses borderless tables)* |
 | **`Photo.pdf` 4 VLM Pages (P1/P13/P23/P24)** | **`✦ AI` `Qwen2-VL 2B` + `Bodhan`** ★ | **Exact `"Hon'ble another judge"`**, **0 mojibake**, **0 prompt/context echoes**, live `cancelProcess()` timeout recovery in `53 ms` |
 | **`Photo.pdf` 4 VLM Pages (Post-Fix)** | **`✦ AI` `Qwen3.5 0.8B VL` + `Bodhan`** ★ | **`0` `</think>` loops** (down from 38+), **32% faster**, `HON'BLE ANOTHER JUDGE`, **`4.57 s`** Hindi header crop, **0 cross-page echoes** |
+| **S21 Ultra Exynos 2100 Live GPU (`Qwen2-VL 2B`)** | **LiteRT-LM Option 1 Mali-G78 OpenCL** ★ | **`141.1 / 17.2 tok/s`** text (**7.53×** decode vs CPU), **`157.4 / 11.3 tok/s`** multimodal OCR (**`4.55 s` TTFT**); beats MNN OpenCL (`132.2 / 12.5`) & `llama.cpp` Vulkan (`3.4 / 5.25`) |
 
 ---
 
@@ -170,7 +171,7 @@ CatScanner_MinnieMunshi/
 ├── app/
 │   ├── src/
 │   │   ├── main/
-│   │   │   ├── AndroidManifest.xml                        # Permissions, FileProvider, BackgroundProcessingService & ModelDownloadService
+│   │   │   ├── AndroidManifest.xml                        # Permissions, vendor OpenCL <uses-native-library>, FileProvider & Foreground Services
 │   │   │   ├── assets/
 │   │   │   │   ├── lexicon/
 │   │   │   │   │   └── devanagari_lexicon.txt             # Deduplicated 10,351-word Hindi & Marathi lexicon
@@ -203,8 +204,10 @@ CatScanner_MinnieMunshi/
 │   │   │   │   │   └── TranslationTextChunker.kt          # Multi-page language smoothing & sentence-aware ML Kit chunker
 │   │   │   │   ├── ai/
 │   │   │   │   │   ├── AiModelType.kt                     # 5 compact (<2 GB) LiteRT-LM VLMs (incl. Qwen3.5 0.8B VL)
-│   │   │   │   │   ├── AiModelManager.kt                  # 3-mode engine cycling, LayoutModelType, AiModelRuntimeState & modelLifecycleMutex
-│   │   │   │   │   ├── AiInferenceService.kt              # LiteRT-LM Vision, Exynos/Mali CPU routing, async timeout & circuit breaker
+│   │   │   │   │   ├── AiGpuBackendPolicy.kt              # Option 1 Mali GPU backend planner (Auto/Mali GPU/CPU Only) & persistent probe store
+│   │   │   │   │   ├── AiModelManager.kt                  # 3-mode engine cycling, LayoutModelType, gpuExecutionMode, AiModelRuntimeState & modelLifecycleMutex
+│   │   │   │   │   ├── AiInferenceService.kt              # LiteRT-LM Vision, Option 1 Mali OpenCL probe + 90s watchdog, async timeout & circuit breaker
+│   │   │   │   │   ├── Option1GpuBenchmarkRunner.kt       # Debug-only foreground service Mali GPU vs CPU LiteRT-LM tok/s & multimodal harness
 │   │   │   │   │   ├── ResumableModelDownloader.kt        # Pure-Kotlin HTTP 206 byte-range resumable downloader with CDN redirect handling
 │   │   │   │   │   ├── AiRuntimeFramework.kt              # Runtime metadata (Google LiteRT-LM / ONNX Runtime)
 │   │   │   │   │   └── ProcessingEngine.kt                # ML_KIT (ML+T), TESSERACT (TESS) & AI enum
@@ -236,14 +239,14 @@ CatScanner_MinnieMunshi/
 │   │   │   │       ├── EngineToggleIcon.kt                # Quick 3-mode (⚡ ML+T / ◈ TESS / ✦ AI) toggle
 │   │   │   │       └── theme/                             # Material 3 styling
 │   │   │   └── res/                                       # Vector drawables, themes, XML configs
-│   │   ├── test/                                          # Host-JVM JUnit 4 unit tests (113 tests passing across 8 classes)
+│   │   ├── test/                                          # Host-JVM JUnit 4 unit tests (115 tests passing across 8 classes)
 │   │   │   └── java/com/example/scanocr/
 │   │   │       ├── ExampleUnitTest.kt                     # Core DOCX, language, layout & metadata suite (48 tests)
 │   │   │       ├── Phase3AndArchitectureUnitTest.kt       # DocLayout-YOLO ONNX, SymSpell/bigrams, mixed sections & AI guards (14 tests)
 │   │   │       ├── MlKitArchitectureAndPhase12UnitTest.kt # ML Kit 6-stage OCR, Phase 1 tables/maps & Phase 2 glossary (10 tests)
 │   │   │       ├── DocxFormattingAndTranslationUnitTest.kt # OOXML tables/fonts/tabs & non-destructive DOCX translation (9 tests)
 │   │   │       ├── WindowsHybridPortUnitTest.kt           # Numeric zoom, TesseractVotingMath, cell grids, dense bands & legal styles (9 tests)
-│   │   │       ├── ResumableDownloaderAndUiStateUnitTest.kt # HTTP 206 resume, redirects, runtime states, Exynos CPU routing & loop detection (9 tests)
+│   │   │       ├── ResumableDownloaderAndUiStateUnitTest.kt # HTTP 206 resume, redirects, runtime states, Option 1 Mali GPU policy & loop detection (11 tests)
 │   │   │       ├── DevanagariHybridOcrUnitTest.kt         # <2 GB VLM contracts, escalation & in-place patching (7 tests)
 │   │   │       └── Phase1AndBodhanQwenUnitTest.kt         # Phase 1 A4 normalization, Bodhan 37-class RT-DETR, Bengali bleed & Qwen3.5 (7 tests)
 │   │   └── androidTest/                                   # On-device instrumentation tests
@@ -251,13 +254,22 @@ CatScanner_MinnieMunshi/
 │   │           ├── ExampleInstrumentedTest.kt             # App context smoke test
 │   │           ├── SampleDocumentAccuracyAndFormatTest.kt # Hybrid + Pure Tesseract invoice & affidavit benchmarks
 │   │           ├── AiAndPhase1EmulatorBenchmarkTest.kt    # Phase 1 + Qwen3.5 + Bodhan IndicOCR emulator suite
-│   │           └── PhotoPdfFullMatrixBenchmarkTest.kt     # 12-configuration Photo.pdf matrix & 24-page streaming harness
+│   │           ├── PhotoPdfFullMatrixBenchmarkTest.kt     # 12-configuration Photo.pdf matrix & 24-page streaming harness
+│   │           └── ExynosMaliGpuOption1BenchmarkTest.kt   # On-device Option 1 Mali-G78 OpenCL vs CPU tok/s benchmark
 │   └── build.gradle.kts                                   # App module dependencies & 16 KB packaging rules
+├── gpu-benchmarks/                                        # Cross-compiled MNN 3.6.2 + llama.cpp Vulkan 1.1 KHR shim & S21 Ultra GPU harness
+│   ├── README.md                                          # Build instructions, 16 KB verification & live S21 Ultra results summary
+│   ├── build_mnn_gpu_android.ps1                          # NDK arm64-v8a build for Alibaba MNN 3.6.2 (OpenCL + Vulkan + ARM82 + Vision)
+│   ├── build_llamacpp_vulkan_android.ps1                  # NDK arm64-v8a build for llama.cpp (GGML_VULKAN + libmtmd + Mali Vk1.1 patch)
+│   ├── patches/llamacpp_mali_vk11_khr_shim.patch          # Mali-G78 r38p0 Vulkan 1.1.213 KHR dispatch & zero-init fix for ggml-vulkan
+│   ├── prepare_benchmark_models.ps1                       # Matched Qwen2-VL-2B / Qwen3.5 weight downloader (LiteRT-LM / GGUF / MNN)
+│   ├── run_s21_ultra_gpu_comparison.ps1                   # 7-backend S21 Ultra USB comparison runner
+│   └── verify_16kb_elf_alignment.ps1                      # 16 KB (2**14) PT_LOAD verifier across MNN, llama.cpp & ScanOCR APK
 ├── gradle/libs.versions.toml                              # Gradle Version Catalog (AGP 9.2.1, Kotlin 2.4.0)
 ├── build.gradle.kts                                       # Root build script
 ├── settings.gradle.kts                                    # Module settings & repositories (MavenCentral, Google, JitPack)
 ├── ARCHITECTURE.md                                        # Deep architectural specification
-├── BENCHMARKS.md                                          # Full 12-config Photo.pdf benchmark report & Mali-G78 GPU research
+├── BENCHMARKS.md                                          # Full 12-config Photo.pdf report & live S21 Ultra Mali-G78 GPU comparison
 └── CONTRIBUTING.md                                        # Architectural invariants & contribution guide
 ```
 
@@ -280,7 +292,7 @@ CatScanner_MinnieMunshi/
    cd CatScanner_MinnieMunshi
    ```
 
-2. **Run Host-JVM Unit Tests (113 tests across 8 classes)**:
+2. **Run Host-JVM Unit Tests (115 tests across 8 classes)**:
    ```bash
    ./gradlew testDebugUnitTest
    ```
@@ -331,7 +343,8 @@ For cursive handwriting and severely degraded photocopies:
    ```bash
    adb push Qwen2-VL-2B.litertlm /sdcard/Download/
    ```
-3. Monitor live per-page pipeline diagnostics across all 3 engines via:
+3. *(Samsung Exynos / ARM Mali-G78 devices)*: Inside the **Hardware Backend** selector of the Model Hub (`Auto` | `Mali GPU` | `CPU Only`), select **`Mali GPU`** when running **`Qwen2-VL 2B`** for **7.5× faster decode & 4.55 s multimodal TTFT** via Option 1 OpenCL (first cold run compiles Mali shader cache in ~40–60 s and caches it permanently; automatic CPU fallback applies if the warmup probe fails). Keep **`Auto`** / **`CPU Only`** for `Qwen3.5 0.8B VL`.
+4. Monitor live per-page pipeline diagnostics across all 3 engines via:
    ```bash
    adb logcat -s MlKitOcrArch:I TesseractOcr:I ScanOCR_Pipeline:I
    ```
@@ -340,7 +353,7 @@ For cursive handwriting and severely degraded photocopies:
 
 ## 🛡️ 16 KB Page Size Verification (Android 15+)
 
-Google Play requires apps targeting Android 15+ to support 16 KB memory page sizes. All **15 / 15** bundled `arm64-v8a` native libraries in the full multi-ABI debug APK have been verified with `align 2**14` (16,384 bytes) via NDK `llvm-objdump -p`:
+Google Play requires apps targeting Android 15+ to support 16 KB memory page sizes. All **15 / 15** bundled `arm64-v8a` native libraries in the full multi-ABI debug APK (plus all **20 / 20** optional prototype binaries in `gpu-benchmarks/`, totaling **35 / 35** verified via [`gpu-benchmarks/verify_16kb_elf_alignment.ps1`](gpu-benchmarks/verify_16kb_elf_alignment.ps1)) have been verified with `align 2**14` (16,384 bytes) via NDK `llvm-objdump -p`:
 
 - `libandroidx.graphics.path.so`
 - `libc++_shared.so`

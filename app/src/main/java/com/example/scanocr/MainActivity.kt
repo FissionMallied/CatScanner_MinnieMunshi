@@ -37,6 +37,8 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
 
     companion object {
         const val EXTRA_OPEN_SAVED_DOCUMENTS = "com.example.scanocr.extra.OPEN_SAVED_DOCUMENTS"
+        const val EXTRA_RUN_OPTION1_GPU_BENCH = "com.example.scanocr.extra.RUN_OPTION1_GPU_BENCH"
+        const val EXTRA_BENCH_MODELS = "com.example.scanocr.extra.BENCH_MODELS"
     }
 
     private lateinit var cameraViewModel: CameraViewModel // Hold lifecycle-surviving CameraViewModel instance
@@ -87,6 +89,17 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
         pdfGenerationService = PdfGenerationService(safeAppContext) // Initialize PDF & DOCX generation service with applicationContext
 
         lifecycleScope.launch(Dispatchers.IO) { pruneStaleCacheFiles(safeAppContext.cacheDir) } // Reclaim disk from orphaned page JPEGs / import copies of earlier sessions
+
+        // Debug-only Option 1 Mali GPU benchmark trigger via Foreground Service (immune to Samsung FreecessController screen-off freeze)
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && intent?.getBooleanExtra(EXTRA_RUN_OPTION1_GPU_BENCH, false) == true) {
+            val modelsCsv = intent.getStringExtra(EXTRA_BENCH_MODELS) ?: "qwen2_vl_2b,qwen3_5_0_8b_vl"
+            val svcIntent = Intent(safeAppContext, com.example.scanocr.background.BackgroundProcessingService::class.java).apply {
+                action = com.example.scanocr.background.BackgroundProcessingService.ACTION_RUN_OPTION1_GPU_BENCH
+                putExtra(com.example.scanocr.background.BackgroundProcessingService.EXTRA_BENCH_MODELS, modelsCsv)
+            }
+            ContextCompat.startForegroundService(safeAppContext, svcIntent)
+        }
 
         setContent { // Mount Jetpack Compose UI hierarchy into the Activity window
             ScanOCRTheme { // Apply custom Dark Brown, Caramel Gold, and Frosted Glass Material3 theme

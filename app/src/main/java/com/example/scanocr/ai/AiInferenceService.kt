@@ -21,6 +21,7 @@ import com.example.scanocr.ocr.MlKitImageConditioner // Blue-ink VLM crop condit
 import com.example.scanocr.ocr.OcrEngineSource // Canonical engine provenance constants
 import com.example.scanocr.ocr.OcrLineCandidate // Line descriptor mapped to parent ML Kit block & line indices
 import com.example.scanocr.ocr.OcrPipelineTrace // Per-page pipeline trace counters
+import com.google.ai.edge.litertlm.ActivationDataType // LiteRT-LM FP16 activation precision for Mali-G78 GPU option
 import com.google.ai.edge.litertlm.Backend // LiteRT-LM hardware backend selector (GPU / CPU)
 import com.google.ai.edge.litertlm.Content // LiteRT-LM multimodal content primitives (ImageBytes / Text)
 import com.google.ai.edge.litertlm.Contents // LiteRT-LM multimodal message content list
@@ -28,12 +29,15 @@ import com.google.ai.edge.litertlm.Conversation // LiteRT-LM cancelable conversa
 import com.google.ai.edge.litertlm.ConversationConfig // LiteRT-LM conversation configuration
 import com.google.ai.edge.litertlm.Engine // LiteRT-LM on-device multimodal engine
 import com.google.ai.edge.litertlm.EngineConfig // LiteRT-LM engine configuration
+import com.google.ai.edge.litertlm.ExperimentalApi // Opt-in for LiteRT-LM BenchmarkInfo / ExperimentalFlags
+import com.google.ai.edge.litertlm.ExperimentalFlags // Native prefill/decode tokens-per-second telemetry flag
 import com.google.ai.edge.litertlm.Message // LiteRT-LM streaming message chunk
 import com.google.ai.edge.litertlm.MessageCallback // LiteRT-LM non-blocking streaming callback
 import com.google.ai.edge.litertlm.RepetitionPenaltyConfig // LiteRT-LM repetition penalty preventing token loops
 import com.google.ai.edge.litertlm.SamplerConfig // LiteRT-LM deterministic decoding sampler configuration
 import com.google.ai.edge.litertlm.ThinkingConfig // LiteRT-LM thinking toggle for models that expose thinking channels
 import kotlinx.coroutines.Dispatchers // Coroutine Dispatchers for background compute offloading
+import kotlinx.coroutines.runBlocking // Bounded probe invocation during synchronous engine init
 import kotlinx.coroutines.suspendCancellableCoroutine // Bridge async LiteRT-LM callbacks with instant cancelProcess()
 import kotlinx.coroutines.sync.Mutex // Coroutine Mutex to serialize concurrent native inference calls
 import kotlinx.coroutines.sync.withLock // Exception-safe mutex acquisition
@@ -42,6 +46,8 @@ import kotlinx.coroutines.withTimeoutOrNull // Hard timeout preventing infinite 
 import java.io.ByteArrayOutputStream // In-memory PNG encoder for LiteRT-LM Content.ImageBytes
 import java.io.File // Verified local .litertlm model bundle file on disk
 import java.util.Locale // Locale-invariant string normalization
+import java.util.concurrent.Executors // Watchdog thread for bounded Mali OpenCL init timeout
+import java.util.concurrent.TimeUnit // Timeout unit for Mali GPU init watchdog
 import java.util.concurrent.atomic.AtomicBoolean // Thread-safe single-completion guard for MessageCallback
 import java.util.concurrent.atomic.AtomicInteger // Thread-safe consecutive timeout/failure circuit breaker
 import kotlin.coroutines.resume // Resume cancellable coroutine cleanly
@@ -65,7 +71,9 @@ import kotlin.math.roundToInt // Coordinate rescaling
 class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrapper
     private val context: Context,
     private val modelFile: File,
-    val modelType: AiModelType = AiModelType.QWEN2_VL_2B
+    val modelType: AiModelType = AiModelType.QWEN2_VL_2B,
+    val gpuExecutionMode: AiGpuExecutionMode = AiGpuExecutionMode.AUTO_SAFE,
+    private val bypassProbeCache: Boolean = false
 ) : AutoCloseable { // Open AiInferenceService
 
     companion object {
@@ -76,6 +84,8 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         private const val NUMERIC_INFERENCE_TIMEOUT_MS = 10_000L // Hard per-token numeric zoom timeout
         private const val NUMERIC_INFERENCE_TIMEOUT_EMULATOR_MS = 20_000L
         private const val TEXT_INFERENCE_TIMEOUT_MS = 25_000L
+        private const val MALI_GPU_INIT_TIMEOUT_MS = 90_000L // Cold first-time Mali OpenCL shader + weight cache build (~40-60s once; warm load ~5s)
+        private const val MALI_WARMUP_PROBE_TIMEOUT_MS = 25_000L // Option 1: 1-token warmup probe deadline before CPU fallback
         private const val MAX_VLM_BUDGET_PER_PAGE_MS = 45_000L // Bounded per-page VLM time budget so multi-page PDFs always finish promptly
         private const val MAX_VLM_BUDGET_PER_PAGE_EMULATOR_MS = 150_000L
         private const val MAX_CONSECUTIVE_VLM_FAILURES = 2 // Auto-trip circuit breaker if VLM hangs/stalls twice consecutively
@@ -405,6 +415,10 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
     private var vlmCircuitBroken: Boolean = false
     var activeBackend: String = "Initializing"
         private set
+    var initDurationMs: Long = 0L
+        private set
+    var lastMaliProbeRecord: AiGpuProbeRecord? = null
+        private set
 
     init {
         initEngine()
@@ -467,25 +481,128 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         }
         val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val cacheDirFile = File(context.cacheDir, "litertlm_cache").apply { mkdirs() }
-        // Reclaim stale XNNPACK/GPU caches from previously loaded models (~0.6-1.4 GB each) so switching models never fills device storage!
+        // Reclaim stale XNNPACK/GPU caches from previously loaded models (~0.6-1.4 GB each) only if idle >5 min
+        // so concurrent/overlapping initializations never delete another active engine's cache directory!
         try {
+            val staleCutoffMs = System.currentTimeMillis() - 5L * 60L * 1000L
             cacheDirFile.listFiles()?.forEach { cached ->
-                if (!cached.name.startsWith(modelFile.name)) {
+                val isCurrentModel = cached.name.startsWith(modelFile.name) ||
+                    cached.name.startsWith("mali_fp16_${modelFile.name}") ||
+                    cached.name.startsWith("mali_fp16_full_${modelFile.name}")
+                if (!isCurrentModel && cached.lastModified() < staleCutoffMs) {
                     cached.deleteRecursively()
                 }
             }
         } catch (_: Throwable) {}
         val cachePath = cacheDirFile.absolutePath
+        val initStartMs = System.currentTimeMillis()
+        val probeStore = AiGpuProbeStore(context)
+        val probeKey = AiGpuBackendPlanner.probeCacheKey(
+            deviceFingerprint = Build.FINGERPRINT.orEmpty(),
+            modelId = modelType.id,
+            fileSizeBytes = modelFile.length()
+        )
+        val cachedProbe = probeStore.read(probeKey)
+        lastMaliProbeRecord = cachedProbe
 
-        if (PREFER_CPU_ONLY_BACKEND && !IS_EMULATOR) {
-            Log.i(
-                TAG,
-                "Exynos/Mali/Tensor SoC detected (hw=${Build.HARDWARE}, board=${Build.BOARD}, model=${Build.MODEL}): " +
-                    "routing ${modelType.displayName} directly to multi-threaded CPU (XNNPACK) to prevent Mali OpenCL GPU hangs."
-            )
+        val plannedRoute = AiGpuBackendPlanner.decideBackendRoute(
+            mode = gpuExecutionMode,
+            isEmulator = IS_EMULATOR,
+            isExynosOrMali = PREFER_CPU_ONLY_BACKEND,
+            preferCpuVisionBackend = modelType.preferCpuVisionBackend,
+            cachedMaliProbe = cachedProbe,
+            bypassProbeCache = bypassProbeCache
+        )
+
+        Log.i(
+            TAG,
+            "LiteRT-LM backend plan for ${modelType.displayName}: route=$plannedRoute, mode=${gpuExecutionMode.id}, " +
+                "exynosOrMali=$PREFER_CPU_ONLY_BACKEND, hw=${Build.HARDWARE}, board=${Build.BOARD}, model=${Build.MODEL}"
+        )
+
+        // Option 1 (Experimental Mali/Exynos GPU): FP16 GPU decoder (+ GPU vision when model supports it, else CPU vision) + warmup probe
+        if (plannedRoute == AiGpuBackendPlanner.PlannedBackendRoute.SPLIT_GPU_FP16_CPU_VISION_PROBED) {
+            val useGpuVision = !modelType.preferCpuVisionBackend
+            val gpuCacheDir = File(
+                cacheDirFile,
+                if (useGpuVision) "mali_fp16_full_${modelFile.name}" else "mali_fp16_${modelFile.name}"
+            ).apply { mkdirs() }
+            val probeStartMs = System.currentTimeMillis()
+            var probeEngine: Engine? = null
+            var initWatchdogTimedOut = false
+            val initExecutor = Executors.newSingleThreadExecutor()
+            try {
+                val maliSplitConfig = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = Backend.GPU(),
+                    visionBackend = if (useGpuVision) Backend.GPU() else Backend.CPU(threadCount = cpuThreads),
+                    maxNumTokens = maxTokens,
+                    maxNumImages = 1,
+                    cacheDir = gpuCacheDir.absolutePath,
+                    activationDataType = ActivationDataType.FLOAT16
+                )
+                val engine = Engine(maliSplitConfig)
+                probeEngine = engine
+                val initFuture = initExecutor.submit { engine.initialize() }
+                try {
+                    initFuture.get(MALI_GPU_INIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (te: java.util.concurrent.TimeoutException) {
+                    initWatchdogTimedOut = true
+                    initFuture.cancel(true)
+                    throw IllegalStateException("Mali OpenCL GPU init exceeded ${MALI_GPU_INIT_TIMEOUT_MS / 1000}s watchdog")
+                }
+
+                // Run 1-token async warmup probe (25s deadline + cancelProcess) unless already passed and not bypassing cache
+                val needsProbe = bypassProbeCache || cachedProbe == null || !cachedProbe.passed
+                val probeOutcome: AiGpuProbeRecord = if (needsProbe) {
+                    runMaliWarmupProbe(engine)
+                } else {
+                    cachedProbe
+                }
+                if (probeOutcome.passed) {
+                    probeStore.write(probeKey, probeOutcome)
+                    lastMaliProbeRecord = probeOutcome
+                    liteRtEngine = engine
+                    probeEngine = null
+                    hasVisionCapability = true
+                    initDurationMs = System.currentTimeMillis() - initStartMs
+                    activeBackend = if (useGpuVision) {
+                        "${modelType.displayName} • LiteRT-LM Mali Full GPU (FP16) + GPU Vision"
+                    } else {
+                        "${modelType.displayName} • LiteRT-LM Mali Split GPU (FP16) + CPU Vision"
+                    }
+                    Log.i(
+                        TAG,
+                        "Option 1 Mali GPU probe PASSED (${probeOutcome.latencyMs}ms, " +
+                            "prefill=${String.format(Locale.US, "%.1f", probeOutcome.prefillTokPerSec)} tok/s, " +
+                            "decode=${String.format(Locale.US, "%.1f", probeOutcome.decodeTokPerSec)} tok/s) -> $activeBackend"
+                    )
+                    return
+                } else {
+                    probeStore.write(probeKey, probeOutcome)
+                    lastMaliProbeRecord = probeOutcome
+                    Log.w(TAG, "Option 1 Mali GPU probe FAILED (${probeOutcome.detail}); falling back cleanly to CPU XNNPACK.")
+                }
+            } catch (e: Throwable) {
+                val failRecord = AiGpuProbeRecord(
+                    passed = false,
+                    latencyMs = System.currentTimeMillis() - probeStartMs,
+                    backendSummary = "Mali Split GPU (FP16) + CPU Vision",
+                    detail = e.message?.lines()?.firstOrNull()?.take(140) ?: e.javaClass.simpleName,
+                    timestampMs = System.currentTimeMillis()
+                )
+                probeStore.write(probeKey, failRecord)
+                lastMaliProbeRecord = failRecord
+                Log.w(TAG, "Option 1 Mali Split GPU failed (${failRecord.detail}); falling back to CPU XNNPACK.")
+            } finally {
+                if (!initWatchdogTimedOut) {
+                    try { probeEngine?.close() } catch (_: Throwable) {}
+                }
+                initExecutor.shutdownNow()
+            }
         }
 
-        if (!PREFER_CPU_ONLY_BACKEND && !modelType.preferCpuVisionBackend) {
+        if (plannedRoute == AiGpuBackendPlanner.PlannedBackendRoute.FULL_GPU_VISION) {
             try {
                 val gpuConfig = EngineConfig(
                     modelPath = modelFile.absolutePath,
@@ -499,6 +616,7 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                 engine.initialize()
                 liteRtEngine = engine
                 hasVisionCapability = true
+                initDurationMs = System.currentTimeMillis() - initStartMs
                 activeBackend = "${modelType.displayName} • LiteRT-LM GPU (Vision)"
                 Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
                 return
@@ -507,7 +625,9 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             }
         }
 
-        if (!PREFER_CPU_ONLY_BACKEND) {
+        if (plannedRoute == AiGpuBackendPlanner.PlannedBackendRoute.FULL_GPU_VISION ||
+            plannedRoute == AiGpuBackendPlanner.PlannedBackendRoute.SPLIT_GPU_CPU_VISION
+        ) {
             try {
                 val mixedConfig = EngineConfig(
                     modelPath = modelFile.absolutePath,
@@ -521,6 +641,7 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                 engine.initialize()
                 liteRtEngine = engine
                 hasVisionCapability = true
+                initDurationMs = System.currentTimeMillis() - initStartMs
                 activeBackend = "${modelType.displayName} • LiteRT-LM GPU + CPU Vision"
                 Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
                 return
@@ -542,16 +663,105 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             engine.initialize()
             liteRtEngine = engine
             hasVisionCapability = true
-            activeBackend = "${modelType.displayName} • LiteRT-LM CPU (Vision)"
+            initDurationMs = System.currentTimeMillis() - initStartMs
+            activeBackend = if (gpuExecutionMode == AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED && lastMaliProbeRecord?.passed == false) {
+                "${modelType.displayName} • LiteRT-LM CPU (Mali GPU Probe Fallback)"
+            } else {
+                "${modelType.displayName} • LiteRT-LM CPU (Vision)"
+            }
             Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
         } catch (cpuEx: Throwable) {
             Log.e(TAG, "LiteRT-LM CPU init failed safely without crashing app", cpuEx)
             liteRtEngine = null
             hasVisionCapability = false
+            initDurationMs = System.currentTimeMillis() - initStartMs
             val cleanErr = cpuEx.localizedMessage?.lines()?.firstOrNull()?.trim() ?: cpuEx.javaClass.simpleName
             activeBackend = "Engine Error: $cleanErr"
         }
     } // Close initLiteRtLmEngine
+
+    /**
+     * Option 1 Mali-G78 1-token warmup probe: runs a tiny non-blocking async decode on the candidate
+     * FP16 GPU engine with a strict [MALI_WARMUP_PROBE_TIMEOUT_MS] deadline and immediate
+     * [Conversation.cancelProcess] if OpenCL hangs or fails.
+     */
+    @OptIn(ExperimentalApi::class)
+    private fun runMaliWarmupProbe(engine: Engine): AiGpuProbeRecord {
+        val startMs = System.currentTimeMillis()
+        val prevBenchFlag = try { ExperimentalFlags.enableBenchmark } catch (_: Throwable) { false }
+        try {
+            try { ExperimentalFlags.enableBenchmark = true } catch (_: Throwable) {}
+            return runBlocking(Dispatchers.Default) {
+                val convConfig = ConversationConfig(
+                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    maxOutputToken = 4,
+                    thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                )
+                engine.createConversation(convConfig).use { conv ->
+                    val probeText = withTimeoutOrNull(MALI_WARMUP_PROBE_TIMEOUT_MS) {
+                        suspendCancellableCoroutine<String?> { cont ->
+                            val done = AtomicBoolean(false)
+                            val sb = StringBuilder()
+                            fun finish(v: String?) {
+                                if (done.compareAndSet(false, true) && cont.isActive) cont.resume(v)
+                            }
+                            cont.invokeOnCancellation {
+                                try { conv.cancelProcess() } catch (_: Throwable) {}
+                            }
+                            try {
+                                conv.sendMessageAsync(
+                                    Contents.of(Content.Text("Reply with OK.")),
+                                    object : MessageCallback {
+                                        override fun onMessage(message: Message) {
+                                            val chunk = message.contents.contents
+                                                .filterIsInstance<Content.Text>()
+                                                .joinToString("") { it.text }
+                                            if (chunk.isNotEmpty()) sb.append(chunk)
+                                        }
+                                        override fun onDone() = finish(sb.toString())
+                                        override fun onError(throwable: Throwable) = finish(null)
+                                    }
+                                )
+                            } catch (_: Throwable) {
+                                finish(null)
+                            }
+                        }
+                    }
+                    val elapsed = System.currentTimeMillis() - startMs
+                    if (probeText == null) {
+                        try { conv.cancelProcess() } catch (_: Throwable) {}
+                        return@runBlocking AiGpuProbeRecord(
+                            passed = false,
+                            latencyMs = elapsed,
+                            backendSummary = "Mali Split GPU (FP16) + CPU Vision",
+                            detail = "1-token probe timed out after ${MALI_WARMUP_PROBE_TIMEOUT_MS / 1000}s or errored",
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    }
+                    val bench = try { conv.getBenchmarkInfo() } catch (_: Throwable) { null }
+                    AiGpuProbeRecord(
+                        passed = true,
+                        latencyMs = elapsed,
+                        prefillTokPerSec = bench?.lastPrefillTokensPerSecond ?: 0.0,
+                        decodeTokPerSec = bench?.lastDecodeTokensPerSecond ?: 0.0,
+                        backendSummary = "Mali Split GPU (FP16) + CPU Vision",
+                        detail = "Passed in ${elapsed}ms (reply='${probeText.trim().take(24)}')",
+                        timestampMs = System.currentTimeMillis()
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            return AiGpuProbeRecord(
+                passed = false,
+                latencyMs = System.currentTimeMillis() - startMs,
+                backendSummary = "Mali Split GPU (FP16) + CPU Vision",
+                detail = t.message?.lines()?.firstOrNull()?.take(140) ?: t.javaClass.simpleName,
+                timestampMs = System.currentTimeMillis()
+            )
+        } finally {
+            try { ExperimentalFlags.enableBenchmark = prevBenchFlag } catch (_: Throwable) {}
+        }
+    }
 
     val isReady: Boolean
         get() = liteRtEngine != null
@@ -1235,6 +1445,121 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         }
         return resultBlocks
     } // Close buildFormatAccurateBlocksFromFusedText
+
+    /**
+     * Measures true LiteRT-LM prefill & decode throughput (`tok/s`), Time-To-First-Token (TTFT),
+     * and wall-clock latency via `ExperimentalFlags.enableBenchmark` + `Conversation.getBenchmarkInfo()`
+     * for side-by-side GPU vs CPU comparisons against llama.cpp Vulkan and Alibaba MNN.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun runThroughputBenchmark(
+        prompt: String,
+        cropBitmap: Bitmap? = null,
+        maxOutputTokens: Int = 64,
+        timeoutMs: Long = 60_000L
+    ): AiThroughputBenchmarkResult = withContext(Dispatchers.Default) {
+        val rtEngine = liteRtEngine ?: return@withContext AiThroughputBenchmarkResult(
+            runtimeName = "LiteRT-LM 0.19.1",
+            backendLabel = activeBackend,
+            modelDisplayName = modelType.displayName,
+            isMultimodal = cropBitmap != null,
+            initTimeSec = initDurationMs / 1000.0,
+            ttftSec = 0.0,
+            prefillTokens = 0,
+            decodeTokens = 0,
+            prefillTokPerSec = 0.0,
+            decodeTokPerSec = 0.0,
+            wallTimeMs = 0L,
+            outputPreview = "",
+            error = "Engine not initialized: $activeBackend"
+        )
+
+        val pngBytes = cropBitmap?.let { bmp ->
+            ByteArrayOutputStream(32_768).use { bos ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                bos.toByteArray()
+            }
+        }
+        val contents = if (pngBytes != null) {
+            Contents.of(Content.ImageBytes(pngBytes), Content.Text(prompt))
+        } else {
+            Contents.of(Content.Text(prompt))
+        }
+
+        inferenceMutex.withLock {
+            val prevBench = try { ExperimentalFlags.enableBenchmark } catch (_: Throwable) { false }
+            val wallStart = System.currentTimeMillis()
+            try {
+                try { ExperimentalFlags.enableBenchmark = true } catch (_: Throwable) {}
+                val convConfig = ConversationConfig(
+                    systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
+                    samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.0),
+                    maxOutputToken = maxOutputTokens,
+                    thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                )
+                rtEngine.createConversation(convConfig).use { conv ->
+                    val raw = runConversationWithTimeout(
+                        conv = conv,
+                        contents = contents,
+                        timeoutMs = timeoutMs,
+                        maxChars = (maxOutputTokens * 8).coerceAtLeast(256)
+                    )
+                    val wallMs = System.currentTimeMillis() - wallStart
+                    val bench = try { conv.getBenchmarkInfo() } catch (_: Throwable) { null }
+                    if (raw == null) {
+                        return@withLock AiThroughputBenchmarkResult(
+                            runtimeName = "LiteRT-LM 0.19.1",
+                            backendLabel = activeBackend,
+                            modelDisplayName = modelType.displayName,
+                            isMultimodal = pngBytes != null,
+                            initTimeSec = bench?.initTimeInSecond ?: (initDurationMs / 1000.0),
+                            ttftSec = bench?.timeToFirstTokenInSecond ?: 0.0,
+                            prefillTokens = bench?.lastPrefillTokenCount ?: 0,
+                            decodeTokens = bench?.lastDecodeTokenCount ?: 0,
+                            prefillTokPerSec = bench?.lastPrefillTokensPerSecond ?: 0.0,
+                            decodeTokPerSec = bench?.lastDecodeTokensPerSecond ?: 0.0,
+                            wallTimeMs = wallMs,
+                            outputPreview = "",
+                            error = "Timed out after ${timeoutMs / 1000}s or native error"
+                        )
+                    }
+                    AiThroughputBenchmarkResult(
+                        runtimeName = "LiteRT-LM 0.19.1",
+                        backendLabel = activeBackend,
+                        modelDisplayName = modelType.displayName,
+                        isMultimodal = pngBytes != null,
+                        initTimeSec = bench?.initTimeInSecond ?: (initDurationMs / 1000.0),
+                        ttftSec = bench?.timeToFirstTokenInSecond ?: 0.0,
+                        prefillTokens = bench?.lastPrefillTokenCount ?: 0,
+                        decodeTokens = bench?.lastDecodeTokenCount ?: 0,
+                        prefillTokPerSec = bench?.lastPrefillTokensPerSecond ?: 0.0,
+                        decodeTokPerSec = bench?.lastDecodeTokensPerSecond ?: 0.0,
+                        wallTimeMs = wallMs,
+                        outputPreview = raw.trim().replace("\n", " / ").take(120)
+                    )
+                }
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                AiThroughputBenchmarkResult(
+                    runtimeName = "LiteRT-LM 0.19.1",
+                    backendLabel = activeBackend,
+                    modelDisplayName = modelType.displayName,
+                    isMultimodal = pngBytes != null,
+                    initTimeSec = initDurationMs / 1000.0,
+                    ttftSec = 0.0,
+                    prefillTokens = 0,
+                    decodeTokens = 0,
+                    prefillTokPerSec = 0.0,
+                    decodeTokPerSec = 0.0,
+                    wallTimeMs = System.currentTimeMillis() - wallStart,
+                    outputPreview = "",
+                    error = t.message ?: t.javaClass.simpleName
+                )
+            } finally {
+                try { ExperimentalFlags.enableBenchmark = prevBench } catch (_: Throwable) {}
+            }
+        }
+    } // Close runThroughputBenchmark
 
     override fun close() { // Release LiteRT-LM native memory deterministically
         hasVisionCapability = false

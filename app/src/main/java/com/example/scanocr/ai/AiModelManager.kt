@@ -130,6 +130,7 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         const val KEY_ENGINE_MODE = "pref_engine_mode"
         const val KEY_CUSTOM_PATH = "pref_custom_model_path"
         const val KEY_SELECTED_AI_MODEL = "pref_selected_ai_model"
+        const val KEY_GPU_EXECUTION_MODE = "pref_gpu_execution_mode"
         const val KEY_CUSTOM_LAYOUT_ONNX_PATH = "pref_custom_layout_onnx_path"
         const val KEY_SELECTED_LAYOUT_MODEL = "pref_selected_layout_model"
         private const val IO_BUFFER_BYTES = 131_072 // 128 KB streaming buffer
@@ -195,6 +196,14 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         AiModelType.fromId(prefs.getString(KEY_SELECTED_AI_MODEL, AiModelType.QWEN2_VL_2B.id))
     )
     val selectedModelType: StateFlow<AiModelType> = _selectedModelType.asStateFlow()
+
+    private val _gpuExecutionMode = MutableStateFlow(
+        AiGpuExecutionMode.fromId(prefs.getString(KEY_GPU_EXECUTION_MODE, AiGpuExecutionMode.AUTO_SAFE.id))
+    )
+    val gpuExecutionMode: StateFlow<AiGpuExecutionMode> = _gpuExecutionMode.asStateFlow()
+
+    private val _lastGpuProbeRecord = MutableStateFlow<AiGpuProbeRecord?>(null)
+    val lastGpuProbeRecord: StateFlow<AiGpuProbeRecord?> = _lastGpuProbeRecord.asStateFlow()
 
     private val _modelFileState = MutableStateFlow<File?>(null)
     val modelFileState: StateFlow<File?> = _modelFileState.asStateFlow()
@@ -262,7 +271,9 @@ class AiModelManager private constructor(private val context: Context) { // Thre
     init {
         scope.launch {
             checkAndLoadLayoutModel()
-            checkAndLoadModel(allowAutoFallback = true)
+            if (!Option1GpuBenchmarkRunner.isBenchmarkActive) {
+                checkAndLoadModel(allowAutoFallback = true)
+            }
         }
     }
 
@@ -270,6 +281,31 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         _selectedModelType.value = type
         prefs.edit().putString(KEY_SELECTED_AI_MODEL, type.id).apply()
         scope.launch { checkAndLoadModel(allowAutoFallback = false) }
+    }
+
+    fun setGpuExecutionMode(mode: AiGpuExecutionMode) {
+        if (_gpuExecutionMode.value == mode) return
+        _gpuExecutionMode.value = mode
+        prefs.edit().putString(KEY_GPU_EXECUTION_MODE, mode.id).apply()
+        val loadedFile = _modelFileState.value
+        val type = _selectedModelType.value
+        if (loadedFile != null && (_engineMode.value == ProcessingEngine.AI || inferenceService != null)) {
+            initInference(loadedFile, type, forceReload = true)
+        }
+    }
+
+    fun resetMaliGpuProbeAndReload() {
+        AiGpuProbeStore(context).clearAll()
+        _lastGpuProbeRecord.value = null
+        val loadedFile = _modelFileState.value
+        val type = _selectedModelType.value
+        if (_gpuExecutionMode.value != AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED) {
+            _gpuExecutionMode.value = AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED
+            prefs.edit().putString(KEY_GPU_EXECUTION_MODE, AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED.id).apply()
+        }
+        if (loadedFile != null) {
+            initInference(loadedFile, type, forceReload = true, bypassProbeCache = true)
+        }
     }
 
     fun toggleEngineMode(): ProcessingEngine {
@@ -818,17 +854,24 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         return null
     } // Close checkAndLoadModel
 
-    private fun initInference(file: File, modelType: AiModelType = _selectedModelType.value) {
+    private fun initInference(
+        file: File,
+        modelType: AiModelType = _selectedModelType.value,
+        forceReload: Boolean = false,
+        bypassProbeCache: Boolean = false
+    ) {
         val prevJob = initJob
         prevJob?.cancel()
+        val gpuMode = _gpuExecutionMode.value
         _runtimeState.value = AiModelRuntimeState.LOADING
-        _statusMessage.value = "Loading ${modelType.displayName} (${formatFileSize(file.length())}) into LiteRT-LM memory..."
+        _statusMessage.value = "Loading ${modelType.displayName} (${formatFileSize(file.length())}) [${gpuMode.shortBadge}]..."
         initJob = scope.launch {
             modelLifecycleMutex.withLock {
                 if (!isActive) return@withLock
-                // Skip redundant re-init if the exact same model file is already loaded and ready!
+                // Skip redundant re-init if the exact same model file and GPU mode are already loaded and ready!
                 val currentSvc = inferenceService
-                if (currentSvc != null && currentSvc.isReady && currentSvc.modelType == modelType &&
+                if (!forceReload && currentSvc != null && currentSvc.isReady && currentSvc.modelType == modelType &&
+                    currentSvc.gpuExecutionMode == gpuMode &&
                     _modelFileState.value?.absolutePath == file.absolutePath
                 ) {
                     refreshRuntimeStateForSelected()
@@ -839,13 +882,20 @@ class AiModelManager private constructor(private val context: Context) { // Thre
                     inferenceService = null
                     _loadedModelType.value = null
                     _activeBackendState.value = ""
-                    val service = AiInferenceService(context, file, modelType)
+                    val service = AiInferenceService(
+                        context = context,
+                        modelFile = file,
+                        modelType = modelType,
+                        gpuExecutionMode = gpuMode,
+                        bypassProbeCache = bypassProbeCache
+                    )
                     if (!isActive) {
                         try { service.close() } catch (_: Throwable) {}
                         return@withLock
                     }
                     inferenceService = service
                     _activeBackendState.value = service.activeBackend
+                    _lastGpuProbeRecord.value = service.lastMaliProbeRecord
                     if (service.isReady) {
                         _loadedModelType.value = modelType
                         _runtimeState.value = if (_engineMode.value == ProcessingEngine.AI) {

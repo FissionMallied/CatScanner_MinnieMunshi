@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.example.scanocr.ai.AiGpuExecutionMode
 import com.example.scanocr.ai.AiModelManager
 import com.example.scanocr.ai.AiModelRuntimeState
 import com.example.scanocr.ai.AiModelType
@@ -62,6 +63,8 @@ fun AiModelSetupDialog(
     val runtimeState by modelManager.runtimeState.collectAsState()
     val loadedModelType by modelManager.loadedModelType.collectAsState()
     val activeBackend by modelManager.activeBackendState.collectAsState()
+    val gpuExecutionMode by modelManager.gpuExecutionMode.collectAsState()
+    val lastGpuProbeRecord by modelManager.lastGpuProbeRecord.collectAsState()
     val aiDownloadSnap by modelManager.aiDownloadSnapshot.collectAsState()
 
     val selectedLayoutModelType by modelManager.selectedLayoutModelType.collectAsState()
@@ -572,6 +575,85 @@ fun AiModelSetupDialog(
                                 color = CaramelLight,
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        // Compact Option 1 GPU Backend Selector (Auto Safe / Mali Split GPU Probe / Force CPU)
+                        HorizontalDivider(color = DarkBrown600.copy(alpha = 0.7f), thickness = 0.6.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "HARDWARE BACKEND",
+                                color = WarmSubtle,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (gpuExecutionMode == AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED) {
+                                Text(
+                                    text = "Re-test GPU",
+                                    color = CaramelAccent,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            modelManager.resetMaliGpuProbeAndReload()
+                                            Toast.makeText(context, "Re-running Option 1 Mali GPU probe...", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            AiGpuExecutionMode.entries.forEach { mode ->
+                                val selected = gpuExecutionMode == mode
+                                val chipColor = when (mode) {
+                                    AiGpuExecutionMode.AUTO_SAFE -> Color(0xFF81C784)
+                                    AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED -> CaramelAccent
+                                    AiGpuExecutionMode.FORCE_CPU -> Color(0xFF90CAF9)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) chipColor.copy(alpha = 0.18f) else DarkBrown900.copy(alpha = 0.6f),
+                                    border = BorderStroke(if (selected) 1.1.dp else 0.7.dp, if (selected) chipColor else GlassBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            modelManager.setGpuExecutionMode(mode)
+                                            Toast.makeText(context, "AI Backend: ${mode.displayName}", Toast.LENGTH_SHORT).show()
+                                        }
+                                ) {
+                                    Text(
+                                        text = mode.shortBadge,
+                                        color = if (selected) chipColor else WarmMutedWhite,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (gpuExecutionMode == AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED && lastGpuProbeRecord != null) {
+                            val probe = lastGpuProbeRecord!!
+                            Text(
+                                text = if (probe.passed) {
+                                    "Option 1 Probe: PASSED (${probe.latencyMs} ms, decode ${"%.1f".format(probe.decodeTokPerSec)} tok/s)"
+                                } else {
+                                    "Option 1 Probe: FALLBACK TO CPU (${probe.detail.take(72)})"
+                                },
+                                color = if (probe.passed) Color(0xFF81C784) else Color(0xFFFFB74D),
+                                fontSize = 9.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

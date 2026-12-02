@@ -157,22 +157,49 @@ Every `.litertlm` model loaded cleanly on-device via Google LiteRT-LM `0.19.1`, 
 
 ---
 
-## 7. Samsung Galaxy S21 Ultra Exynos 2100 / ARM Mali-G78 GPU Research & Roadmap
+## 7. Samsung Galaxy S21 Ultra (Exynos 2100 / ARM Mali-G78 MP14) Live Side-by-Side GPU Benchmark
 
-Direct binary inspection of `litertlm-android-0.19.1` (`jni/arm64-v8a/liblitertlm_jni.so`) and Samsung Exynos 2100 (`SM-G998B`, 14-core **ARM Mali-G78 MP14**, OpenCL 2.0 + Vulkan 1.1/1.2) revealed why `Backend.GPU()` stalled on Exynos and the exact engineering options to unlock Mali-G78 GPU acceleration safely in a future release:
+All measurements below were collected **directly on physical hardware**: **Samsung Galaxy S21 Ultra (`SM-G998B`)**, **Exynos 2100**, **ARM Mali-G78 MP14 (`r38p0`)**, **Android 15 (API 35 / One UI 7)**, **12 GB LPDDR5 RAM**, running matched **`Qwen2-VL-2B`** weights across **Google LiteRT-LM `0.19.1`**, **Alibaba MNN `3.6.2`**, and **`llama.cpp` `1.1.0-dev`**.
 
-### Why `Backend.GPU()` Stalled on Exynos 2100 / Mali-G78
-1. **Android 12+ Native Library Namespace Blocking**: `liblitertlm_jni.so` bundles ML Drift's `GpuBackendOpenClLitert` (`libOpenCL.so` / `libGLES_mali.so`) and `GpuBackendWebGpuLitert` (Dawn Vulkan `libvulkan.so`). Without `<uses-native-library android:name="libOpenCL.so" android:required="false"/>` and `libGLES_mali.so` in [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml), Android's linker namespace on One UI (API 31+) blocks or degrades vendor OpenCL loading.
-2. **Mali-G78 OpenCL Kernel Compilation & Vision-Tower Hangs**: Compiling large OpenCL shader graphs (especially ViT vision ops like `BROADCAST_TO`/`GATHER_ND` and `FLOAT32` kernels) inside `libGLES_mali.so` can stall or trigger GPU watchdog hangs on Mali-G78 unless isolated, cached, and guarded.
+### 7.1 Hardware & Driver Findings on `SM-G998B` (Android 15)
+1. **OpenCL (`libOpenCL.so`)**: `/vendor/etc/public.libraries*.txt` explicitly exposes **`libOpenCL.so`** (symlink → 42.5 MB `/vendor/lib64/egl/libGLES_mali.so`, ARM DDK `r38p0`). Declaring `<uses-native-library android:name="libOpenCL.so" android:required="false" />` in [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml) unlocked **`libOpenCL.so` → `LOADED`** directly inside `com.example.scanocr` (whereas `libGLES_mali.so` remains blocked by the vendor linker namespace).
+2. **Vulkan (`vulkan.mali.so`)**: Android 15's Vulkan loader exposes API `1.3.0`, **but Mali-G78 `r38p0` itself is Vulkan `1.1.213`** (`4198613`, `uma=1`, `fp16=1`, `warp=16`, `sharedMem=32 KB`, `int dot=0`, `matrix cores=none`, `10,043 MiB` free), exposing `VK_KHR_timeline_semaphore`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float16_int8`, `VK_KHR_16bit_storage`, `VK_KHR_8bit_storage`, and `VK_EXT_scalar_block_layout` as Vulkan 1.1 KHR/EXT extensions.
+   - Upstream `llama.cpp` initially crashed (`SIGSEGV` at `0x0` in `vkGetBufferDeviceAddress` and `vkWaitSemaphores`) due to uninitialized `VkPhysicalDeviceVulkan12Features` structs and missing per-device `VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device)`. Our Vulkan 1.1 KHR shim ([`gpu-benchmarks/patches/llamacpp_mali_vk11_khr_shim.patch`](gpu-benchmarks/patches/llamacpp_mali_vk11_khr_shim.patch)) fixed the crash cleanly and enabled full `29/29`-layer Vulkan execution.
+3. **Why Earlier AI Mode "Hung Forever" on Exynos 2100**:
+   - Without `<uses-native-library android:name="libOpenCL.so" />`, Mali OpenCL was blocked or stalled.
+   - `Qwen3.5-0.8B` (GatedDeltaNet) contains **25,703 OpenCL nodes** in `prefill_1024` alone — taking **4m 11s** just to compile one subgraph on Mali-G78!
+   - `Qwen2-VL 2B`'s `672×672` ViT vision encoder takes **>90–180 s** on Exynos 2100 CPU when `visionBackend = Backend.CPU()`, causing CPU-vision runs to time out. Running **both** decoder and vision on Mali-G78 OpenCL GPU (`Option 1 Full GPU`) dropped multimodal vision TTFT to **`4.55 s`**!
+   - Samsung One UI 7's app freezer (`FreecessController: reason: LEV`) freezes background `Activity` coroutines 5 s after screen-off unless executed inside a Foreground Service (`BackgroundProcessingService`).
 
-### Viable Mali-G78 GPU Enablement Pathways (Ranked)
-1. **Option A — LiteRT-LM OpenCL Split-Backend (`GPU Decoder + CPU Vision`) + Warmup Probe *(Lowest Footprint, Zero New SDK)***:
-   - Declare `<uses-native-library>` entries (`libOpenCL.so`, `libGLES_mali.so`, `libvndksupport.so`, `required="false"`) in `AndroidManifest.xml`.
-   - Keep `visionBackend = Backend.CPU()` on Mali-G78 while running only the autoregressive LLM decoder on `Backend.GPU()` with FP16 precision and persistent OpenCL binary cache (`cacheDir`).
-   - Run a **1-token `15 s` async warmup probe** (`sendMessageAsync` + `cancelProcess`) on first init; persist a per-driver pass/fail flag in `SharedPreferences` and fall back permanently to CPU XNNPACK on any timeout or driver error.
-2. **Option B — LiteRT-LM Dawn/WebGPU Vulkan Backend (`GpuBackendWebGpuLitert`)**:
-   - Mali-G78 has mature Vulkan 1.1/1.2 drivers (`libvulkan.so`, no vendor OpenCL namespace quirk). Expose Vulkan/WebGPU backend selection once `litertlm-android` exposes it cleanly in its Kotlin `Backend` API.
-3. **Option C — Native Vulkan / OpenCL Fallback Runtimes (`llama.cpp` + `libmtmd` Vulkan or Alibaba `MNN` OpenCL/Vulkan)**:
-   - `llama.cpp` (with `GGML_VULKAN=ON` and `libmtmd` for GGUF VLMs like `Qwen2-VL`/`Qwen3.5-VL`) and Alibaba `MNN` (hand-tuned Mali OpenCL FP16 kernels) offer mature non-Qualcomm GPU acceleration if LiteRT-LM's Mali OpenCL shaders remain unstable on One UI, at the cost of bundling an additional `arm64-v8a` 16 KB-aligned `.so` runtime and GGUF/MNN model weights.
+### 7.2 Live Side-by-Side Text Throughput (`Qwen2-VL-2B`, 4 CPU Threads)
 
-Until Option A's 1-token warmup probe is verified physically on an `SM-G998B` Exynos 2100 handset, ScanOCR ships with deterministic **CPU XNNPACK routing + `22 s` async `cancelProcess()` + 2-failure circuit breaker** so S21 Ultra Exynos users get guaranteed, hang-free AI `.docx` output today.
+| Runtime | Backend | Model Format & Size | Prefill (`tok/s`) | Decode (`tok/s`) | TTFT / Wall | Status |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| **LiteRT-LM `0.19.1` (Option 1)** ★ | **Mali-G78 Split OpenCL GPU (`FP16` Decoder + CPU Vision)** | `Qwen2-VL-2B.litertlm` (`1.70 GiB`) | **`141.13`** *(215 tok)* | **`17.17`** *(64 tok)* | `1.58 s` / **`6.33 s`** | ✅ **#1 Fastest Overall (7.53× decode vs LiteRT CPU!)** |
+| **LiteRT-LM `0.19.1` (Option 1)** ★ | **Mali-G78 Full OpenCL GPU (`FP16` Decoder + GPU Vision)** | `Qwen2-VL-2B.litertlm` (`1.70 GiB`) | **`129.98`** *(215 tok)* | **`13.77`** *(64 tok)* | `1.73 s` / **`7.86 s`** | ✅ **#1 End-to-End VLM (GPU Vision + GPU LLM)** |
+| **Alibaba MNN `3.6.2`** ★ | **Mali-G78 OpenCL GPU (`FP16`/Low)** | `Qwen2-VL-2B-Instruct-MNN` (`829 MiB` LLM) | **`132.24 ± 6.42`** *(pp128)* | `12.48 ± 2.55` *(tg64)* | `3.38 s` load | ✅ Clean (+47.5% prefill vs MNN CPU; `74.4 / 9.3 tok/s` on `pg128,64`) |
+| **Alibaba MNN `3.6.2`** ★ | **ARMv8.2 CPU (`FP16`/Low, 4T)** | `Qwen2-VL-2B-Instruct-MNN` (`829 MiB` LLM) | `89.67 ± 3.10` *(pp128)* | **`16.61 ± 0.10`** *(tg64)* | `3.08 s` load | ✅ **Fastest CPU Runtime** (`69.0 / 16.25 tok/s` on `pg128,64`) |
+| **`llama.cpp` `1.1.0-dev`** | **ARMv8.2+dotprod+fp16 CPU (`-ngl 0`, 4T)** | `Qwen2-VL-2B-Q4_K_M.gguf` (`935 MiB`) | `51.91 ± 0.07` *(pp128)* | `13.11 ± 0.08` *(tg64)* | `25.60 tok/s` (`pg128,64`) | ✅ Clean CPU baseline (`GGML_VK_VISIBLE_DEVICES=none`) |
+| **`llama.cpp` `1.1.0-dev`** | **Mali-G78 Vulkan GPU (`-ngl 99`, `-fa 1`, 29/29 layers)** | `Qwen2-VL-2B-Q4_K_M.gguf` (`752 MiB` GPU) | `3.39` *(pp64)* | `5.25` *(tg32)* | `46.5 s` load | ⚠️ Works via our Vulkan 1.1 KHR shim, but **15× slower prefill & 2.5× slower decode than CPU** (Mali-G78 lacks Vulkan `int dot` / matrix cores) |
+| **`llama.cpp` `1.1.0-dev`** | **Mali-G78 Vulkan GPU (`-ngl 99`, `-fa 0`)** | `Qwen2-VL-2B-Q4_K_M.gguf` (`752 MiB` GPU) | `3.40` *(pp64)* | `5.10` *(tg32)* | `52.8 s` total | ⚠️ Same Vulkan 1.1 bottleneck |
+| **LiteRT-LM `0.19.1`** | **CPU XNNPACK (`FORCE_CPU`, `Qwen2-VL 2B`)** | `Qwen2-VL-2B.litertlm` (`1.70 GiB`) | `24.12` *(215 tok)* | `2.28` *(64 tok)* | `9.35 s` / `40.88 s` | ✅ Safe fallback, 7.5× slower decode than Option 1 GPU |
+| **LiteRT-LM `0.19.1`** | **CPU XNNPACK (`FORCE_CPU`, `Qwen3.5 0.8B VL`)** | `Qwen3.5-0.8B-VL_int8.litertlm` (`1.24 GiB`) | `17.13` *(209 tok)* | `3.43` *(64 tok)* | `12.49 s` / `33.04 s` | ✅ Safe CPU; note `Qwen3.5` OpenCL compile takes >4 min on Mali (25,703 nodes) |
+| **Alibaba MNN `3.6.2`** | **Mali-G78 Vulkan GPU (`FP16`/Low)** | `Qwen2-VL-2B-Instruct-MNN` | — | — | — | ❌ Hung / timed out (`>45 s` even on `p32/n16` `rep=1`) |
+
+### 7.3 Live Side-by-Side Multimodal OCR Crop Benchmark (`bench_ocr_crop.png`: `"Hon'ble another judge / Writ Petition No. 14289 / 2024"`)
+
+| Runtime & Backend | Prefill / Vision Speed | Decode Speed | Total Wall Time | OCR Output Fidelity | Verdict |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **LiteRT-LM Option 1 Full Mali-G78 OpenCL GPU (`Qwen2-VL 2B`)** ★ | **`157.35 tok/s`** (`702` tok, `4.55 s` TTFT) | **`11.31 tok/s`** | **`18.07 s` cold** *(~5.1 s warm!)* | `"Hon'ble another judge"` | ✅ **Winner for ScanOCR**: Zero new SDK, 16 KB aligned, >15× faster than LiteRT CPU vision |
+| **Alibaba MNN `3.6.2` `llm_demo` CPU (`ARM82`, `Qwen2-VL 2B`)** | — | — | **`15.34 s` cold** | `"Honble another judge.writ Petition No. 14289 / 2024."` (+ grounding tag) | ✅ Fastest cold-start standalone CLI |
+| **`llama.cpp` `llama-mtmd-cli` CPU (`ARMv8.2`, `Qwen2-VL 2B`)** | `6.84 s` vision encode | `~13.1 tok/s` | **`17.52 s` cold** | **`"Hon'ble another judge\nWrit Petition No. 14289 / 2024"`** | ✅ Best 100% verbatim standalone CLI |
+| **Alibaba MNN `3.6.2` `llm_demo` Mali-G78 OpenCL GPU** | — | — | `44.99 s` cold *(incl. OpenCL compile)* | `"<\|object_ref_start\|> Hon'ble another judge... Writ Petition No."` | ✅ Works cleanly on Mali OpenCL |
+| **LiteRT-LM CPU XNNPACK (`Qwen3.5 0.8B VL`)** | `17.84 tok/s` (`386` tok, `21.98 s` TTFT) | `2.92 tok/s` | `53.34 s` | `"Honble another judge / Writ Petition No. 14289 / 2024"` | ✅ Works on CPU without timeout |
+| **`llama.cpp` `llama-mtmd-cli` Mali-G78 Vulkan GPU (`-ngl 99`)** | `41.84 s` vision encode | `~5.2 tok/s` | `86.26 s` cold | **`"Hon'ble another judge\nWrit Petition No. 14289 / 2024"`** | ⚠️ Verbatim exact via Vulkan 1.1 KHR shim, but 4.9× slower than CPU |
+| **LiteRT-LM CPU / Split-CPU-Vision (`Qwen2-VL 2B`)** | >90 s CPU ViT | — | Timed out (`>90 s`) | *(cancelled cleanly)* | ❌ `Qwen2-VL 2B`'s `672×672` ViT is too heavy for Exynos 2100 CPU — use Option 1 Full GPU! |
+
+### 7.4 Architectural Recommendation for Samsung Exynos / Mali-G78
+- **Keep LiteRT-LM Option 1 (`<uses-native-library android:name="libOpenCL.so" />` + `MALI_SPLIT_GPU_PROBED`) as ScanOCR's Mali-G78 GPU accelerator for `Qwen2-VL 2B`!** With **zero extra APK size or new native SDKs**, Option 1 delivers **`141.1 tok/s` text prefill / `17.2 tok/s` text decode** and **`157.4 tok/s` multimodal prefill / `11.3 tok/s` multimodal decode (`4.55 s` TTFT)** directly on Mali-G78 OpenCL — outperforming both `llama.cpp` Vulkan (`3.4 / 5.25 tok/s`) and MNN OpenCL (`132.2 / 12.5 tok/s`).
+- **Do NOT adopt Vulkan GPU (`llama.cpp` Vulkan or MNN Vulkan) for Mali-G78**: Mali-G78 `r38p0` is Vulkan 1.1 without `int dot` or matrix cores; MNN Vulkan hangs and `llama.cpp` Vulkan runs 4.9×–15× slower than ARMv8.2 CPU.
+- **Keep `Qwen3.5 0.8B VL` on CPU XNNPACK on Mali-G78**: Its 25,703-node GatedDeltaNet graph takes >4 minutes to compile OpenCL kernels on Mali-G78, whereas CPU completes multimodal OCR cleanly in `53.3 s`.
+- **Reproducible Harness & Build Scripts**: See [`gpu-benchmarks/README.md`](gpu-benchmarks/README.md) (`35 / 35` compiled `arm64-v8a` binaries across ScanOCR APK, MNN, and `llama.cpp` verified `2**14` 16 KB ELF aligned).

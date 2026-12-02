@@ -31,11 +31,13 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
         const val ACTION_START_OCR = "com.example.scanocr.action.START_OCR" // Action to start background OCR
         const val ACTION_START_TRANSLATION = "com.example.scanocr.action.START_TRANSLATION" // Action to start background translation
         const val ACTION_START_CONVERSION = "com.example.scanocr.action.START_CONVERSION" // Action to convert PDF to DOCX in background
+        const val ACTION_RUN_OPTION1_GPU_BENCH = "com.example.scanocr.action.RUN_OPTION1_GPU_BENCH" // Debug-only foreground Mali GPU benchmark
 
         const val EXTRA_FILE_PATH = "extra_file_path" // Extra key for target document file absolute path
         const val EXTRA_EXPORT_DOCX = "extra_export_docx" // Extra key indicating whether OCR should also produce DOCX
         const val EXTRA_TARGET_LANG = "extra_target_lang" // Extra key for target translation language enum name
         const val EXTRA_TASK_ID = "extra_task_id" // Extra key for correlating task identifier
+        const val EXTRA_BENCH_MODELS = "extra_bench_models" // Comma-separated AI model IDs for Option 1 GPU benchmark
 
         private const val CHANNEL_ID = "scanocr_bg_tasks_channel" // Notification channel ID for background processing
         private const val NOTIFICATION_ID = 2001 // Sticky foreground notification ID
@@ -66,6 +68,28 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
             stopSelf() // Stop service if no action payload
             return START_NOT_STICKY // Do not recreate empty service
         } // End null intent check
+
+        // Debug-only foreground Option 1 Mali GPU benchmark (prevents Samsung FreecessController from freezing process on screen-off)
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && intent.action == ACTION_RUN_OPTION1_GPU_BENCH) {
+            val modelsArg = intent.getStringExtra(EXTRA_BENCH_MODELS)
+                ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf("qwen2_vl_2b", "qwen3_5_0_8b_vl")
+            startForegroundWithNotification("ScanOCR GPU Benchmark", "Running Option 1 Mali GPU vs CPU benchmark...")
+            activeJobCount.incrementAndGet()
+            serviceScope.launch {
+                try {
+                    com.example.scanocr.ai.Option1GpuBenchmarkRunner.runAndWriteReport(applicationContext, modelsArg)
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    android.util.Log.e("ScanOCR_GpuBench", "Option 1 foreground benchmark failed", e)
+                } finally {
+                    finishBackgroundJob()
+                }
+            }
+            return START_NOT_STICKY
+        }
 
         val filePath = intent.getStringExtra(EXTRA_FILE_PATH) // Extract target file absolute path
         val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: "task_${System.currentTimeMillis()}" // Extract or generate task ID

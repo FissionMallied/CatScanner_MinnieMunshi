@@ -390,4 +390,123 @@ class ResumableDownloaderAndUiStateUnitTest {
             AiModelType.QWEN3_5_0_8B_VL.supportsThinkingToggle
         )
     }
+
+    @Test
+    fun testOption1MaliGpuBackendPlannerRoutingAndProbeCache() {
+        // 1. AUTO_SAFE keeps Exynos/Mali on CPU and Snapdragon Adreno on GPU
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.CPU_ONLY,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.AUTO_SAFE,
+                isEmulator = false,
+                isExynosOrMali = true,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = null
+            )
+        )
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.FULL_GPU_VISION,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.AUTO_SAFE,
+                isEmulator = false,
+                isExynosOrMali = false,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = null
+            )
+        )
+        // 2. Option 1 (MALI_SPLIT_GPU_PROBED) routes Exynos/Mali to SPLIT_GPU_FP16_CPU_VISION_PROBED when uncached or passed
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.SPLIT_GPU_FP16_CPU_VISION_PROBED,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED,
+                isEmulator = false,
+                isExynosOrMali = true,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = null
+            )
+        )
+        val failedProbe = com.example.scanocr.ai.AiGpuProbeRecord(passed = false, latencyMs = 15_000L, detail = "timeout")
+        // 3. Cached FAILED probe skips Mali GPU automatically on future launches unless bypassProbeCache=true
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.CPU_ONLY,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED,
+                isEmulator = false,
+                isExynosOrMali = true,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = failedProbe,
+                bypassProbeCache = false
+            )
+        )
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.SPLIT_GPU_FP16_CPU_VISION_PROBED,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED,
+                isEmulator = false,
+                isExynosOrMali = true,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = failedProbe,
+                bypassProbeCache = true
+            )
+        )
+        // 4. Emulators and FORCE_CPU always resolve to CPU_ONLY
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.CPU_ONLY,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.MALI_SPLIT_GPU_PROBED,
+                isEmulator = true,
+                isExynosOrMali = true,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = null
+            )
+        )
+        assertEquals(
+            com.example.scanocr.ai.AiGpuBackendPlanner.PlannedBackendRoute.CPU_ONLY,
+            com.example.scanocr.ai.AiGpuBackendPlanner.decideBackendRoute(
+                mode = com.example.scanocr.ai.AiGpuExecutionMode.FORCE_CPU,
+                isEmulator = false,
+                isExynosOrMali = false,
+                preferCpuVisionBackend = false,
+                cachedMaliProbe = null
+            )
+        )
+    }
+
+    @Test
+    fun testGpuExecutionModeAndThroughputBenchmarkJson() {
+        for (mode in com.example.scanocr.ai.AiGpuExecutionMode.entries) {
+            assertEquals(mode, com.example.scanocr.ai.AiGpuExecutionMode.fromId(mode.id))
+        }
+        assertEquals(
+            com.example.scanocr.ai.AiGpuExecutionMode.AUTO_SAFE,
+            com.example.scanocr.ai.AiGpuExecutionMode.fromId("unknown_mode")
+        )
+        val key = com.example.scanocr.ai.AiGpuBackendPlanner.probeCacheKey(
+            "samsung/p3sxxx/p3s:14/UP1A:user/release-keys",
+            "qwen2_vl_2b",
+            1783808000L
+        )
+        assertTrue(key.startsWith("probe_samsung_p3sxxx"))
+        assertTrue(key.endsWith("_qwen2_vl_2b_1783808000"))
+
+        val bench = com.example.scanocr.ai.AiThroughputBenchmarkResult(
+            runtimeName = "LiteRT-LM 0.19.1",
+            backendLabel = "Mali Split GPU (FP16) + CPU Vision",
+            modelDisplayName = "Qwen2-VL 2B",
+            isMultimodal = true,
+            initTimeSec = 2.41,
+            ttftSec = 0.85,
+            prefillTokens = 128,
+            decodeTokens = 64,
+            prefillTokPerSec = 150.59,
+            decodeTokPerSec = 18.42,
+            wallTimeMs = 4320L,
+            outputPreview = "Hon'ble \"another\" judge"
+        )
+        val json = bench.toCompactJson()
+        assertTrue(json.contains("\"decodeTokPerSec\":18.42"))
+        assertTrue(json.contains("\"prefillTokPerSec\":150.59"))
+        assertTrue(json.contains("Hon'ble \\\"another\\\" judge"))
+        assertTrue(json.contains("\"error\":null"))
+    }
 }

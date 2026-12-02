@@ -1,0 +1,141 @@
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index d8fa6ef..7f165e2 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -205,7 +205,7 @@ if (Vulkan_FOUND)
+                    ${VULKAN_SHADER_GEN_CMAKE_ARGS}
+ 
+         BUILD_COMMAND ${CMAKE_COMMAND} --build . --config $<CONFIG>
+-        BUILD_ALWAYS  TRUE
++        BUILD_ALWAYS  FALSE
+ 
+         # NOTE: When DESTDIR is set using Makefile generators and
+         # "make install" triggers the build step, vulkan-shaders-gen
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 67fafc5..0a87470 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5096,12 +5096,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device_features2.pNext = nullptr;
+         device_features2.features = (VkPhysicalDeviceFeatures)device_features;
+ 
+-        VkPhysicalDeviceVulkan11Features vk11_features;
++        VkPhysicalDeviceVulkan11Features vk11_features{};
+         vk11_features.pNext = nullptr;
+         vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+         device_features2.pNext = &vk11_features;
+ 
+-        VkPhysicalDeviceVulkan12Features vk12_features;
++        VkPhysicalDeviceVulkan12Features vk12_features{};
+         vk12_features.pNext = nullptr;
+         vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+         vk11_features.pNext = &vk12_features;
+@@ -5346,7 +5346,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+                             getenv("GGML_VK_DISABLE_MULTI_ADD") == nullptr;
+ 
+         device->shader_int64 = device_features2.features.shaderInt64;
+-        device->buffer_device_address = vk12_features.bufferDeviceAddress;
++        device->buffer_device_address = vk12_features.bufferDeviceAddress &&
++            (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress != nullptr) &&
++            getenv("GGML_VK_DISABLE_BDA") == nullptr;
+         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
+         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
+ 
+@@ -5633,12 +5635,88 @@ vk_device ggml_vk_get_device(size_t idx) {
+ #endif
+         device->name = GGML_VK_NAME + std::to_string(idx);
+ 
++        // Vulkan 1.1 compatibility shim (e.g., Samsung Exynos 2100 Mali-G78 r38p0 = Vulkan 1.1.213):
++        // enable equivalent KHR/EXT extensions and feature structs instead of Vulkan 1.2 core structs.
++        VkPhysicalDeviceTimelineSemaphoreFeaturesKHR vk11_timeline_feat{};
++        VkPhysicalDeviceBufferDeviceAddressFeaturesKHR vk11_bda_feat{};
++        VkPhysicalDeviceFloat16Int8FeaturesKHR vk11_f16i8_feat{};
++        VkPhysicalDevice8BitStorageFeaturesKHR vk11_8bit_feat{};
++        VkPhysicalDevice16BitStorageFeaturesKHR vk11_16bit_feat{};
++        VkPhysicalDeviceVulkanMemoryModelFeaturesKHR vk11_vmm_feat{};
++        VkPhysicalDeviceScalarBlockLayoutFeaturesEXT vk11_scalar_feat{};
++        const bool is_vk11_only = device->properties.apiVersion < VK_API_VERSION_1_2;
++        if (is_vk11_only) {
++            auto avail_exts = device->physical_device.enumerateDeviceExtensionProperties();
++            auto has_ext = [&](const char * name) {
++                for (const auto & e : avail_exts) {
++                    if (strcmp(e.extensionName, name) == 0) return true;
++                }
++                return false;
++            };
++            auto add_ext_unique = [&](const char * name) {
++                for (const char * existing : device_extensions) {
++                    if (strcmp(existing, name) == 0) return;
++                }
++                device_extensions.push_back(name);
++            };
++            // Unlink Vulkan 1.1/1.2 core feature structs before chaining KHR structs
++            vk::PhysicalDeviceFeatures2 vk11_query{};
++            VkBaseOutStructure * tail = (VkBaseOutStructure *) &vk11_query;
++            auto link_feat = [&](auto & s, VkStructureType st) {
++                s.sType = st;
++                s.pNext = nullptr;
++                tail->pNext = (VkBaseOutStructure *) &s;
++                tail = (VkBaseOutStructure *) &s;
++            };
++            const bool has_ts = has_ext("VK_KHR_timeline_semaphore");
++            const bool has_bda = has_ext("VK_KHR_buffer_device_address");
++            const bool has_f16i8 = has_ext("VK_KHR_shader_float16_int8");
++            const bool has_8bit = has_ext("VK_KHR_8bit_storage");
++            const bool has_16bit = has_ext("VK_KHR_16bit_storage");
++            const bool has_vmm = has_ext("VK_KHR_vulkan_memory_model");
++            const bool has_scalar = has_ext("VK_EXT_scalar_block_layout");
++            if (has_ts)     { add_ext_unique("VK_KHR_timeline_semaphore");     link_feat(vk11_timeline_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR); }
++            if (has_bda)    { add_ext_unique("VK_KHR_buffer_device_address");  link_feat(vk11_bda_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_KHR); }
++            if (has_f16i8)  { add_ext_unique("VK_KHR_shader_float16_int8");    link_feat(vk11_f16i8_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR); }
++            if (has_8bit)   { add_ext_unique("VK_KHR_8bit_storage");           link_feat(vk11_8bit_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR); }
++            if (has_16bit)  { add_ext_unique("VK_KHR_16bit_storage");          link_feat(vk11_16bit_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR); }
++            if (has_vmm)    { add_ext_unique("VK_KHR_vulkan_memory_model");    link_feat(vk11_vmm_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR); }
++            if (has_scalar) { add_ext_unique("VK_EXT_scalar_block_layout");    link_feat(vk11_scalar_feat, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES_EXT); }
++            if (has_ext("VK_KHR_shader_float_controls")) add_ext_unique("VK_KHR_shader_float_controls");
++            if (has_ext("VK_KHR_shader_subgroup_extended_types")) add_ext_unique("VK_KHR_shader_subgroup_extended_types");
++            if (has_ext("VK_KHR_storage_buffer_storage_class")) add_ext_unique("VK_KHR_storage_buffer_storage_class");
++
++            device->physical_device.getFeatures2(&vk11_query);
++            device_features2.features = vk11_query.features;
++            device_features2.pNext = vk11_query.pNext;
++            device->fp16 = has_f16i8 && vk11_f16i8_feat.shaderFloat16 && has_16bit && vk11_16bit_feat.storageBuffer16BitAccess;
++            device->buffer_device_address = has_bda && vk11_bda_feat.bufferDeviceAddress && (getenv("GGML_VK_DISABLE_BDA") == nullptr);
++            device->vulkan_memory_model = has_vmm && vk11_vmm_feat.vulkanMemoryModel;
++        }
++
+         device_create_info
+             .setFlags(vk::DeviceCreateFlags())
+             .setQueueCreateInfos(device_queue_create_infos)
+             .setPEnabledExtensionNames(device_extensions);
+         device_create_info.setPNext(&device_features2);
+         device->device = device->physical_device.createDevice(device_create_info);
++        // Android libvulkan.so requires per-device vkGetDeviceProcAddr dispatch init + KHR fallback for Vulkan 1.1 drivers
++        VULKAN_HPP_DEFAULT_DISPATCHER.init(device->device);
++        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress) {
++            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddressKHR;
++        }
++        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores) {
++            VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores = VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphoresKHR;
++        }
++        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore) {
++            VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore = VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphoreKHR;
++        }
++        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue) {
++            VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValue = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetSemaphoreCounterValueKHR;
++        }
++        if (!VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferDeviceAddress) {
++            device->buffer_device_address = false;
++        }
+ 
+         if (device->device_fault) {
+             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
+@@ -5923,7 +6001,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+     device_features2.pNext = &vk11_features;
+ 
+-    VkPhysicalDeviceVulkan12Features vk12_features;
++    VkPhysicalDeviceVulkan12Features vk12_features{};
+     vk12_features.pNext = nullptr;
+     vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+     vk11_features.pNext = &vk12_features;

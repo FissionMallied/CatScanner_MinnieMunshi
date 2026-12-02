@@ -55,12 +55,15 @@ captures/
 
 # Scratch & Large AI Model files (>100MB)
 scratch/
+gpu-benchmarks/out/
+gpu-benchmarks/models/
 *.onnx
 *.bin
 *.tflite
 *.task
 *.litertlm
 *.gguf
+*.mnn
 
 # OS files
 .DS_Store

@@ -161,12 +161,14 @@ flowchart TD
 - `FASTVLM_0_5B` (`1,103 MiB`, fastest time-to-first-token; English-only recommended)
 - `INTERNVL3_5_1B` (`782 MiB`, `preferCpuVisionBackend = true`)
 
-### Hardware Backend Safety & Infinite-Hang Defenses
-1. **Pure-JVM SoC / GPU Classifier (`shouldPreferCpuOnlyBackend`)**:
-   - Inspects `Build.HARDWARE`, `Build.BOARD`, `Build.SOC_MANUFACTURER`, `Build.SOC_MODEL`, `Build.MODEL`, and `Build.PRODUCT`.
-   - Routes emulators and **Samsung Exynos / ARM Mali / Xclipse / MediaTek / Google Tensor** devices (including Galaxy S21 Ultra Exynos 2100 `SM-G998B` Mali-G78) straight to deterministic multi-threaded CPU XNNPACK (`Backend.CPU()`), preventing indefinite `libGLES_mali.so` / `clFinish` OpenCL deadlocks.
-   - Keeps **Qualcomm Snapdragon Adreno** devices (`qcom`, `qualcomm`, `lahaina`, `taro`, `kalama`, `pineapple`, `adreno`) on `Backend.GPU()`.
-   - *(See [BENCHMARKS.md](BENCHMARKS.md#7-samsung-galaxy-s21-ultra-exynos-2100--arm-mali-g78-gpu-research--roadmap) for technical findings on future Mali-G78 OpenCL/Vulkan GPU enablement.)*
+### Hardware Backend Safety, Option 1 Mali-G78 OpenCL GPU & Infinite-Hang Defenses
+1. **Pure-JVM Backend Planner & Option 1 Mali-G78 OpenCL Support (`AiGpuBackendPolicy.kt` + `AndroidManifest.xml`)**:
+   - [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml) declares optional `<uses-native-library android:required="false" />` entries for `libOpenCL.so`, `libGLES_mali.so`, `libOpenCL-pixel.so`, `libOpenCL-car.so`, and `libvndksupport.so` — unlocking vendor `libOpenCL.so` directly inside `com.example.scanocr` on Android 12–15 One UI (`SM-G998B` verified: `libOpenCL.so -> LOADED`).
+   - `AiGpuBackendPlanner.decideBackendRoute()` evaluates `AiGpuExecutionMode` (`AUTO_SAFE` | `MALI_SPLIT_GPU_PROBED` | `FORCE_CPU`), `shouldPreferCpuOnlyBackend()` (`Build.HARDWARE`, `BOARD`, `SOC_MANUFACTURER`, `SOC_MODEL`, `MODEL`, `PRODUCT`), and persisted device/model probe verdicts (`AiGpuProbeStore`):
+     - **`Auto` (`AUTO_SAFE`)**: Routes Qualcomm Snapdragon Adreno devices to `Backend.GPU()`, while routing Exynos/Mali/Xclipse/MediaTek/Pixel Tensor and emulators safely to deterministic multi-threaded CPU XNNPACK (`Backend.CPU()`).
+     - **`Mali GPU` (`MALI_SPLIT_GPU_PROBED`, Option 1)**: Configures `ActivationDataType.FLOAT16` with `Backend.GPU()` for the LLM decoder and `Backend.GPU()` for vision when `!modelType.preferCpuVisionBackend` (e.g., `Qwen2-VL 2B`, whose `672×672` ViT drops from `>90 s` CPU timeout to `4.55 s` TTFT on Mali-G78 OpenCL) or `Backend.CPU()` for vision when `preferCpuVisionBackend = true`. Guarded by a **90 s cold OpenCL shader compile watchdog** (`MALI_GPU_INIT_TIMEOUT_MS = 90_000L`), a **25 s 1-token async warmup probe** (`runMaliWarmupProbe` via `sendMessageAsync` + `cancelProcess`), persistent pass/fail caching in `AiGpuProbeStore`, and automatic CPU XNNPACK fallback on driver timeout or failure.
+     - **Safe `litertlm_cache` Pruning**: Cache cleanup preserves active `mali_fp16_*` / `mali_fp16_full_*` OpenCL shader caches and never deletes cache directories modified within the last 5 minutes, preventing concurrent init deletion races.
+   - *(See [BENCHMARKS.md](BENCHMARKS.md#7-samsung-galaxy-s21-ultra-exynos-2100--arm-mali-g78-mp14-live-side-by-side-gpu-benchmark) for live S21 Ultra `SM-G998B` throughput measurements comparing Option 1 Mali GPU against Alibaba MNN 3.6.2 and `llama.cpp` 1.1.0-dev.)*
 2. **Non-Blocking Streaming, Hard Timeouts & Native Cancellation**:
    - Replaces blocking `conv.sendMessage()` with `suspendCancellableCoroutine` + `conv.sendMessageAsync(Contents, MessageCallback)` wrapped inside `withTimeoutOrNull(...)` (`22 s` crop / `10 s` numeric on physical phones; `45 s` / `20 s` on software emulators).
    - On timeout, coroutine cancellation, or early token-loop detection (`detectEarlyLoopInStreamingText`), invokes `conv.cancelProcess()` immediately (verified live to cancel native C++ LiteRT-LM in `53 ms`).
@@ -259,8 +261,9 @@ All **15 / 15** bundled `arm64-v8a` native libraries in the full 4-ABI debug APK
 
 ## 🧪 11. Automated Verification Suite
 
-- **Host-JVM Suite (`./gradlew testDebugUnitTest`)**: **113 / 113 tests across 8 test classes** covering OOXML generation, A4 narrow-PDF normalization, `TesseractVotingMath` guards/whitelists/cell grids, ML Kit 6-stage voting, `BodhanIndicLayoutPostProcessor` (37-class RT-DETR + pairwise reading order), `DocLayoutYoloPostProcessor`, SymSpell + legal bigrams, Bengali-bleed/PAN/GSTIN cleanup, `smoothDocumentLanguages`, `ResumableModelDownloader` HTTP `206`/redirects/backoff, `AiModelRuntimeState`, Exynos/Mali `shouldPreferCpuOnlyBackend`, early streaming loop detection, `Qwen3.5` thinking toggle, and non-destructive DOCX translation.
-- **Instrumented Emulator Suites**:
+- **Host-JVM Suite (`./gradlew testDebugUnitTest`)**: **115 / 115 tests across 8 test classes** covering OOXML generation, A4 narrow-PDF normalization, `TesseractVotingMath` guards/whitelists/cell grids, ML Kit 6-stage voting, `BodhanIndicLayoutPostProcessor` (37-class RT-DETR + pairwise reading order), `DocLayoutYoloPostProcessor`, SymSpell + legal bigrams, Bengali-bleed/PAN/GSTIN cleanup, `smoothDocumentLanguages`, `ResumableModelDownloader` HTTP `206`/redirects/backoff, `AiModelRuntimeState`, Exynos/Mali `shouldPreferCpuOnlyBackend`, Option 1 `AiGpuBackendPlanner` / `AiGpuExecutionMode` / `AiThroughputBenchmarkResult`, early streaming loop detection, `Qwen3.5` thinking toggle, and non-destructive DOCX translation.
+- **Instrumented & On-Device Benchmark Suites**:
   - `SampleDocumentAccuracyAndFormatTest`: End-to-end Hybrid + Pure Tesseract invoice & affidavit accuracy/determinism benchmarks.
   - `AiAndPhase1EmulatorBenchmarkTest`: Phase 1 fixes + `Bodhan AI IndicOCR` + `Qwen3.5 0.8B VL` emulator verification.
   - `PhotoPdfFullMatrixBenchmarkTest`: Full 12-configuration `Photo.pdf` matrix + 24-page disk-backed streaming benchmark harness (results documented in [BENCHMARKS.md](BENCHMARKS.md)).
+  - `ExynosMaliGpuOption1BenchmarkTest` & debug-only `Option1GpuBenchmarkRunner` (launched inside `BackgroundProcessingService` to prevent Samsung One UI `FreecessController` screen-off freezing): Live Option 1 Mali-G78 OpenCL vs. CPU `tok/s` and multimodal OCR verification, complemented by [`gpu-benchmarks/`](gpu-benchmarks/README.md) for side-by-side MNN 3.6.2 & `llama.cpp` 1.1.0-dev benchmarks.
