@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob // Prevent one child task failure from c
 import kotlinx.coroutines.cancel // Cleanly cancel coroutine scope on service destruction
 import kotlinx.coroutines.launch // Launch background processing coroutines
 import java.io.File // Represent target document files on filesystem
+import java.util.concurrent.atomic.AtomicInteger // Track overlapping background jobs before stopping foreground service
 
 class BackgroundProcessingService : Service() { // Foreground Service executing long-running OCR, translation, and conversion tasks
 
@@ -42,13 +43,15 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
     } // End of companion object
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO) // Coroutine scope running on background IO thread
+    private val activeJobCount = AtomicInteger(0) // Prevent one finishing job from killing a concurrent background job
     private lateinit var notificationManager: NotificationManager // NotificationManager system service reference
     private lateinit var importService: DocumentImportService // Reusable document and image import service
     private lateinit var pdfService: PdfGenerationService // Reusable PDF and DOCX generation service
     private lateinit var translationService: TranslationService // Reusable Google ML Kit translation service
 
-    override fun onCreate() { // Initialize system services, notification channel, and document engines on service creation
+    override fun onCreate() { // Initialize system services, notification channel, OpenCV conditioning, and document engines
         super.onCreate() // Invoke superclass onCreate
+        try { com.example.scanocr.ImageProcessor() } catch (_: Throwable) {} // Ensure OpenCV conditioning is initialized even if started before MainActivity
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager // Acquire NotificationManager
         importService = DocumentImportService(this) // Initialize offline import service
         pdfService = PdfGenerationService(this) // Initialize PDF and DOCX generation service
@@ -103,9 +106,18 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
         return START_NOT_STICKY // Do not auto-restart if terminated by OS
     } // End of onStartCommand
 
+    private fun finishBackgroundJob() {
+        if (activeJobCount.decrementAndGet() <= 0) {
+            activeJobCount.set(0)
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
+            stopSelf()
+        }
+    }
+
     private fun processOcrInBackground(file: File, exportDocx: Boolean, taskId: String) { // Run multi-pass OCR on Dispatchers.IO
+        activeJobCount.incrementAndGet()
         serviceScope.launch { // Launch background OCR coroutine
-            try { // Guard OCR execution against exceptions
+            try { // Guard OCR execution against exceptions & native/memory errors
                 updateNotification("ScanOCR: Background OCR", "Reading pages from ${file.name}...", 0, 0, true) // Update status
                 BackgroundProcessingManager.updateTask( // Publish live task state to UI
                     BackgroundProcessingTask( // Construct OCR task state
@@ -116,7 +128,7 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                     ) // End task state
                 ) // End updateTask
 
-                val isPdf = file.extension.equals("pdf", ignoreCase = true) // Check if input is PDF
+                val isPdf = DocumentImportService.isPdfFile(file) // Detect PDF via extension OR %PDF- magic bytes
                 val pages = if (isPdf) { // Render and OCR PDF pages
                     importService.importPdfForOcr(file) { current, total -> // Receive live per-page OCR progress
                         val msg = "Running OCR on page $current of $total: ${file.name}" // Format progress string
@@ -150,7 +162,8 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                 } // End PDF vs DOCX branch
 
                 if (pages.isEmpty()) { // Check if pages could not be extracted
-                    val errMsg = "No text or pages could be extracted from ${file.name}" // Format error message
+                    val detail = importService.lastImportError?.let { " ($it)" }.orEmpty()
+                    val errMsg = "Could not process ${file.name}$detail" // Surface exact diagnostic reason instead of generic failure
                     notifyTaskFailed("ScanOCR: OCR Incomplete", errMsg) // Show failure notification on phone
                     BackgroundProcessingManager.updateTask( // Update UI with error
                         BackgroundProcessingTask( // Construct error task
@@ -162,33 +175,48 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                             errorMessage = errMsg // Attach message
                         ) // End error task
                     ) // End updateTask
-                } else { // Save OCR output files
-                    updateNotification("ScanOCR: Background OCR", "Saving OCR-enhanced document...", 0, 0, true) // Update saving status
+                } else { // Save OCR output as editable Word .docx only (no duplicate PDF)
+                    updateNotification("ScanOCR: Background OCR", "Saving editable Word .docx document...", 0, 0, true) // Update saving status
                     val cleanBase = file.nameWithoutExtension.removeSuffix("_OCR") // Strip previous OCR suffix
                     val outputBaseName = "${cleanBase}_OCR" // Target output base filename
-                    val finalTargetName = if (exportDocx) "${outputBaseName}.pdf & .docx" else "${outputBaseName}.pdf" // Target summary
-                    if (exportDocx) { // Save both PDF and DOCX
-                        pdfService.saveBothPdfAndDocxToDocuments(pages, customName = outputBaseName) // Save both files
-                    } else { // Save PDF only
-                        pdfService.savePdfToDocuments(pages, customName = outputBaseName) // Save PDF file
-                    } // End exportDocx conditional
-
-                    val successMsg = "OCR Complete! Saved $finalTargetName in Documents/ScanOCR" // Format success message
-                    notifyTaskCompleted("ScanOCR: OCR Complete", successMsg) // Show completion notification on phone
-                    BackgroundProcessingManager.updateTask( // Update UI with completion
-                        BackgroundProcessingTask( // Construct completed task
-                            id = taskId, // Task ID
-                            type = BackgroundTaskType.OCR, // Task type
-                            documentName = file.name, // Target file
-                            targetFileName = finalTargetName, // Output file
-                            statusMessage = successMsg, // Success status
-                            isCompleted = true // Mark completed
-                        ) // End completed task
-                    ) // End updateTask
+                    val savedDocx = pdfService.saveDocxToDocuments(pages, customName = outputBaseName) // Save editable Word .docx only
+                    if (savedDocx == null || !savedDocx.exists() || savedDocx.length() == 0L) {
+                        val saveErr = pdfService.lastSaveError?.let { " ($it)" }.orEmpty()
+                        val errMsg = "Could not save Word .docx for ${file.name}$saveErr"
+                        notifyTaskFailed("ScanOCR: Save Failed", errMsg)
+                        BackgroundProcessingManager.updateTask(
+                            BackgroundProcessingTask(
+                                id = taskId,
+                                type = BackgroundTaskType.OCR,
+                                documentName = file.name,
+                                statusMessage = errMsg,
+                                isError = true,
+                                errorMessage = errMsg
+                            )
+                        )
+                    } else {
+                        val finalTargetName = savedDocx.name // Verified written Word filename
+                        val successMsg = "OCR Complete! Saved $finalTargetName in Documents/ScanOCR" // Format success message
+                        notifyTaskCompleted("ScanOCR: OCR Complete", successMsg) // Show completion notification on phone
+                        BackgroundProcessingManager.updateTask( // Update UI with completion
+                            BackgroundProcessingTask( // Construct completed task
+                                id = taskId, // Task ID
+                                type = BackgroundTaskType.OCR, // Task type
+                                documentName = file.name, // Target file
+                                targetFileName = finalTargetName, // Output file
+                                currentPage = pages.size,
+                                totalPages = pages.size,
+                                statusMessage = successMsg, // Success status
+                                isCompleted = true // Mark completed
+                            ) // End completed task
+                        ) // End updateTask
+                    }
                 } // End pages empty check
-            } catch (e: Exception) { // Handle unexpected OCR exception
+            } catch (e: Throwable) { // Catch Exception AND Error (e.g., OOM/native) so task never hangs forever
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 e.printStackTrace() // Log stack trace
-                val errMsg = "Background OCR failed: ${e.localizedMessage}" // Format error string
+                val detail = e.localizedMessage ?: e.javaClass.simpleName
+                val errMsg = "Background OCR failed: $detail" // Format error string
                 notifyTaskFailed("ScanOCR: OCR Error", errMsg) // Post error notification
                 BackgroundProcessingManager.updateTask( // Update UI with error state
                     BackgroundProcessingTask( // Construct error task
@@ -200,16 +228,16 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                         errorMessage = errMsg // Set error description
                     ) // End error task
                 ) // End updateTask
-            } finally { // Stop foreground service once task completes
-                stopForeground(STOP_FOREGROUND_DETACH) // Detach foreground notification
-                stopSelf() // Stop service execution
+            } finally { // Stop foreground service once last task completes
+                finishBackgroundJob()
             } // End try-catch-finally
         } // End serviceScope.launch
     } // End of processOcrInBackground method
 
     private fun processConversionInBackground(file: File, taskId: String) { // Convert PDF to editable Word DOCX in background
+        activeJobCount.incrementAndGet()
         serviceScope.launch { // Launch background conversion coroutine
-            try { // Guard conversion execution against exceptions
+            try { // Guard conversion execution against exceptions & errors
                 updateNotification("ScanOCR: PDF to DOCX", "Converting ${file.name} to Word .docx...", 0, 0, true) // Initial notification
                 BackgroundProcessingManager.updateTask( // Update UI state
                     BackgroundProcessingTask( // Construct conversion task
@@ -253,24 +281,43 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                     val cleanBase = file.nameWithoutExtension.removeSuffix("_Converted") // Strip prior converted suffix
                     val outputBaseName = "${cleanBase}_Converted" // Target output DOCX filename base
                     val savedDocx = pdfService.saveDocxToDocuments(pages, customName = outputBaseName) // Save formatted DOCX file
-                    val savedFileName = savedDocx?.name ?: "${outputBaseName}.docx" // Resolve saved filename
-
-                    val successMsg = "Conversion Complete! Saved $savedFileName in Documents/ScanOCR" // Format success message
-                    notifyTaskCompleted("ScanOCR: PDF to DOCX Complete", successMsg) // Post completion notification
-                    BackgroundProcessingManager.updateTask( // Update UI with completion
-                        BackgroundProcessingTask( // Construct completed task
-                            id = taskId, // Task ID
-                            type = BackgroundTaskType.PDF_TO_DOCX, // Task type
-                            documentName = file.name, // Source PDF
-                            targetFileName = savedFileName, // Output DOCX
-                            statusMessage = successMsg, // Success status
-                            isCompleted = true // Mark completed
-                        ) // End completed task
-                    ) // End updateTask
+                    if (savedDocx == null || !savedDocx.exists() || savedDocx.length() == 0L) {
+                        val saveErr = pdfService.lastSaveError?.let { " ($it)" }.orEmpty()
+                        val errMsg = "Could not save converted Word .docx for ${file.name}$saveErr"
+                        notifyTaskFailed("ScanOCR: Save Failed", errMsg)
+                        BackgroundProcessingManager.updateTask(
+                            BackgroundProcessingTask(
+                                id = taskId,
+                                type = BackgroundTaskType.PDF_TO_DOCX,
+                                documentName = file.name,
+                                statusMessage = errMsg,
+                                isError = true,
+                                errorMessage = errMsg
+                            )
+                        )
+                    } else {
+                        val savedFileName = savedDocx.name // Verified written DOCX filename
+                        val successMsg = "Conversion Complete! Saved $savedFileName in Documents/ScanOCR" // Format success message
+                        notifyTaskCompleted("ScanOCR: PDF to DOCX Complete", successMsg) // Post completion notification
+                        BackgroundProcessingManager.updateTask( // Update UI with completion
+                            BackgroundProcessingTask( // Construct completed task
+                                id = taskId, // Task ID
+                                type = BackgroundTaskType.PDF_TO_DOCX, // Task type
+                                documentName = file.name, // Source PDF
+                                targetFileName = savedFileName, // Output DOCX
+                                currentPage = pages.size,
+                                totalPages = pages.size,
+                                statusMessage = successMsg, // Success status
+                                isCompleted = true // Mark completed
+                            ) // End completed task
+                        ) // End updateTask
+                    }
                 } // End pages empty check
-            } catch (e: Exception) { // Handle unexpected conversion failure
+            } catch (e: Throwable) { // Catch Exception AND Error so conversion task never stays stuck forever
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 e.printStackTrace() // Log stack trace
-                val errMsg = "PDF to DOCX conversion failed: ${e.localizedMessage}" // Format error string
+                val detail = e.localizedMessage ?: e.javaClass.simpleName
+                val errMsg = "PDF to DOCX conversion failed: $detail" // Format error string
                 notifyTaskFailed("ScanOCR: Conversion Error", errMsg) // Post error notification
                 BackgroundProcessingManager.updateTask( // Update UI with error state
                     BackgroundProcessingTask( // Construct error task
@@ -282,16 +329,16 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                         errorMessage = errMsg // Attach message
                     ) // End error task
                 ) // End updateTask
-            } finally { // Stop foreground service once conversion finishes
-                stopForeground(STOP_FOREGROUND_DETACH) // Detach foreground notification
-                stopSelf() // Stop service execution
+            } finally { // Stop foreground service once last job finishes
+                finishBackgroundJob()
             } // End try-catch-finally
         } // End serviceScope.launch
     } // End of processConversionInBackground method
 
     private fun processTranslationInBackground(file: File, targetLang: SupportedTranslationLanguage, taskId: String) { // Run translation in background
+        activeJobCount.incrementAndGet()
         serviceScope.launch { // Launch background translation coroutine
-            try { // Guard translation execution against exceptions
+            try { // Guard translation execution against exceptions & errors
                 val initialMsg = "Translating ${file.name} to ${targetLang.displayName} (100% Google ML Kit)..." // Format status message
                 updateNotification("ScanOCR: Document Translation", initialMsg, 0, 0, true) // Post initial notification
                 BackgroundProcessingManager.updateTask( // Update UI state
@@ -345,9 +392,11 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                         ) // End updateTask
                     } // End Error
                 } // End outcome when block
-            } catch (e: Exception) { // Handle unexpected translation exception
+            } catch (e: Throwable) { // Catch Exception AND Error so translation task never stays stuck forever
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 e.printStackTrace() // Log stack trace
-                val errMsg = "Background translation failed: ${e.localizedMessage}" // Format error string
+                val detail = e.localizedMessage ?: e.javaClass.simpleName
+                val errMsg = "Background translation failed: $detail" // Format error string
                 notifyTaskFailed("ScanOCR: Translation Error", errMsg) // Post error notification
                 BackgroundProcessingManager.updateTask( // Update UI with error state
                     BackgroundProcessingTask( // Construct error task
@@ -359,9 +408,8 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
                         errorMessage = errMsg // Attach error message
                     ) // End error task
                 ) // End updateTask
-            } finally { // Stop foreground service once translation finishes
-                stopForeground(STOP_FOREGROUND_DETACH) // Detach foreground notification
-                stopSelf() // Stop service execution
+            } finally { // Stop foreground service once last job finishes
+                finishBackgroundJob()
             } // End try-catch-finally
         } // End serviceScope.launch
     } // End of processTranslationInBackground method
@@ -421,9 +469,10 @@ class BackgroundProcessingService : Service() { // Foreground Service executing 
         notificationManager.notify(COMPLETION_NOTIFICATION_ID, notification) // Post error notification
     } // End of notifyTaskFailed method
 
-    private fun createOpenAppPendingIntent(): PendingIntent { // Create PendingIntent opening MainActivity
+    private fun createOpenAppPendingIntent(): PendingIntent { // Create PendingIntent opening MainActivity -> Saved Documents
         val intent = Intent(this, MainActivity::class.java).apply { // Explicit intent to MainActivity
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP // Bring existing task to front
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_OPEN_SAVED_DOCUMENTS, true) // Jump straight to Saved Documents static activity view
         } // End intent configuration
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) { // Android 6.0+ requires IMMUTABLE flag
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE // Immutable pending intent

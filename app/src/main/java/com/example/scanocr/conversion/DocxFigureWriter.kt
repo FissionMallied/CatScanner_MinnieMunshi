@@ -166,8 +166,10 @@ object DocxFigureWriter { // Stateless OOXML figure & side-by-side stamp+text wr
         val figureIsOnLeft = figureBox.centerX < textCenterX
 
         val figRatio = (figureBox.width.toFloat() / pageFrame.frameWidthPx.coerceAtLeast(1f)).coerceIn(0.22f, 0.38f)
-        val figColTwips = (usableWidthTwips * figRatio).roundToInt().coerceIn(1800, (usableWidthTwips * 0.42f).toInt())
-        val textColTwips = (usableWidthTwips - figColTwips).coerceAtLeast(2400)
+        val maxFigTwips = (usableWidthTwips * 0.42f).roundToInt().coerceAtLeast(1000)
+        val minFigTwips = minOf(1800, (usableWidthTwips * 0.24f).roundToInt().coerceAtLeast(900)).coerceAtMost(maxFigTwips)
+        val figColTwips = (usableWidthTwips * figRatio).roundToInt().coerceIn(minFigTwips, maxFigTwips)
+        val textColTwips = (usableWidthTwips - figColTwips).coerceAtLeast(1400)
         val colWidths = if (figureIsOnLeft) intArrayOf(figColTwips, textColTwips) else intArrayOf(textColTwips, figColTwips)
 
         val table = document.createTable(1, 2)

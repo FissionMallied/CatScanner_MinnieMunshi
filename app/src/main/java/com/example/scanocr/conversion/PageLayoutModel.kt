@@ -114,7 +114,8 @@ data class PageLayoutModel( // Single-source-of-truth layout IR computed once pe
             figBounds: BoxBounds,
             ocrLines: List<TextLineBox>,
             tableBoxes: List<BoxBounds>,
-            nearCaptionAnchor: Boolean = false
+            nearCaptionAnchor: Boolean = false,
+            pageAreaPx: Long = 0L
         ): Boolean {
             if (tableBoxes.any { t -> intersectionOverMinArea(figBounds, t) >= 0.25f }) {
                 return true
@@ -132,7 +133,12 @@ data class PageLayoutModel( // Single-source-of-truth layout IR computed once pe
             val figArea = (figBounds.width.toLong() * figBounds.height.toLong()).coerceAtLeast(1L)
             val textArea = inside.sumOf { (it.right - it.left).coerceAtLeast(1).toLong() * (it.bottom - it.top).coerceAtLeast(1).toLong() }
             val densityRatio = textArea.toDouble() / figArea.toDouble()
-            return (meanConf >= 0.72f && rows.size >= 3 && inside.size >= 5) || densityRatio >= 0.22
+            // Giant candidate figures (>= 30% of page) enclosing >= 8 OCR lines across >= 4 visual rows
+            // (e.g., dense printed/handwritten Treasury Challan forms) must NEVER swallow editable page text!
+            val swallowsDenseForm = pageAreaPx > 0L &&
+                (figArea.toDouble() / pageAreaPx.toDouble()) >= 0.30 &&
+                inside.size >= 8 && rows.size >= 4
+            return swallowsDenseForm || (meanConf >= 0.72f && rows.size >= 3 && inside.size >= 5) || densityRatio >= 0.22
         }
 
         /**

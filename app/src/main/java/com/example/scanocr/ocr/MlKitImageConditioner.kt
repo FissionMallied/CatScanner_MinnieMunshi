@@ -1123,6 +1123,31 @@ object MlKitImageConditioner { // Optical image prep helpers feeding ML Kit reco
 
             claheOut = Mat()
             Imgproc.createCLAHE(1.8, Size(8.0, 8.0)).apply(inkGray, claheOut)
+
+            // Gently attenuate long, razor-thin horizontal form underlines (>= 85px wide, <= 2px tall)
+            // so handwritten fill-in descenders/matras separate cleanly without harming Devanagari shirorekhas
+            if (claheOut.cols() >= 180 && claheOut.rows() >= 48) {
+                val inv = Mat()
+                val hMask = Mat()
+                val hKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(max(85, claheOut.cols() / 4).toDouble(), 1.0))
+                val vBridge = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(1.0, 3.0))
+                val strokeProtect = Mat()
+                try {
+                    Imgproc.adaptiveThreshold(claheOut, inv, 255.0, Imgproc.ADAPTIVE_THRESH_MEAN_C, Imgproc.THRESH_BINARY_INV, 21, 14.0)
+                    Imgproc.morphologyEx(inv, hMask, Imgproc.MORPH_OPEN, hKernel)
+                    // Protect vertical ink strokes crossing the underline so characters aren't broken
+                    Imgproc.morphologyEx(inv, strokeProtect, Imgproc.MORPH_OPEN, vBridge)
+                    Core.subtract(hMask, strokeProtect, hMask)
+                    claheOut.setTo(Scalar(242.0), hMask)
+                } finally {
+                    strokeProtect.release()
+                    vBridge.release()
+                    hKernel.release()
+                    hMask.release()
+                    inv.release()
+                }
+            }
+
             outRgba = Mat()
             Imgproc.cvtColor(claheOut, outRgba, Imgproc.COLOR_GRAY2RGBA)
             val out = Bitmap.createBitmap(soft.width, soft.height, Bitmap.Config.ARGB_8888)

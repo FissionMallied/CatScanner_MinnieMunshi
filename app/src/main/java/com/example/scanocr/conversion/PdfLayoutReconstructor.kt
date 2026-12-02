@@ -208,12 +208,25 @@ class PdfLayoutReconstructor( // Orchestrates format-accurate DOCX reconstructio
 
         return pages.map { page ->
             val hasCustomPt = page.pageWidthPt in 280f..1400f && page.pageHeightPt in 280f..1800f
-            val isNonDefaultPt = hasCustomPt && (abs(page.pageWidthPt - 595f) > 5f || abs(page.pageHeightPt - 842f) > 5f)
+            val isUndersizedPhoneScan = hasCustomPt && min(page.pageWidthPt, page.pageHeightPt) < 480f
+            val isNonDefaultPt = hasCustomPt && !isUndersizedPhoneScan &&
+                (abs(page.pageWidthPt - 595f) > 5f || abs(page.pageHeightPt - 842f) > 5f)
             val pageBmp = page.bitmap
             val layoutW = pageBmp?.width ?: page.precomputedLayout?.pageWidthPx ?: 0
             val layoutH = pageBmp?.height ?: page.precomputedLayout?.pageHeightPx ?: 0
             val bitmapIsLandscape = layoutW > 0 && layoutH > 0 && layoutW > layoutH * 1.15f
             val (pageW, pageH) = when {
+                isUndersizedPhoneScan -> {
+                    // Phone-scanned PDFs often encode 4x6 in (288x432 pt) MediaBoxes; normalize proportionally
+                    // up to standard A4 width so Word documents render at readable full-page width!
+                    val isLand = page.pageWidthPt > page.pageHeightPt * 1.10f || bitmapIsLandscape
+                    val shortPt = min(page.pageWidthPt, page.pageHeightPt).coerceAtLeast(1f)
+                    val longPt = max(page.pageWidthPt, page.pageHeightPt).coerceAtLeast(shortPt)
+                    val aspect = (longPt / shortPt).coerceIn(1.25f, 1.72f)
+                    val normShortTwips = 11906 // Standard A4 short edge (595.3 pt)
+                    val normLongTwips = (normShortTwips * aspect).roundToInt().coerceIn(14800, 20163)
+                    if (isLand) normLongTwips to normShortTwips else normShortTwips to normLongTwips
+                }
                 isNonDefaultPt -> {
                     (page.pageWidthPt * 20f).roundToInt().coerceIn(5760, 28800) to
                         (page.pageHeightPt * 20f).roundToInt().coerceIn(5760, 28800)

@@ -47,6 +47,28 @@ enum class AiModelType( // Define enum encapsulating metadata, hardware contract
         supportsThinkingToggle = false
     ),
 
+    QWEN3_5_0_8B_VL( // New Qwen3.5 0.8B GatedDeltaNet multimodal VLM (1.30 GB int8, Apache-2.0, LiteRT-LM 0.19.x)
+        id = "qwen3_5_0_8b_vl",
+        displayName = "Qwen3.5 0.8B VL",
+        badge = "New • Qwen3.5 <1.3 GB",
+        parameterCount = "0.8B VLM",
+        defaultFilename = "Qwen3.5-0.8B-VL_int8.litertlm",
+        candidateFilenames = listOf(
+            "Qwen3.5-0.8B-VL_int8.litertlm",
+            "qwen3.5-0.8b-vl_int8.litertlm",
+            "Qwen3.5-0.8B-VL.litertlm"
+        ),
+        approxSizeMb = 1243, // 1,303,700,000 bytes (1.30 GB decimal / 1,243 MiB)
+        downloadUrl = "https://huggingface.co/litert-community/Qwen3.5-0.8B/resolve/main/Qwen3.5-0.8B-VL_int8.litertlm",
+        promptPrefix = "Read all printed and handwritten text in this image verbatim.",
+        description = "Apache-2.0 Qwen3.5 hybrid GatedDeltaNet VLM (int8, 1.30 GB, LiteRT-LM 0.19.x). Flat memory usage across long context with strong multilingual Devanagari & English OCR.",
+        runtimeFramework = AiRuntimeFramework.GOOGLE_LITERT,
+        primaryFormat = ".litertlm",
+        preferCpuVisionBackend = true, // Reliable CPU vision + GPU/CPU decoder path on Android LiteRT-LM 0.19.x
+        recommendedMaxTokens = 1024,
+        supportsThinkingToggle = true // Qwen3.5 exposes <think> channel; disable thinking so OCR crops never stall in </think> loops
+    ),
+
     INTERNVL3_5_2B( // Strong document & multilingual VLM powered by Qwen3-1.7B int4 under 1.6 GB
         id = "internvl3_5_2b",
         displayName = "InternVL3.5 2B",

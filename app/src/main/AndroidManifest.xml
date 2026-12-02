@@ -81,5 +81,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Foreground service downloading AI Vision (.litertlm) and Layout (.onnx) models in the background with live progress & HTTP Range resume -->
+        <service
+            android:name=".background.ModelDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
     </application>
 </manifest>

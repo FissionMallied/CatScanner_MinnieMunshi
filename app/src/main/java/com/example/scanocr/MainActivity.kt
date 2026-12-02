@@ -1,17 +1,26 @@
 package com.example.scanocr // Declare root application package for MainActivity entry point
 
+import android.Manifest // Runtime POST_NOTIFICATIONS permission on Android 13+
+import android.content.Intent // Handle notification tap intents navigating straight to Saved Documents
+import android.content.pm.PackageManager // Check runtime notification permission grant state
+import android.os.Build // Inspect runtime Android API level for TIRAMISU notification permission
 import android.os.Bundle // Import Bundle for Activity saved-instance lifecycle state
 import android.widget.Toast // Import Toast for brief user confirmation notifications
 import androidx.activity.ComponentActivity // Import ComponentActivity base class hosting Jetpack Compose
 import androidx.activity.compose.setContent // Import setContent extension to mount Compose UI hierarchy
+import androidx.activity.result.contract.ActivityResultContracts // Request runtime POST_NOTIFICATIONS permission cleanly
 import androidx.compose.foundation.layout.Box // Import Box layout container for root fullscreen surface
 import androidx.compose.foundation.layout.fillMaxSize // Import fillMaxSize modifier to occupy entire window
 import androidx.compose.runtime.mutableStateOf // Import mutableStateOf for observable Compose page list state
 import androidx.compose.runtime.remember // Import remember to retain state across Compose recompositions
 import androidx.compose.ui.Modifier // Import Modifier for Compose layout configuration
+import androidx.core.content.ContextCompat // Safely query runtime permission status
 import androidx.lifecycle.ViewModel // Import ViewModel base class for custom factory typing
 import androidx.lifecycle.ViewModelProvider // Import ViewModelProvider to scope CameraViewModel to Activity lifecycle
 import androidx.lifecycle.lifecycleScope // Import lifecycleScope to run coroutines tied to Activity lifecycle
+import com.example.scanocr.background.BackgroundProcessingManager // Publish foreground document saves into global live notification strip
+import com.example.scanocr.background.BackgroundProcessingTask // Live task state model for global activity bar
+import com.example.scanocr.background.BackgroundTaskType // Task type badge for foreground document saves
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData model representing each captured page
 import com.example.scanocr.ui.ScanScreen // Import ScanScreen root coordinator composable
 import com.example.scanocr.ui.theme.ScanOCRTheme // Import ScanOCRTheme Dark Brown & Glass Material3 theme
@@ -26,11 +35,40 @@ import org.opencv.android.OpenCVLoader // Import OpenCVLoader to initialize nati
  */
 class MainActivity : ComponentActivity() { // Define main launcher Activity inheriting ComponentActivity
 
+    companion object {
+        const val EXTRA_OPEN_SAVED_DOCUMENTS = "com.example.scanocr.extra.OPEN_SAVED_DOCUMENTS"
+    }
+
     private lateinit var cameraViewModel: CameraViewModel // Hold lifecycle-surviving CameraViewModel instance
     private lateinit var pdfGenerationService: PdfGenerationService // Hold PDF & spatially-accurate DOCX export service
+    private val openSavedDocsRequest = mutableStateOf(false) // Triggered when user taps a phone progress notification
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* User chose notification preference; foreground services still run safely */ }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_SAVED_DOCUMENTS, false)) {
+            openSavedDocsRequest.value = true
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) { // Initialize native libraries, services, and Compose UI on startup
         super.onCreate(savedInstanceState) // Execute ComponentActivity superclass initialization
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SAVED_DOCUMENTS, false) == true) {
+            openSavedDocsRequest.value = true
+        }
+
+        // Request POST_NOTIFICATIONS on Android 13+ so live document OCR & background model download notifications appear
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
 
         try { // Load bundled native OpenCV C++ shared library for SIMD edge detection and filtering
             OpenCVLoader.initLocal() // Initialize local OpenCV native runtime with modern 16 KB compliant loader
@@ -66,6 +104,19 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
                         }, // End onScanned callback
                         onSaveDocument = { outputType, format, customName, onComplete -> // Handle user document export from review screen
                             lifecycleScope.launch { // Execute OCR + PDF/DOCX compilation asynchronously off UI thread
+                                val saveTaskId = "save_${System.currentTimeMillis()}"
+                                val pageCount = savedPages.value.size
+                                val docLabel = customName?.takeIf { it.isNotBlank() } ?: "Scanned Document"
+                                BackgroundProcessingManager.updateTask(
+                                    BackgroundProcessingTask(
+                                        id = saveTaskId,
+                                        type = BackgroundTaskType.DOCUMENT_SAVE,
+                                        documentName = docLabel,
+                                        totalPages = pageCount,
+                                        statusMessage = "Processing & saving $pageCount page(s) as ${outputType.name}..."
+                                    )
+                                )
+                                try {
                                 when (outputType) { // Dispatch export based on user-chosen OutputType
                                     PdfGenerationService.OutputType.BOTH -> { // Export both PDF and format-accurate DOCX together
                                         val (pdfFile, docxFile) = pdfGenerationService.saveBothPdfAndDocxToDocuments( // Run single-pass OCR + dual export
@@ -151,6 +202,34 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
                                         } // End DOCX result handling
                                     } // End OutputType.DOCX branch
                                 } // End OutputType when-block
+                                BackgroundProcessingManager.updateTask(
+                                    BackgroundProcessingTask(
+                                        id = saveTaskId,
+                                        type = BackgroundTaskType.DOCUMENT_SAVE,
+                                        documentName = docLabel,
+                                        currentPage = pageCount,
+                                        totalPages = pageCount,
+                                        statusMessage = "Saved $docLabel to Documents/ScanOCR",
+                                        isCompleted = true
+                                    )
+                                )
+                                } catch (e: Throwable) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                    e.printStackTrace()
+                                    val msg = e.localizedMessage ?: e.javaClass.simpleName
+                                    BackgroundProcessingManager.updateTask(
+                                        BackgroundProcessingTask(
+                                            id = saveTaskId,
+                                            type = BackgroundTaskType.DOCUMENT_SAVE,
+                                            documentName = docLabel,
+                                            statusMessage = "Save failed: $msg",
+                                            isError = true,
+                                            errorMessage = msg
+                                        )
+                                    )
+                                    Toast.makeText(safeAppContext, "Save failed: $msg", Toast.LENGTH_LONG).show()
+                                    onComplete(null, null)
+                                }
                             } // End lifecycleScope save coroutine
                         }, // End onSaveDocument callback
                         cameraState = cameraViewModel.cameraState, // Bind reactive camera capture state flow
@@ -159,7 +238,9 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
                         savedPages = savedPages, // Pass mutable list state of active scanned pages
                         onProcessImage = { bitmap, filter, corners, callback -> // Delegate capture vision processing to CameraViewModel
                             cameraViewModel.processImage(bitmap, filter, corners, callback) // Run off-main-thread crop + filter pipeline
-                        } // End onProcessImage delegate
+                        }, // End onProcessImage delegate
+                        openGalleryRequest = openSavedDocsRequest, // Navigate directly to Saved Documents when user taps a phone notification
+                        onConsumeOpenGalleryRequest = { openSavedDocsRequest.value = false }
                     ) // Close ScanScreen invocation
                 } // Close root fullscreen Box
             } // Close ScanOCRTheme wrapper

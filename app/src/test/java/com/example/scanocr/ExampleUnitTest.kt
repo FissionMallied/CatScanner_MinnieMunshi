@@ -417,7 +417,7 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
     @Test // Mark test verifying BackgroundTaskType categories and display names
     fun testBackgroundTaskTypeCategories() { // Verify OCR, Translation, and PDF to DOCX background task types
         val taskTypes = com.example.scanocr.background.BackgroundTaskType.entries // Fetch background task types
-        assertEquals(3, taskTypes.size) // Ensure exactly 3 task types exist
+        assertEquals(5, taskTypes.size) // Ensure all 5 live document task types exist (OCR, Translation, Conversion, Save, Import)
         assertTrue(taskTypes.any { it == com.example.scanocr.background.BackgroundTaskType.OCR }) // Verify OCR task type
         assertTrue(taskTypes.any { it == com.example.scanocr.background.BackgroundTaskType.TRANSLATION }) // Verify TRANSLATION task type
         assertTrue(taskTypes.any { it == com.example.scanocr.background.BackgroundTaskType.PDF_TO_DOCX }) // Verify PDF_TO_DOCX task type

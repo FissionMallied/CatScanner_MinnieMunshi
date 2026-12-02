@@ -457,139 +457,11 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                 .fillMaxSize() // Occupy full screen dimensions
                 .padding(padding) // Apply TopAppBar content padding
         ) { // Begin main GalleryScreen Column
-            // Live Active Background Task Banner (Sticky card showing ongoing background OCR / Translation / PDF-to-DOCX conversion)
-            activeBgTask?.let { task -> // Display banner whenever a background task is running, completed, or failed
-                Surface( // Render banner container surface
-                    shape = RoundedCornerShape(12.dp), // Round corners to 12dp
-                    color = when { // Select color based on task state
-                        task.isCompleted -> Color(0xFF2E7D32).copy(alpha = 0.15f) // Success soft green container
-                        task.isError -> MaterialTheme.colorScheme.errorContainer // Error container
-                        else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) // Active primary container
-                    }, // End color selection
-                    border = BorderStroke( // Outline banner with subtle border
-                        width = 1.dp, // 1dp border
-                        color = when { // Select border color
-                            task.isCompleted -> Color(0xFF2E7D32) // Forest green border
-                            task.isError -> MaterialTheme.colorScheme.error // Error red border
-                            else -> MaterialTheme.colorScheme.primary // Primary brand border
-                        } // End border color
-                    ), // End BorderStroke
-                    modifier = Modifier // Fill width with horizontal margin
-                        .fillMaxWidth() // Span full width
-                        .padding(horizontal = 16.dp, vertical = 6.dp) // Pad banner
-                ) { // Begin banner Surface content
-                    Column( // Stack header, status, progress bar, and notification hint vertically
-                        modifier = Modifier // Pad banner inner contents
-                            .fillMaxWidth() // Span width
-                            .padding(12.dp), // 12dp inner padding
-                        verticalArrangement = Arrangement.spacedBy(6.dp) // Space rows 6dp apart
-                    ) { // Begin banner Column
-                        Row( // Top row: Icon, Task Title, Target File, and Dismiss button if finished
-                            modifier = Modifier.fillMaxWidth(), // Span full width
-                            verticalAlignment = Alignment.CenterVertically, // Center vertically
-                            horizontalArrangement = Arrangement.SpaceBetween // Push title and dismiss button apart
-                        ) { // Begin top row
-                            Row( // Group icon and titles horizontally
-                                verticalAlignment = Alignment.CenterVertically, // Center vertically
-                                horizontalArrangement = Arrangement.spacedBy(8.dp), // Space 8dp apart
-                                modifier = Modifier.weight(1f) // Share available width
-                            ) { // Begin icon and title group
-                                if (!task.isCompleted && !task.isError) { // Show spinning indicator while active
-                                    CircularProgressIndicator( // Render compact spinner
-                                        modifier = Modifier.size(18.dp), // 18dp size
-                                        strokeWidth = 2.dp, // 2dp stroke
-                                        color = MaterialTheme.colorScheme.primary // Primary tint
-                                    ) // End CircularProgressIndicator
-                                } else if (task.isCompleted) { // Show checkmark when completed
-                                    Text( // Render green checkmark
-                                        text = "✓", // Checkmark symbol
-                                        color = Color(0xFF2E7D32), // Forest green
-                                        fontWeight = FontWeight.Bold, // Bold
-                                        fontSize = 18.sp // 18sp size
-                                    ) // End checkmark Text
-                                } else { // Show exclamation on error
-                                    Text( // Render red exclamation
-                                        text = "⚠", // Warning symbol
-                                        color = MaterialTheme.colorScheme.error, // Error color
-                                        fontWeight = FontWeight.Bold, // Bold
-                                        fontSize = 18.sp // 18sp size
-                                    ) // End exclamation Text
-                                } // End status icon conditional
-
-                                Column { // Stack title and document name
-                                    Text( // Display task type and completion state
-                                        text = when { // Select heading
-                                            task.isCompleted -> "${task.type.displayName} Complete!" // Success heading
-                                            task.isError -> "${task.type.displayName} Failed" // Error heading
-                                            else -> "⚡ ${task.type.displayName} (Running in Background)" // Active heading
-                                        }, // End heading text
-                                        fontWeight = FontWeight.Bold, // Bold
-                                        fontSize = 13.sp, // 13sp font size
-                                        color = when { // Select title color
-                                            task.isCompleted -> Color(0xFF2E7D32) // Forest green
-                                            task.isError -> MaterialTheme.colorScheme.error // Error red
-                                            else -> MaterialTheme.colorScheme.primary // Primary brand
-                                        } // End color
-                                    ) // End task title Text
-                                    Text( // Display document and target filenames
-                                        text = task.targetFileName?.let { "${task.documentName} → $it" } ?: task.documentName, // Format filenames
-                                        style = MaterialTheme.typography.bodySmall, // Small body typography
-                                        maxLines = 1, // Single line
-                                        overflow = TextOverflow.Ellipsis // Ellipsize long names
-                                    ) // End document name Text
-                                } // End title Column
-                            } // End icon and title group
-
-                            if (task.isCompleted || task.isError) { // Provide dismiss action when task is finished
-                                TextButton( // Render Dismiss button
-                                    onClick = { BackgroundProcessingManager.clearTask() }, // Clear task state
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp) // Tight padding
-                                ) { // Begin Dismiss content
-                                    Text("Dismiss", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) // Dismiss label
-                                } // End Dismiss TextButton
-                            } // End dismiss action conditional
-                        } // End top row
-
-                        Text( // Display live status description from background service
-                            text = task.statusMessage, // Live message
-                            style = MaterialTheme.typography.bodySmall, // Small typography
-                            fontWeight = FontWeight.Medium, // Medium weight
-                            color = MaterialTheme.colorScheme.onSurfaceVariant // Muted color
-                        ) // End status Text
-
-                        if (!task.isCompleted && !task.isError) { // Show progress bar and notification notice while running
-                            if (task.totalPages > 0) { // Show deterministic progress bar when total pages known
-                                LinearProgressIndicator( // Render progress indicator
-                                    progress = { (task.currentPage.toFloat() / task.totalPages.toFloat()).coerceIn(0f, 1f) }, // Compute fraction lambda
-                                    modifier = Modifier // Fill width with 4dp height
-                                        .fillMaxWidth() // Full width
-                                        .height(4.dp) // 4dp bar height
-                                        .clip(RoundedCornerShape(2.dp)) // Round bar ends
-                                ) // End LinearProgressIndicator
-                            } else { // Show indeterminate progress bar if page count unknown
-                                LinearProgressIndicator( // Render indeterminate progress bar
-                                    modifier = Modifier // Fill width with 4dp height
-                                        .fillMaxWidth() // Full width
-                                        .height(4.dp) // 4dp bar height
-                                        .clip(RoundedCornerShape(2.dp)) // Round bar ends
-                                ) // End indeterminate LinearProgressIndicator
-                            } // End deterministic vs indeterminate conditional
-
-                            Row( // Notification status notice row
-                                verticalAlignment = Alignment.CenterVertically, // Center vertically
-                                horizontalArrangement = Arrangement.spacedBy(4.dp) // Space 4dp apart
-                            ) { // Begin notice Row
-                                Text( // Display phone status bar notification reminder
-                                    text = "🔔 Active notification running on phone • Safe to close or leave app", // Status notice text
-                                    style = MaterialTheme.typography.labelSmall, // Small label style
-                                    color = MaterialTheme.colorScheme.primary, // Primary tint
-                                    fontSize = 10.sp // 10sp size
-                                ) // End notice Text
-                            } // End notice Row
-                        } // End running progress conditional
-                    } // End banner Column
-                } // End banner Surface
-            } // End activeBgTask conditional
+            // Static, non-floating ongoing document processing & background model download panel
+            // (ONLY rendered in normal layout flow inside Saved Documents view; never floats over UI!)
+            SavedDocumentsActivityPanel(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+            )
 
             // Horizontally Scrollable Capabilities Hub Bar (OCR -> PDF-to-DOCX -> Translation -> Importing by importance)
             Surface( // Render frosted rounded surface card hosting the slidable capabilities hub
@@ -1323,26 +1195,27 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                     ) // End of Translate Document AlertDialog
                 } // End of documentToTranslate dialog block
 
-                // OCR Document Dialog for executing offline OCR on any saved PDF or DOCX file
+                // OCR Document Dialog for executing offline OCR on any saved PDF or DOCX file (outputs editable Word .docx only)
                 documentToOcr?.let { doc -> // Display OCR setup dialog when user taps OCR on a document card
-                    var runDocxExport by remember(doc) { mutableStateOf(true) } // Hold checkbox state to export Word .docx alongside PDF
+                    val previewCleanBase = doc.file.nameWithoutExtension.removeSuffix("_OCR") // Compute target base filename without duplicate suffix
+                    val previewOutputName = "${previewCleanBase}_OCR.docx" // Preview editable Word .docx output filename
 
                     AlertDialog( // Render Material 3 OCR setup dialog
                         onDismissRequest = { documentToOcr = null }, // Close dialog on outside tap
                         title = { // Render title with leading OCR icon
                             Row(verticalAlignment = Alignment.CenterVertically) { // Align title icon and text
                                 Icon( // Render document/OCR icon
-                                    painter = painterResource(R.drawable.ic_picture_as_pdf), // Load PDF drawable
+                                    painter = painterResource(R.drawable.ic_picture_as_pdf), // Load document drawable
                                     contentDescription = null, // Decorative icon
                                     tint = MaterialTheme.colorScheme.primary, // Tint icon in primary color
                                     modifier = Modifier.size(24.dp) // Size icon to 24dp
                                 ) // End of OCR Icon
                                 Spacer(modifier = Modifier.width(8.dp)) // Space icon 8dp from title text
-                                Text("Document OCR Engine") // Display dialog heading
+                                Text("Document OCR to Word") // Display dialog heading
                             } // End of title Row
                         }, // End of title slot
-                        text = { // Render document details, engine notice, and export options
-                            Column( // Stack document name, engine summary, and options vertically
+                        text = { // Render document details, engine notice, and Word-only export notice
+                            Column( // Stack document name, engine summary, and output details vertically
                                 modifier = Modifier // Fill dialog width with scroll support
                                     .fillMaxWidth() // Span full width
                                     .verticalScroll(rememberScrollState()), // Enable smooth scrolling
@@ -1360,52 +1233,73 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                     modifier = Modifier.fillMaxWidth() // Span full dialog width
                                 ) { // Begin engine card Surface
                                     Column(modifier = Modifier.padding(10.dp)) { // Pad engine details by 10dp
-                                        if (engineMode == ProcessingEngine.AI && aiModelManager.isModelReady) { // AI engine mode active
-                                            Text( // Display active AI model engine header
-                                                text = "✦ AI Two-Stage Hybrid OCR Active (${aiModelManager.selectedModelType.value.displayName})", // Two-Stage Hybrid engine name
-                                                style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
-                                                fontWeight = FontWeight.Bold, // Render in bold
-                                                color = CaramelAccent // Tint in caramel accent
-                                            ) // End of AI engine header Text
-                                            Spacer(modifier = Modifier.height(4.dp)) // Space header 4dp from details
-                                            Text( // Explain AI OCR routing rules
-                                                text = "• Stage 1: Google ML Kit (Devanagari + Latin) extracts accurate characters and lines.\n• Stage 2: IndicDocLayout segments 37 structural classes, reading order, and table grids.", // Two-Stage Hybrid Pipeline explanation
-                                                style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
-                                            ) // End of AI routing explanation Text
-                                        } else { // ML Kit engine mode active
-                                            Text( // Display ML Kit engine header
-                                                text = "⚡ Google ML Kit Neural OCR Active", // ML Kit engine name
-                                                style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
-                                                fontWeight = FontWeight.Bold, // Render in bold
-                                                color = MaterialTheme.colorScheme.primary // Tint in primary color
-                                            ) // End of ML Kit header Text
-                                            Spacer(modifier = Modifier.height(4.dp)) // Space header 4dp from details
-                                            Text( // Explain ML Kit multi-script capability
-                                                text = "• Fast offline neural recognition across Latin and all Indic scripts (Hindi, Marathi, Gujarati, Bangla, Kannada, Tamil, Telugu).", // ML Kit explanation
-                                                style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
-                                            ) // End of ML Kit explanation Text
+                                        when { // Display active engine summary matching all 3 processing modes
+                                            engineMode == ProcessingEngine.AI && aiModelManager.isModelReady -> { // AI VLM engine mode active
+                                                Text( // Display active AI model engine header
+                                                    text = "✦ AI Two-Stage Hybrid OCR Active (${aiModelManager.selectedModelType.value.displayName})", // Active AI VLM name
+                                                    style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
+                                                    fontWeight = FontWeight.Bold, // Render in bold
+                                                    color = CaramelAccent // Tint in caramel accent
+                                                ) // End of AI engine header Text
+                                                Spacer(modifier = Modifier.height(4.dp)) // Space header 4dp from details
+                                                Text( // Explain AI OCR routing rules
+                                                    text = "• Stage 1: Google ML Kit + Tesseract verification extracts printed lines.\n• Stage 2: ${aiModelManager.selectedLayoutModelType.value.displayName} segments layout, tables, and reading order.\n• Stage 3: On-device VLM rescues low-confidence and handwritten text.", // AI pipeline explanation
+                                                    style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
+                                                ) // End of AI routing explanation Text
+                                            } // End AI engine branch
+                                            engineMode == ProcessingEngine.TESSERACT -> { // Pure Tesseract + Leptonica + Neural Layout mode active
+                                                Text( // Display Tesseract engine header
+                                                    text = "◈ Tesseract + Leptonica + Neural Layout Active", // Tesseract engine name
+                                                    style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
+                                                    fontWeight = FontWeight.Bold, // Render in bold
+                                                    color = MaterialTheme.colorScheme.primary // Tint in primary color
+                                                ) // End of Tesseract header Text
+                                                Spacer(modifier = Modifier.height(4.dp)) // Space header 4dp from details
+                                                Text( // Explain Tesseract pipeline
+                                                    text = "• Pure Tesseract 4.9.0 + Leptonica OCR paired with ${aiModelManager.selectedLayoutModelType.value.displayName} layout analysis (zero ML Kit).", // Tesseract explanation
+                                                    style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
+                                                ) // End of Tesseract explanation Text
+                                            } // End Tesseract engine branch
+                                            else -> { // Hybrid ML Kit + Tesseract engine mode active
+                                                Text( // Display Hybrid ML Kit + Tesseract engine header
+                                                    text = "⚡ Hybrid ML Kit + Tesseract OCR Active", // Hybrid engine name
+                                                    style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
+                                                    fontWeight = FontWeight.Bold, // Render in bold
+                                                    color = MaterialTheme.colorScheme.primary // Tint in primary color
+                                                ) // End of ML Kit header Text
+                                                Spacer(modifier = Modifier.height(4.dp)) // Space header 4dp from details
+                                                Text( // Explain Hybrid ML Kit + Tesseract capability
+                                                    text = "• Fast offline ML Kit neural OCR (Devanagari + Latin) with targeted Tesseract verification and OpenCV image conditioning.", // Hybrid explanation
+                                                    style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
+                                                ) // End of ML Kit explanation Text
+                                            } // End Hybrid engine branch
                                         } // End of engine conditional
                                     } // End of engine card Column
                                 } // End of engine card Surface
 
-                                Row( // Clickable checkbox row to also generate Word .docx alongside PDF
-                                    modifier = Modifier // Fill dialog width and toggle checkbox on tap
-                                        .fillMaxWidth() // Span full dialog width
-                                        .clickable { runDocxExport = !runDocxExport }, // Toggle runDocxExport flag
-                                    verticalAlignment = Alignment.CenterVertically // Center checkbox and label vertically
-                                ) { // Begin DOCX export checkbox Row
-                                    Checkbox( // Render Material 3 Checkbox
-                                        checked = runDocxExport, // Bind runDocxExport boolean
-                                        onCheckedChange = { runDocxExport = it } // Update flag on toggle
-                                    ) // End of Checkbox
-                                    Spacer(modifier = Modifier.width(4.dp)) // Space checkbox 4dp from label
-                                    Text( // Display option label
-                                        text = "Also generate Word .docx with OCR", // Checkbox label text
-                                        style = MaterialTheme.typography.bodyMedium // Use bodyMedium typography
-                                    ) // End of option label Text
-                                } // End of DOCX export checkbox Row
+                                Surface( // Render clear notice that OCR outputs editable Word .docx only (no duplicate PDF)
+                                    shape = RoundedCornerShape(8.dp), // Round notice corners
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f), // Tint notice softly
+                                    modifier = Modifier.fillMaxWidth() // Span full dialog width
+                                ) { // Begin Word-only output Surface
+                                    Column(modifier = Modifier.padding(10.dp)) { // Pad notice by 10dp
+                                        Text( // Display output Word filename
+                                            text = "Output: $previewOutputName", // Show exact Word filename
+                                            style = MaterialTheme.typography.labelMedium, // Use labelMedium typography
+                                            fontWeight = FontWeight.Bold, // Render in bold
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer // Use readable contrast color
+                                        ) // End output filename Text
+                                        Spacer(modifier = Modifier.height(2.dp)) // Space title 2dp from caption
+                                        Text( // Clarify editable Word-only output behavior
+                                            text = "Creates an editable, selectable Word (.docx) file only — no duplicate PDF is generated.", // Clarify no duplicate PDF
+                                            style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant // Use muted description color
+                                        ) // End output description Text
+                                    } // End Word-only output Column
+                                } // End Word-only output Surface
                             } // End of OCR dialog Column
                         }, // End of text slot
                         confirmButton = { // Actions to run OCR in background or foreground
@@ -1413,41 +1307,121 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 OutlinedButton( // Render button to run OCR on screen in foreground
                                     onClick = { // Start foreground OCR
                                         val targetDoc = doc // Capture target document
-                                        val exportDocx = runDocxExport // Capture export DOCX flag
                                         documentToOcr = null // Dismiss setup dialog
 
-                                        coroutineScope.launch { // Launch background OCR coroutine
+                                        coroutineScope.launch { // Launch foreground OCR coroutine with live notification bar telemetry
+                                            val fgTaskId = "fg_ocr_${System.currentTimeMillis()}"
+                                            val cleanBase = targetDoc.file.nameWithoutExtension.removeSuffix("_OCR")
+                                            val outputBaseName = "${cleanBase}_OCR"
+                                            val targetOutName = "${outputBaseName}.docx"
                                             try { // Guard OCR execution against errors
                                                 isOcrProcessing = true // Show progress dialog
                                                 ocrProgressText = "Reading pages from ${targetDoc.name}..." // Update initial status
-                                                val isPdf = targetDoc.file.extension.equals("pdf", ignoreCase = true) // Check if input is PDF
+                                                BackgroundProcessingManager.updateTask(
+                                                    BackgroundProcessingTask(
+                                                        id = fgTaskId,
+                                                        type = BackgroundTaskType.OCR,
+                                                        documentName = targetDoc.name,
+                                                        targetFileName = targetOutName,
+                                                        statusMessage = ocrProgressText
+                                                    )
+                                                )
+                                                val isPdf = DocumentImportService.isPdfFile(targetDoc.file, targetDoc.name) // Detect PDF via extension OR %PDF- magic bytes
                                                 val pages = if (isPdf) { // Render PDF pages and run OCR
                                                     importService.importPdfForOcr(targetDoc.file) { current, total -> // Receive per-page progress
                                                         ocrProgressText = "Running OCR on page $current of $total..." // Update progress text
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTaskId,
+                                                                type = BackgroundTaskType.OCR,
+                                                                documentName = targetDoc.name,
+                                                                targetFileName = targetOutName,
+                                                                currentPage = current,
+                                                                totalPages = total,
+                                                                statusMessage = ocrProgressText
+                                                            )
+                                                        )
                                                     } // End of importPdfForOcr call
                                                 } else { // Extract DOCX pages and run OCR
                                                     importService.importDocxForOcr(targetDoc.file) { current, total -> // Receive per-page progress
                                                         ocrProgressText = "Running OCR on page $current of $total..." // Update progress text
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTaskId,
+                                                                type = BackgroundTaskType.OCR,
+                                                                documentName = targetDoc.name,
+                                                                targetFileName = targetOutName,
+                                                                currentPage = current,
+                                                                totalPages = total,
+                                                                statusMessage = ocrProgressText
+                                                            )
+                                                        )
                                                     } // End of importDocxForOcr call
                                                 } // End of PDF vs DOCX branch
 
                                                 if (pages.isEmpty()) { // Handle case where no pages could be rendered
-                                                    Toast.makeText(context, "Could not extract pages from document", Toast.LENGTH_LONG).show() // Show error Toast
-                                                } else { // Save OCR-enhanced output document
-                                                    ocrProgressText = "Saving OCR document..." // Update saving status
-                                                    val cleanBase = targetDoc.file.nameWithoutExtension.removeSuffix("_OCR") // Strip previous OCR suffix
-                                                    val outputBaseName = "${cleanBase}_OCR" // Construct output base filename
-                                                    if (exportDocx) { // Save both PDF and DOCX
-                                                        pdfService.saveBothPdfAndDocxToDocuments(pages, customName = outputBaseName) // Save both files
-                                                    } else { // Save PDF only
-                                                        pdfService.savePdfToDocuments(pages, customName = outputBaseName) // Save PDF file
-                                                    } // End exportDocx conditional
-                                                    Toast.makeText(context, "OCR Complete! Saved $outputBaseName", Toast.LENGTH_LONG).show() // Show success Toast
-                                                    refreshDocuments() // Reload documents list asynchronously
+                                                    val detail = importService.lastImportError?.let { ": $it" }.orEmpty()
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = fgTaskId,
+                                                            type = BackgroundTaskType.OCR,
+                                                            documentName = targetDoc.name,
+                                                            statusMessage = "Could not extract pages from ${targetDoc.name}$detail",
+                                                            isError = true,
+                                                            errorMessage = importService.lastImportError ?: "Empty pages"
+                                                        )
+                                                    )
+                                                    Toast.makeText(context, "Could not extract pages from ${targetDoc.name}$detail", Toast.LENGTH_LONG).show() // Show error Toast
+                                                } else { // Save editable Word .docx ONLY (never create a duplicate PDF)
+                                                    ocrProgressText = "Saving editable Word (.docx)..." // Update saving status
+                                                    val savedDocx = pdfService.saveDocxToDocuments(pages, customName = outputBaseName) // Save editable Word .docx only
+                                                    if (savedDocx == null || !savedDocx.exists() || savedDocx.length() == 0L) {
+                                                        val saveErr = pdfService.lastSaveError?.let { ": $it" }.orEmpty()
+                                                        val errMsg = "Could not save Word (.docx)$saveErr"
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTaskId,
+                                                                type = BackgroundTaskType.OCR,
+                                                                documentName = targetDoc.name,
+                                                                statusMessage = errMsg,
+                                                                isError = true,
+                                                                errorMessage = errMsg
+                                                            )
+                                                        )
+                                                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                                                    } else {
+                                                        val savedName = savedDocx.name // Verified written filename for Toast
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTaskId,
+                                                                type = BackgroundTaskType.OCR,
+                                                                documentName = targetDoc.name,
+                                                                targetFileName = savedName,
+                                                                currentPage = pages.size,
+                                                                totalPages = pages.size,
+                                                                statusMessage = "Saved editable Word $savedName",
+                                                                isCompleted = true
+                                                            )
+                                                        )
+                                                        Toast.makeText(context, "OCR Complete! Saved $savedName", Toast.LENGTH_LONG).show() // Show success Toast
+                                                        refreshDocuments() // Reload documents list asynchronously
+                                                    }
                                                 } // End pages empty check
-                                            } catch (e: Exception) { // Handle unexpected OCR errors
+                                            } catch (e: Throwable) { // Handle Exception AND Error (e.g., OOM) cleanly
+                                                if (e is kotlinx.coroutines.CancellationException) throw e
                                                 e.printStackTrace() // Log stack trace
-                                                Toast.makeText(context, "OCR failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show() // Show failure Toast
+                                                val msg = e.localizedMessage ?: e.javaClass.simpleName
+                                                BackgroundProcessingManager.updateTask(
+                                                    BackgroundProcessingTask(
+                                                        id = fgTaskId,
+                                                        type = BackgroundTaskType.OCR,
+                                                        documentName = targetDoc.name,
+                                                        statusMessage = "OCR failed: $msg",
+                                                        isError = true,
+                                                        errorMessage = msg
+                                                    )
+                                                )
+                                                Toast.makeText(context, "OCR failed: $msg", Toast.LENGTH_LONG).show() // Show failure Toast
                                             } finally { // Always dismiss progress dialog
                                                 isOcrProcessing = false // Hide progress dialog
                                             } // End try-catch-finally
@@ -1457,13 +1431,12 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                     Text("Run on Screen") // Screen action label
                                 } // End OutlinedButton
 
-                                Button( // Primary button launching background OCR service
+                                Button( // Primary button launching background OCR service (outputs Word .docx only)
                                     onClick = { // Start background OCR task
                                         val targetDoc = doc // Capture target document
-                                        val exportDocx = runDocxExport // Capture export preference
                                         documentToOcr = null // Dismiss dialog
-                                        BackgroundProcessingManager.startBackgroundOcr(context, targetDoc.file, exportDocx) // Launch Foreground Service
-                                        Toast.makeText(context, "Starting OCR on ${targetDoc.name} in background! Check notification bar.", Toast.LENGTH_LONG).show() // Show Toast
+                                        BackgroundProcessingManager.startBackgroundOcr(context, targetDoc.file, true) // Launch Foreground Service (Word .docx only)
+                                        Toast.makeText(context, "Starting OCR to Word (.docx) on ${targetDoc.name} in background! Check notification bar.", Toast.LENGTH_LONG).show() // Show Toast
                                     } // End background onClick
                                 ) { // Begin Button content
                                     Text("Run in Background") // Background CTA label
@@ -1659,35 +1632,118 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         .fillMaxWidth() // Span full dialog width
                                         .clickable { // Run offline OCR on imported PDF/DOCX and delete tempFile in finally
                                             pendingImport = null // Dismiss Import dialog before showing progress dialog
-                                            coroutineScope.launch { // Launch coroutine for multi-page OCR and file generation
+                                            coroutineScope.launch { // Launch coroutine for multi-page OCR and Word-only generation
+                                                val impTaskId = "imp_ocr_${System.currentTimeMillis()}"
+                                                val cleanBase = displayName.substringBeforeLast(".").replace(SANITIZE_IMPORT_REGEX, "_")
+                                                val baseName = "Imported_OCR_$cleanBase"
                                                 try { // Guard OCR extraction and document generation
                                                     isImportProcessing = true // Show modal processing dialog
                                                     importStatusText = "Reading document pages..." // Set initial status text
-                                                    val isPdf = tempFile.extension.equals("pdf", ignoreCase = true) || displayName.endsWith(".pdf", ignoreCase = true) // Detect PDF vs DOCX input
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = impTaskId,
+                                                            type = BackgroundTaskType.IMPORT_OCR,
+                                                            documentName = displayName,
+                                                            targetFileName = "${baseName}.docx",
+                                                            statusMessage = importStatusText
+                                                        )
+                                                    )
+                                                    val isPdf = DocumentImportService.isPdfFile(tempFile, displayName) // Detect PDF via extension OR %PDF- magic bytes
                                                     val pages = if (isPdf) { // Render PDF pages and run offline OCR
                                                         importService.importPdfForOcr(tempFile) { current, total -> // Receive per-page OCR progress updates
                                                             importStatusText = "Running Offline OCR on page $current of $total..." // Update live progress caption
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = impTaskId,
+                                                                    type = BackgroundTaskType.IMPORT_OCR,
+                                                                    documentName = displayName,
+                                                                    targetFileName = "${baseName}.docx",
+                                                                    currentPage = current,
+                                                                    totalPages = total,
+                                                                    statusMessage = importStatusText
+                                                                )
+                                                            )
                                                         } // End of importPdfForOcr call
                                                     } else { // Extract DOCX content/images and run offline OCR
                                                         importService.importDocxForOcr(tempFile) { current, total -> // Receive per-page DOCX progress updates
                                                             importStatusText = "Extracting & OCRing page $current of $total..." // Update live progress caption
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = impTaskId,
+                                                                    type = BackgroundTaskType.IMPORT_OCR,
+                                                                    documentName = displayName,
+                                                                    targetFileName = "${baseName}.docx",
+                                                                    currentPage = current,
+                                                                    totalPages = total,
+                                                                    statusMessage = importStatusText
+                                                                )
+                                                            )
                                                         } // End of importDocxForOcr call
                                                     } // End of PDF vs DOCX import branch
 
                                                     if (pages.isEmpty()) { // Alert user when document contained no extractable pages or text
-                                                        Toast.makeText(context, "No text or pages could be extracted", Toast.LENGTH_LONG).show() // Show empty result Toast
-                                                    } else { // Generate searchable PDF and formatted Word .docx in Documents/ScanOCR
-                                                        importStatusText = "Generating Searchable PDF & Word .docx..." // Update progress status
-                                                        val cleanBase = displayName.substringBeforeLast(".").replace(SANITIZE_IMPORT_REGEX, "_") // Sanitize base name with pre-compiled regex
-                                                        val baseName = "Imported_OCR_$cleanBase" // Prefix output base name with Imported_OCR_
-                                                        val (savedPdf, savedDocx) = pdfService.saveBothPdfAndDocxToDocuments(pages, baseName) // Save both PDF and DOCX off UI thread
-                                                        val savedName = savedDocx?.name ?: savedPdf?.name ?: "document" // Pick representative saved filename for Toast
-                                                        Toast.makeText(context, "OCR Complete! Saved $savedName", Toast.LENGTH_LONG).show() // Confirm OCR completion
-                                                        refreshDocuments() // Reload gallery asynchronously
+                                                        val detail = importService.lastImportError?.let { ": $it" }.orEmpty()
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = impTaskId,
+                                                                type = BackgroundTaskType.IMPORT_OCR,
+                                                                documentName = displayName,
+                                                                statusMessage = "Could not extract pages$detail",
+                                                                isError = true,
+                                                                errorMessage = importService.lastImportError ?: "Empty document"
+                                                            )
+                                                        )
+                                                        Toast.makeText(context, "Could not extract pages$detail", Toast.LENGTH_LONG).show() // Show diagnostic error Toast
+                                                    } else { // Generate editable Word .docx ONLY in Documents/ScanOCR (no duplicate PDF)
+                                                        importStatusText = "Generating editable Word .docx..." // Update progress status
+                                                        val savedDocx = pdfService.saveDocxToDocuments(pages, baseName) // Save editable Word .docx only
+                                                        if (savedDocx == null || !savedDocx.exists() || savedDocx.length() == 0L) {
+                                                            val saveErr = pdfService.lastSaveError?.let { ": $it" }.orEmpty()
+                                                            val errMsg = "Could not save Word (.docx)$saveErr"
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = impTaskId,
+                                                                    type = BackgroundTaskType.IMPORT_OCR,
+                                                                    documentName = displayName,
+                                                                    statusMessage = errMsg,
+                                                                    isError = true,
+                                                                    errorMessage = errMsg
+                                                                )
+                                                            )
+                                                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                                                        } else {
+                                                            val savedName = savedDocx.name // Verified written Word filename for Toast
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = impTaskId,
+                                                                    type = BackgroundTaskType.IMPORT_OCR,
+                                                                    documentName = displayName,
+                                                                    targetFileName = savedName,
+                                                                    currentPage = pages.size,
+                                                                    totalPages = pages.size,
+                                                                    statusMessage = "Saved editable Word $savedName",
+                                                                    isCompleted = true
+                                                                )
+                                                            )
+                                                            Toast.makeText(context, "OCR Complete! Saved $savedName", Toast.LENGTH_LONG).show() // Confirm OCR completion
+                                                            refreshDocuments() // Reload gallery asynchronously
+                                                        }
                                                     } // End of pages empty check
-                                                } catch (e: Exception) { // Handle OCR or generation errors cleanly
+                                                } catch (e: Throwable) { // Handle Exception AND Error (e.g., OOM) cleanly
+                                                    if (e is kotlinx.coroutines.CancellationException) throw e
                                                     e.printStackTrace() // Log stack trace
-                                                    Toast.makeText(context, "OCR processing failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show() // Show error Toast
+                                                    val msg = e.localizedMessage ?: e.javaClass.simpleName
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = impTaskId,
+                                                            type = BackgroundTaskType.IMPORT_OCR,
+                                                            documentName = displayName,
+                                                            statusMessage = "OCR failed: $msg",
+                                                            isError = true,
+                                                            errorMessage = msg
+                                                        )
+                                                    )
+                                                    Toast.makeText(context, "OCR processing failed: $msg", Toast.LENGTH_LONG).show() // Show error Toast
                                                 } finally { // Always hide progress dialog and delete temporary cache file
                                                     withContext(Dispatchers.IO) { // Delete tempFile on background IO thread
                                                         if (tempFile.exists()) tempFile.delete() // Remove temporary cached file
@@ -1700,7 +1756,7 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 ) { // Begin Option 2 Card content
                                     Column(modifier = Modifier.padding(12.dp)) { // Pad Option 2 description by 12dp
                                         Text("2. Perform Offline OCR", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary) // Render Option 2 title
-                                        Text("Extracts text with Hindi/Devanagari/Latin models, creates Searchable PDF & Word .docx.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) // Render Option 2 subtitle
+                                        Text("Extracts text with Hindi/Devanagari/Latin models and creates an editable Word .docx file only.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) // Render Option 2 subtitle
                                     } // End of Option 2 Column
                                 } // End of Option 2 Card
 

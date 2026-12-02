@@ -269,6 +269,141 @@ object DocLayoutYoloPostProcessor { // Pure-JVM DocLayout-YOLO tensor decoder & 
 } // Close DocLayoutYoloPostProcessor
 
 /**
+ * Pure-JVM post-processor for **Bodhan AI / AI4Bharat `IndicDocLayout` (`PPDocLayoutV3` RT-DETR)**
+ * INT8 ONNX (`1024x1024` RGB `[0..1]`, 37 Indian-document layout classes + learned pairwise
+ * reading-order matrix `order_logits`). 100% unit-testable on host JVM.
+ */
+object BodhanIndicLayoutPostProcessor { // Pure-JVM Bodhan AI IndicDocLayout 37-class + reading-order decoder
+
+    const val DEFAULT_CONF_THRESHOLD = 0.35f
+    const val TABLE_CONF_THRESHOLD = 0.30f
+    const val FIGURE_CONF_THRESHOLD = 0.32f
+
+    // Exact fixed 37-class label order from bodhan-ai/indic-ocr (idp_model_labels.py)
+    val CLASSES_37 = arrayOf(
+        "Question", "Paragraph", "Answer", "List", "Title", "Section-title", "Equation", "Table",
+        "Diagram", "Image", "MCQ", "Infobox", "Sub-section-title", "Expression", "Image-caption",
+        "Placeholder-text", "Chart", "Solved-example", "Footnote", "Table-caption",
+        "Sub-sub-section-title", "Footer", "Header", "Code", "Page-number", "Chapter-title",
+        "Chapter-end-section", "Folio", "Reference", "Table-of-contents", "Index", "Advertisement",
+        "Author", "Dateline", "Contact-info", "Website-link", "Flag"
+    )
+
+    fun mapBodhanClass(classId: Int): LayoutCategory? = when (classId) {
+        4, 25 -> LayoutCategory.TITLE // Title, Chapter-title
+        5 -> LayoutCategory.SECTION_HEADING // Section-title
+        12, 20 -> LayoutCategory.SUB_HEADING // Sub-section-title, Sub-sub-section-title
+        7, 29, 30 -> LayoutCategory.TABLE // Table, Table-of-contents, Index
+        8, 9, 36 -> LayoutCategory.FIGURE // Diagram, Image, Flag
+        16 -> LayoutCategory.CHART // Chart
+        6, 13 -> LayoutCategory.EQUATION // Equation, Expression
+        14, 19 -> LayoutCategory.CAPTION // Image-caption, Table-caption
+        22, 27, 33 -> LayoutCategory.HEADER // Header, Folio, Dateline
+        21 -> LayoutCategory.FOOTER // Footer
+        24 -> LayoutCategory.PAGE_NUMBER // Page-number
+        18, 28 -> LayoutCategory.FOOTNOTE // Footnote, Reference
+        3, 10 -> LayoutCategory.LIST_ITEM // List, MCQ
+        0, 1, 2, 11, 15, 17, 23, 26, 31, 32, 34, 35 -> LayoutCategory.PARAGRAPH
+        else -> null
+    }
+
+    private fun thresholdForBodhanClass(classId: Int): Float = when (classId) {
+        7, 29, 30 -> TABLE_CONF_THRESHOLD
+        8, 9, 16, 36 -> FIGURE_CONF_THRESHOLD
+        else -> DEFAULT_CONF_THRESHOLD
+    }
+
+    private fun sigmoid(x: Float): Float = (1.0 / (1.0 + kotlin.math.exp(-x.toDouble().coerceIn(-40.0, 40.0)))).toFloat()
+
+    /**
+     * Decodes Bodhan AI `IndicDocLayout` outputs (`logits [N, 37]`, `pred_boxes [N, 4]` normalized
+     * `[cx, cy, w, h]`, optional `order_logits [N, N]` pairwise precedence) into ordered pixel boxes.
+     */
+    fun decodeBodhanDetections(
+        logits: Array<FloatArray>,
+        predBoxes: Array<FloatArray>,
+        orderLogits: Array<FloatArray>?,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        val count = min(logits.size, predBoxes.size)
+        if (count == 0) return emptyList()
+
+        data class KeptItem(val queryIdx: Int, val box: LayoutBoundingBox)
+        val kept = ArrayList<KeptItem>(32)
+        for (i in 0 until count) {
+            val rowLogits = logits[i]
+            val rowBox = predBoxes[i]
+            if (rowLogits.isEmpty() || rowBox.size < 4) continue
+
+            var bestClass = 0
+            var bestProb = -1f
+            for (c in rowLogits.indices) {
+                val p = sigmoid(rowLogits[c])
+                if (p > bestProb) {
+                    bestProb = p
+                    bestClass = c
+                }
+            }
+            if (bestProb < thresholdForBodhanClass(bestClass)) continue
+            val cat = mapBodhanClass(bestClass) ?: continue
+
+            val cx = rowBox[0]
+            val cy = rowBox[1]
+            val bw = rowBox[2]
+            val bh = rowBox[3]
+            val x1 = ((cx - bw * 0.5f) * origW).roundToInt().coerceIn(0, origW - 1)
+            val y1 = ((cy - bh * 0.5f) * origH).roundToInt().coerceIn(0, origH - 1)
+            val x2 = ((cx + bw * 0.5f) * origW).roundToInt().coerceIn(x1 + 1, origW)
+            val y2 = ((cy + bh * 0.5f) * origH).roundToInt().coerceIn(y1 + 1, origH)
+            if (x2 - x1 < 8 || y2 - y1 < 8) continue
+
+            kept.add(KeptItem(i, LayoutBoundingBox(x1, y1, x2, y2, cat, bestProb)))
+        }
+        if (kept.isEmpty()) return emptyList()
+
+        // Pairwise reading-order voting over kept queries when order_logits is present
+        val orderedItems = if (orderLogits != null && orderLogits.size >= count && kept.size >= 2) {
+            val winCounts = IntArray(kept.size)
+            for (a in kept.indices) {
+                val qa = kept[a].queryIdx
+                val rowA = orderLogits.getOrNull(qa) ?: continue
+                for (b in kept.indices) {
+                    if (a == b) continue
+                    val qb = kept[b].queryIdx
+                    val score = if (qa < qb) {
+                        rowA.getOrNull(qb) ?: 0f
+                    } else {
+                        -(orderLogits.getOrNull(qb)?.getOrNull(qa) ?: 0f)
+                    }
+                    if (score > 0f) winCounts[a]++
+                }
+            }
+            kept.indices.sortedWith(
+                compareByDescending<Int> { winCounts[it] }
+                    .thenBy { kept[it].box.top }
+                    .thenBy { kept[it].box.left }
+            ).mapIndexed { rank, idx ->
+                kept[idx].box.copy(readingOrder = rank + 1)
+            }
+        } else {
+            kept.map { it.box }
+        }
+
+        val nmsKept = DocLayoutYoloPostProcessor.applyClassAwareNms(orderedItems, DocLayoutYoloPostProcessor.NMS_IOU_THRESHOLD)
+        return if (orderLogits != null && orderLogits.size >= count) {
+            nmsKept.sortedWith(
+                compareBy<LayoutBoundingBox> { if (it.readingOrder > 0) it.readingOrder else Int.MAX_VALUE }
+                    .thenBy { it.top }
+                    .thenBy { it.left }
+            ).mapIndexed { rank, box -> box.copy(readingOrder = rank + 1) }
+        } else {
+            nmsKept
+        }
+    }
+} // Close BodhanIndicLayoutPostProcessor
+
+/**
  * **Phase 3 Neural + OpenCV Hybrid Document Layout Engine**:
  * 1. Executes **DocLayout-YOLO-DocStructBench ONNX** (`1024x1024` letterboxed RGB `[0..1]`,
  *    supporting both YOLOv10 `[1, 300, 6]` and transposed `[1, 14, 21504]` + NMS) via Microsoft
@@ -293,7 +428,15 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
     private var ortSession: OrtSession? = null
     private var modelInputW: Int = DEFAULT_INPUT_SIZE
     private var modelInputH: Int = DEFAULT_INPUT_SIZE
+    private var isBodhanIndicModel: Boolean = false
     private var isInitialized = false
+
+    val activeModelKind: String
+        get() = when {
+            !isModelReady -> "OpenCV 4-Signal"
+            isBodhanIndicModel -> "Bodhan AI IndicDocLayout (37-class RT-DETR)"
+            else -> "DocLayout-YOLO ONNX"
+        }
 
     init {
         if (modelFile != null && modelFile.exists() && modelFile.length() > 100_000L) {
@@ -301,7 +444,7 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
         }
     }
 
-    private fun tryInitializeOnnx(file: File) { // Create ORT session and inspect input tensor [1, 3, H, W]
+    private fun tryInitializeOnnx(file: File) { // Create ORT session and inspect input/output metadata
         try {
             val env = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
@@ -309,7 +452,6 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             val session = env.createSession(file.absolutePath, opts)
-            // Dynamically read input height/width from model metadata (default 1024x1024 for DocLayout-YOLO)
             val firstInputInfo = session.inputInfo.values.firstOrNull()?.info as? TensorInfo
             val shape = firstInputInfo?.shape
             if (shape != null && shape.size == 4) {
@@ -320,12 +462,14 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
                     modelInputW = w
                 }
             }
+            val outNames = session.outputNames.map { it.lowercase() }
+            isBodhanIndicModel = outNames.contains("logits") && outNames.contains("pred_boxes")
             this.ortEnv = env
             this.ortSession = session
             this.isInitialized = true
-            Log.i(TAG, "DocLayout-YOLO ONNX loaded: ${file.name} (input=${modelInputW}x${modelInputH})")
+            Log.i(TAG, "$activeModelKind loaded: ${file.name} (input=${modelInputW}x${modelInputH})")
         } catch (e: Throwable) {
-            Log.w(TAG, "Failed to initialize DocLayout-YOLO ONNX (${file.name}): ${e.message}")
+            Log.w(TAG, "Failed to initialize ONNX layout model (${file.name}): ${e.message}")
             this.isInitialized = false
         }
     } // Close tryInitializeOnnx
@@ -377,23 +521,28 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
         val origH = bitmap.height.coerceAtLeast(1)
 
         val transform = LetterboxTransform.compute(origW, origH, modelInputW, modelInputH)
-        val letterboxed = Bitmap.createBitmap(modelInputW, modelInputH, Bitmap.Config.ARGB_8888)
+        val prepared = Bitmap.createBitmap(modelInputW, modelInputH, Bitmap.Config.ARGB_8888)
         val pixels = IntArray(modelInputW * modelInputH)
         try {
-            val canvas = Canvas(letterboxed)
-            canvas.drawColor(Color.rgb(114, 114, 114)) // Standard YOLO letterbox gray padding
-            val dstW = max(1, (origW * transform.scale).roundToInt())
-            val dstH = max(1, (origH * transform.scale).roundToInt())
-            val dstRect = Rect(
-                transform.padX.roundToInt(),
-                transform.padY.roundToInt(),
-                transform.padX.roundToInt() + dstW,
-                transform.padY.roundToInt() + dstH
-            )
-            canvas.drawBitmap(bitmap, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
-            letterboxed.getPixels(pixels, 0, modelInputW, 0, 0, modelInputW, modelInputH)
+            val canvas = Canvas(prepared)
+            if (isBodhanIndicModel) {
+                // Bodhan AI IndicDocLayout (PPDocLayoutV3 / RT-DETR) resizes directly to 1024x1024 RGB [0..1]
+                canvas.drawBitmap(bitmap, null, Rect(0, 0, modelInputW, modelInputH), Paint(Paint.FILTER_BITMAP_FLAG))
+            } else {
+                canvas.drawColor(Color.rgb(114, 114, 114)) // Standard YOLO letterbox gray padding
+                val dstW = max(1, (origW * transform.scale).roundToInt())
+                val dstH = max(1, (origH * transform.scale).roundToInt())
+                val dstRect = Rect(
+                    transform.padX.roundToInt(),
+                    transform.padY.roundToInt(),
+                    transform.padX.roundToInt() + dstW,
+                    transform.padY.roundToInt() + dstH
+                )
+                canvas.drawBitmap(bitmap, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
+            }
+            prepared.getPixels(pixels, 0, modelInputW, 0, 0, modelInputW, modelInputH)
         } finally {
-            if (!letterboxed.isRecycled) letterboxed.recycle()
+            if (!prepared.isRecycled) prepared.recycle()
         }
 
         // Convert ARGB -> RGB planar [1, 3, H, W] strictly in [0.0f, 1.0f]
@@ -415,13 +564,17 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
             floatBuffer,
             longArrayOf(1L, 3L, modelInputH.toLong(), modelInputW.toLong())
         )
-        val firstInputName = session.inputNames.firstOrNull() ?: "images"
+        val firstInputName = session.inputNames.firstOrNull() ?: if (isBodhanIndicModel) "pixel_values" else "images"
         val inputsMap = mapOf(firstInputName to inputTensor)
 
         return try {
             val results = session.run(inputsMap)
             try {
-                parseYoloOnnxOutputs(results, transform, origW, origH)
+                if (isBodhanIndicModel) {
+                    parseBodhanIndicOutputs(results, origW, origH)
+                } else {
+                    parseYoloOnnxOutputs(results, transform, origW, origH)
+                }
             } finally {
                 results.close()
             }
@@ -429,6 +582,47 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
             inputTensor.close()
         }
     } // Close runDocLayoutYoloInference
+
+    private fun unwrap2dFloatMatrix(rawVal: Any?): Array<FloatArray>? = when (rawVal) {
+        is Array<*> -> {
+            val first = rawVal.firstOrNull()
+            when (first) {
+                is Array<*> -> {
+                    @Suppress("UNCHECKED_CAST")
+                    first as? Array<FloatArray>
+                }
+                is FloatArray -> {
+                    @Suppress("UNCHECKED_CAST")
+                    rawVal as? Array<FloatArray>
+                }
+                else -> null
+            }
+        }
+        else -> null
+    }
+
+    private fun parseBodhanIndicOutputs( // Decode Bodhan AI IndicDocLayout (logits, pred_boxes, order_logits)
+        results: OrtSession.Result,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        var logitsMat: Array<FloatArray>? = null
+        var boxesMat: Array<FloatArray>? = null
+        var orderMat: Array<FloatArray>? = null
+        for (entry in results) {
+            val name = entry.key.lowercase()
+            val tensor = entry.value as? OnnxTensor ?: continue
+            val mat = unwrap2dFloatMatrix(tensor.value) ?: continue
+            when {
+                name.contains("order") -> orderMat = mat
+                name.contains("box") -> boxesMat = mat
+                name.contains("logit") -> logitsMat = mat
+            }
+        }
+        val lg = logitsMat ?: return emptyList()
+        val bx = boxesMat ?: return emptyList()
+        return BodhanIndicLayoutPostProcessor.decodeBodhanDetections(lg, bx, orderMat, origW, origH)
+    } // Close parseBodhanIndicOutputs
 
     private fun parseYoloOnnxOutputs( // Inspect output shape and route to YOLOv10 [N,6] vs transposed [14,N] decoder
         results: OrtSession.Result,
@@ -497,14 +691,16 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
         }
         val ruledBounds = ruledGrids.map { BoxBounds(it.left, it.top, it.right, it.bottom) }
 
-        // Guard neural DocLayout-YOLO FIGURE/CHART detections against swallowing ruled tables or dense multi-line text
+        // Guard neural FIGURE/CHART detections against swallowing ruled tables or dense multi-line text/forms
+        val pageAreaPx = bitmap.width.toLong() * bitmap.height.toLong()
         fused.removeAll { nb ->
             (nb.category == LayoutCategory.FIGURE || nb.category == LayoutCategory.CHART) &&
                 PageLayoutModel.isTextDenseFalseFigure(
                     figBounds = nb.toBoxBounds(),
                     ocrLines = allOcrLines,
                     tableBoxes = ruledBounds,
-                    nearCaptionAnchor = false
+                    nearCaptionAnchor = false,
+                    pageAreaPx = pageAreaPx
                 )
         }
 
@@ -524,6 +720,29 @@ class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layou
             }
             if (!alreadyTable) {
                 fused.add(LayoutBoundingBox(grid.left, grid.top, grid.right, grid.bottom, LayoutCategory.TABLE, 0.94f))
+            }
+        }
+
+        // 1B. Phase 1 Union: Promote borderless multi-column tables (e.g., 3-col Circle Rate schedules)
+        // that neural detectors labeled as PARAGRAPH blocks so columns stay aligned row-by-row in DOCX!
+        val existingTables = fused.filter { it.category.isTableClass }.map { it.toBoxBounds() }
+        val nonTableOcrBlocks = ocrBlocks.filter { blk ->
+            val bb = blk.boxBounds ?: return@filter false
+            existingTables.none { tb -> PageLayoutModel.intersectionOverMinArea(bb, tb) >= 0.30f }
+        }
+        val borderlessTables = detectTablesFromBlocks(nonTableOcrBlocks, bitmap.width, bitmap.height)
+        for (bt in borderlessTables) {
+            val btBounds = bt.toBoxBounds()
+            val alreadyCovered = fused.any { nb ->
+                nb.category.isTableClass && PageLayoutModel.intersectionOverMinArea(nb.toBoxBounds(), btBounds) >= 0.25f
+            }
+            if (!alreadyCovered) {
+                // Remove subsumed non-table PARAGRAPH/HEADING boxes inside this promoted borderless table
+                fused.removeAll { nb ->
+                    !nb.category.isTableClass && !PageLayoutModel.isVisualFigureCategory(nb.category) &&
+                        PageLayoutModel.isBoundsEnclosedIn(nb.toBoxBounds(), btBounds, 0.50)
+                }
+                fused.add(bt)
             }
         }
 

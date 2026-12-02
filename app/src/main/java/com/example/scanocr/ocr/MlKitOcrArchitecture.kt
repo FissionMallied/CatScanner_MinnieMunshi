@@ -769,8 +769,13 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
 
         // Stage 4A: Upgrade #2 — Shirorekha-Safe Vertical-Only Table Rule Whitening Pass (Strictly Google ML Kit!)
         // Eliminates vertical border collisions touching Devanagari glyphs inside boxed tables without harming shirorekhas!
-        val ruledGrids = withContext(Dispatchers.Default) {
-            com.example.scanocr.conversion.OpenCvTableAndFigureDetector.detectRuledTables(workingBitmap)
+        val ruledGrids = try {
+            withContext(Dispatchers.Default) {
+                com.example.scanocr.conversion.OpenCvTableAndFigureDetector.detectRuledTables(workingBitmap)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Stage 4A ruled table detection failed safely: ${t.message}")
+            emptyList()
         }
         if (ruledGrids.isNotEmpty()) {
             val tableNeedsClean = pass1Lines.any { ln ->
@@ -779,178 +784,226 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 inTable && (ln.confidence < 0.90f || ln.text.contains('|') || ln.text.any { it.isDigit() || it == '₹' })
             }
             if (tableNeedsClean) {
-                val whitenedBmp = withContext(Dispatchers.Default) {
-                    com.example.scanocr.conversion.OpenCvTableAndFigureDetector.createVerticalTableRuleWhitenedBitmap(workingBitmap, ruledGrids)
-                }
-                if (whitenedBmp != null) {
-                    try {
-                        val resTbl = runRecognizerOnInputImage(
-                            inputImage = InputImage.fromBitmap(whitenedBmp, 0),
-                            rawWidth = whitenedBmp.width,
-                            rawHeight = whitenedBmp.height,
-                            recognizer = primaryRecognizer,
-                            pageWidthPt = pageWidthPt
-                        )
-                        variantsRun++
-                        val scaledTbl = rescaleResultToBitmap(resTbl, workingBitmap.width, workingBitmap.height)
-                        val fusedTbl = MlKitMultiPassVoter.fuseVariantIntoPrimary(
-                            primaryBlocks = currentBlocks,
-                            variantBlocks = scaledTbl.blocks,
-                            variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS,
-                            minGain = 0.03f
-                        )
-                        currentBlocks = fusedTbl.blocks
-                        votingUpgrades += fusedTbl.upgradedLineCount
-                    } finally {
-                        if (whitenedBmp !== workingBitmap && !whitenedBmp.isRecycled) whitenedBmp.recycle()
+                try {
+                    val whitenedBmp = withContext(Dispatchers.Default) {
+                        com.example.scanocr.conversion.OpenCvTableAndFigureDetector.createVerticalTableRuleWhitenedBitmap(workingBitmap, ruledGrids)
                     }
+                    if (whitenedBmp != null) {
+                        try {
+                            val resTbl = runRecognizerOnInputImage(
+                                inputImage = InputImage.fromBitmap(whitenedBmp, 0),
+                                rawWidth = whitenedBmp.width,
+                                rawHeight = whitenedBmp.height,
+                                recognizer = primaryRecognizer,
+                                pageWidthPt = pageWidthPt
+                            )
+                            variantsRun++
+                            val scaledTbl = rescaleResultToBitmap(resTbl, workingBitmap.width, workingBitmap.height)
+                            val fusedTbl = MlKitMultiPassVoter.fuseVariantIntoPrimary(
+                                primaryBlocks = currentBlocks,
+                                variantBlocks = scaledTbl.blocks,
+                                variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS,
+                                minGain = 0.03f
+                            )
+                            currentBlocks = fusedTbl.blocks
+                            votingUpgrades += fusedTbl.upgradedLineCount
+                        } finally {
+                            if (whitenedBmp !== workingBitmap && !whitenedBmp.isRecycled) whitenedBmp.recycle()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Stage 4A table-rule whitening pass failed safely: ${t.message}")
                 }
             }
         }
 
         // Stage 4B: Upgrade #3 — Dense-Page Safe Whitespace Band Slicing (2x-3x sharper small Devanagari matras!)
-        val denseLineBoxes = currentBlocks.flatMap { it.lines }.mapNotNull { it.boxBounds }
-        val tableBoundsForBands = ruledGrids.map { BoxBounds(it.left, it.top, it.right, it.bottom) }
-        val denseBands = DensePageBandPlanner.planBands(
-            lineBoxes = denseLineBoxes,
-            tableBoxes = tableBoundsForBands,
-            figureBoxes = emptyList(),
-            imgW = workingBitmap.width,
-            imgH = workingBitmap.height,
-            encoderMaxDim = 1280,
-            isIndic = basePass.isIndicPrimary
-        )
-        if (denseBands.size >= 2) {
-            val bandBlocks = mutableListOf<OcrBlockData>()
-            for (band in denseBands) {
-                if (band.height < 64) continue
-                val bandBmp = try {
-                    Bitmap.createBitmap(workingBitmap, 0, band.topPx, workingBitmap.width, band.height)
-                } catch (_: Throwable) {
-                    null
-                } ?: continue
-                try {
-                    val bandRes = runRecognizerOnInputImage(
-                        inputImage = InputImage.fromBitmap(bandBmp, 0),
-                        rawWidth = bandBmp.width,
-                        rawHeight = bandBmp.height,
-                        recognizer = primaryRecognizer,
-                        pageWidthPt = pageWidthPt
+        try {
+            val denseLineBoxes = currentBlocks.flatMap { it.lines }.mapNotNull { it.boxBounds }
+            val tableBoundsForBands = ruledGrids.map { BoxBounds(it.left, it.top, it.right, it.bottom) }
+            val denseBands = DensePageBandPlanner.planBands(
+                lineBoxes = denseLineBoxes,
+                tableBoxes = tableBoundsForBands,
+                figureBoxes = emptyList(),
+                imgW = workingBitmap.width,
+                imgH = workingBitmap.height,
+                encoderMaxDim = 1280,
+                isIndic = basePass.isIndicPrimary
+            )
+            if (denseBands.size >= 2) {
+                val bandBlocks = mutableListOf<OcrBlockData>()
+                for (band in denseBands) {
+                    if (band.height < 64) continue
+                    val bandBmp = try {
+                        Bitmap.createBitmap(workingBitmap, 0, band.topPx, workingBitmap.width, band.height)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    try {
+                        val bandRes = runRecognizerOnInputImage(
+                            inputImage = InputImage.fromBitmap(bandBmp, 0),
+                            rawWidth = bandBmp.width,
+                            rawHeight = bandBmp.height,
+                            recognizer = primaryRecognizer,
+                            pageWidthPt = pageWidthPt
+                        )
+                        bandBlocks.addAll(offsetBlocksVertically(bandRes.blocks, band.topPx, workingBitmap.height))
+                    } finally {
+                        if (!bandBmp.isRecycled) bandBmp.recycle()
+                    }
+                }
+                if (bandBlocks.isNotEmpty()) {
+                    variantsRun++
+                    val fusedBands = MlKitMultiPassVoter.fuseVariantIntoPrimary(
+                        primaryBlocks = currentBlocks,
+                        variantBlocks = bandBlocks,
+                        variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS,
+                        minGain = 0.035f,
+                        recoverMissedLines = true
                     )
-                    bandBlocks.addAll(offsetBlocksVertically(bandRes.blocks, band.topPx, workingBitmap.height))
-                } finally {
-                    if (!bandBmp.isRecycled) bandBmp.recycle()
+                    currentBlocks = fusedBands.blocks
+                    votingUpgrades += fusedBands.upgradedLineCount
                 }
             }
-            if (bandBlocks.isNotEmpty()) {
-                variantsRun++
-                val fusedBands = MlKitMultiPassVoter.fuseVariantIntoPrimary(
-                    primaryBlocks = currentBlocks,
-                    variantBlocks = bandBlocks,
-                    variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS,
-                    minGain = 0.035f,
-                    recoverMissedLines = true
-                )
-                currentBlocks = fusedBands.blocks
-                votingUpgrades += fusedBands.upgradedLineCount
-            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Stage 4B dense band slicing failed safely: ${t.message}")
         }
 
         // Stage 4C: Adaptive multi-variant ML Kit passes (ONLY on degraded/handwritten pages)
         if (pass1MeanConf < MULTI_PASS_CONF_THRESHOLD || pass1Lines.size < 6) {
             // Variant B: Blue-Ink Isolation + Sauvola + Shirorekha Bridge -> recognized by Google ML Kit
-            val variantBBmp = withContext(Dispatchers.Default) {
-                MlKitImageConditioner.prepareBlueInkAndSauvolaVariant(workingBitmap, imageProcessor)
-            }
             try {
-                val resB = runRecognizerOnInputImage(
-                    inputImage = InputImage.fromBitmap(variantBBmp, 0),
-                    rawWidth = variantBBmp.width,
-                    rawHeight = variantBBmp.height,
-                    recognizer = primaryRecognizer,
-                    pageWidthPt = pageWidthPt
-                )
-                variantsRun++
-                val scaledB = rescaleResultToBitmap(resB, workingBitmap.width, workingBitmap.height)
-                val fusedB = MlKitMultiPassVoter.fuseVariantIntoPrimary(
-                    primaryBlocks = currentBlocks,
-                    variantBlocks = scaledB.blocks,
-                    variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS
-                )
-                currentBlocks = fusedB.blocks
-                votingUpgrades += fusedB.upgradedLineCount
-            } finally {
-                if (variantBBmp !== workingBitmap && !variantBBmp.isRecycled) variantBBmp.recycle()
+                val variantBBmp = withContext(Dispatchers.Default) {
+                    MlKitImageConditioner.prepareBlueInkAndSauvolaVariant(workingBitmap, imageProcessor)
+                }
+                try {
+                    val resB = runRecognizerOnInputImage(
+                        inputImage = InputImage.fromBitmap(variantBBmp, 0),
+                        rawWidth = variantBBmp.width,
+                        rawHeight = variantBBmp.height,
+                        recognizer = primaryRecognizer,
+                        pageWidthPt = pageWidthPt
+                    )
+                    variantsRun++
+                    val scaledB = rescaleResultToBitmap(resB, workingBitmap.width, workingBitmap.height)
+                    val fusedB = MlKitMultiPassVoter.fuseVariantIntoPrimary(
+                        primaryBlocks = currentBlocks,
+                        variantBlocks = scaledB.blocks,
+                        variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS
+                    )
+                    currentBlocks = fusedB.blocks
+                    votingUpgrades += fusedB.upgradedLineCount
+                } finally {
+                    if (variantBBmp !== workingBitmap && !variantBBmp.isRecycled) variantBBmp.recycle()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Stage 4C Variant B failed safely: ${t.message}")
             }
 
             // Re-check confidence; run Variant C (Ruled-Line Removal) if still weak (< 0.78)
             val afterBLines = currentBlocks.flatMap { it.lines }
             val afterBConf = if (afterBLines.isNotEmpty()) afterBLines.map { it.confidence }.average().toFloat() else 0f
             if (afterBConf < 0.78f || afterBLines.size < 6) {
-                val variantCBmp = withContext(Dispatchers.Default) {
-                    MlKitImageConditioner.prepareRuledLineRemovedVariant(workingBitmap, imageProcessor)
-                }
                 try {
-                    val resC = runRecognizerOnInputImage(
-                        inputImage = InputImage.fromBitmap(variantCBmp, 0),
-                        rawWidth = variantCBmp.width,
-                        rawHeight = variantCBmp.height,
-                        recognizer = primaryRecognizer,
-                        pageWidthPt = pageWidthPt
-                    )
+                    val variantCBmp = withContext(Dispatchers.Default) {
+                        MlKitImageConditioner.prepareRuledLineRemovedVariant(workingBitmap, imageProcessor)
+                    }
+                    try {
+                        val resC = runRecognizerOnInputImage(
+                            inputImage = InputImage.fromBitmap(variantCBmp, 0),
+                            rawWidth = variantCBmp.width,
+                            rawHeight = variantCBmp.height,
+                            recognizer = primaryRecognizer,
+                            pageWidthPt = pageWidthPt
+                        )
+                        variantsRun++
+                        val scaledC = rescaleResultToBitmap(resC, workingBitmap.width, workingBitmap.height)
+                        val fusedC = MlKitMultiPassVoter.fuseVariantIntoPrimary(
+                            primaryBlocks = currentBlocks,
+                            variantBlocks = scaledC.blocks,
+                            variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS
+                        )
+                        currentBlocks = fusedC.blocks
+                        votingUpgrades += fusedC.upgradedLineCount
+                    } finally {
+                        if (variantCBmp !== workingBitmap && !variantCBmp.isRecycled) variantCBmp.recycle()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Stage 4C Variant C failed safely: ${t.message}")
+                }
+            }
+        }
+
+        // Stage 4D: Hybrid ML Kit + Tesseract Safety Net!
+        // If Google ML Kit failed or extracted empty/near-empty text (<10 alnum chars) on a page,
+        // automatically invoke bundled 100% offline Tesseract 5 LSTM full-page rescue AND 90/180/270
+        // rotation probe so ML+T mode NEVER returns blank text when readable text is present!
+        val tesseractEngine = try { tesseractEngineProvider?.invoke() } catch (_: Throwable) { null }
+        val tessAttempted = intArrayOf(0)
+        val tessUpgraded = intArrayOf(0)
+
+        val alnumSoFar = currentBlocks.sumOf { blk -> blk.lines.sumOf { ln -> ln.text.count { it.isLetterOrDigit() } } }
+        if (alnumSoFar < 10) {
+            // 1. Try 90°/270°/180° rotation probe with ML Kit (catches sideways/upside-down scanned PDFs!)
+            val rotRescue = tryRotatedMlKitRescue(workingBitmap, pageWidthPt)
+            if (rotRescue != null) {
+                val rotAlnum = rotRescue.blocks.sumOf { blk -> blk.lines.sumOf { ln -> ln.text.count { it.isLetterOrDigit() } } }
+                if (rotAlnum > alnumSoFar) {
+                    currentBlocks = rotRescue.blocks
                     variantsRun++
-                    val scaledC = rescaleResultToBitmap(resC, workingBitmap.width, workingBitmap.height)
-                    val fusedC = MlKitMultiPassVoter.fuseVariantIntoPrimary(
-                        primaryBlocks = currentBlocks,
-                        variantBlocks = scaledC.blocks,
-                        variantEngineSource = OcrEngineSource.ML_KIT_MULTI_PASS
+                    Log.i(TAG, "Stage 4D rotated ML Kit rescue recovered $rotAlnum chars")
+                }
+            }
+
+            // 2. If still empty/sparse, rescue using full-page bundled offline Tesseract 5 LSTM!
+            val alnumAfterRot = currentBlocks.sumOf { blk -> blk.lines.sumOf { ln -> ln.text.count { it.isLetterOrDigit() } } }
+            if (alnumAfterRot < 10 && tesseractEngine != null) {
+                try {
+                    tessAttempted[0]++
+                    val tessRes = tesseractEngine.recognizePagePureTesseract(
+                        rawBitmap = workingBitmap,
+                        pageWidthPt = pageWidthPt,
+                        layoutEngine = null,
+                        allowAlignment = false
                     )
-                    currentBlocks = fusedC.blocks
-                    votingUpgrades += fusedC.upgradedLineCount
-                } finally {
-                    if (variantCBmp !== workingBitmap && !variantCBmp.isRecycled) variantCBmp.recycle()
+                    val tessAlnum = tessRes.ocrResult.blocks.sumOf { blk -> blk.lines.sumOf { ln -> ln.text.count { it.isLetterOrDigit() } } }
+                    if (tessAlnum > alnumAfterRot && tessRes.ocrResult.blocks.isNotEmpty()) {
+                        currentBlocks = tessRes.ocrResult.blocks
+                        tessUpgraded[0] += tessRes.ocrResult.blocks.sumOf { it.lines.size }
+                        Log.i(TAG, "Stage 4D Hybrid Tesseract full-page rescue recovered $tessAlnum chars across ${currentBlocks.size} blocks")
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Stage 4D Tesseract full-page rescue failed safely: ${t.message}")
                 }
             }
         }
 
         // Stage 5: Option 4 — Hybrid Targeted 2x Line Crop Re-OCR (Google ML Kit + Tesseract 5 LSTM Targeted Verification!)
         // In AI Mode (when Vision VLM is ready), skip handwriting lines (<0.62) here so they route straight to VLM without double latency!
-        val tesseractEngine = try { tesseractEngineProvider?.invoke() } catch (_: Throwable) { null }
-        val tessAttempted = intArrayOf(0)
-        val tessUpgraded = intArrayOf(0)
-        val cropResult = runTargetedMlKitCropReOcr(
-            pageBitmap = workingBitmap,
-            blocks = currentBlocks,
-            primaryRecognizer = primaryRecognizer,
-            latinRecognizer = latinRecognizerProvider(),
-            isIndicPrimary = basePass.isIndicPrimary,
-            minConfidenceFloor = if (skipHandwritingCropReOcrForVlm) 0.62f else 0f,
-            tesseractEngine = tesseractEngine,
-            tessAttemptedCounter = tessAttempted,
-            tessUpgradedCounter = tessUpgraded
-        )
-        currentBlocks = cropResult.blocks
-        cropUpgrades = cropResult.upgradedLineCount
+        try {
+            val cropResult = runTargetedMlKitCropReOcr(
+                pageBitmap = workingBitmap,
+                blocks = currentBlocks,
+                primaryRecognizer = primaryRecognizer,
+                latinRecognizer = latinRecognizerProvider(),
+                isIndicPrimary = basePass.isIndicPrimary,
+                minConfidenceFloor = if (skipHandwritingCropReOcrForVlm) 0.62f else 0f,
+                tesseractEngine = tesseractEngine,
+                tessAttemptedCounter = tessAttempted,
+                tessUpgradedCounter = tessUpgraded
+            )
+            currentBlocks = cropResult.blocks
+            cropUpgrades = cropResult.upgradedLineCount
+        } catch (t: Throwable) {
+            Log.w(TAG, "Stage 5A targeted crop re-OCR failed safely: ${t.message}")
+        }
 
         // Stage 5B: Upgrade #1 + Option 4 — Zoomed Numeric, Date, PAN/GSTIN & Currency Verification (ML Kit + Tesseract Whitelist!)
-        val numericVerify = runZoomedNumericSelfVerificationMlKit(
-            pageBitmap = workingBitmap,
-            blocks = currentBlocks,
-            primaryRecognizer = primaryRecognizer,
-            latinRecognizer = latinRecognizerProvider(),
-            isIndicPrimary = basePass.isIndicPrimary,
-            tesseractEngine = tesseractEngine,
-            tessAttemptedCounter = tessAttempted,
-            tessUpgradedCounter = tessUpgraded
-        )
-        var postVerifyBlocks = numericVerify.first
-        cropUpgrades += numericVerify.second
-
-        // Stage 5C: Missed-Ink Zone Recovery via 2.5x zoomed ML Kit + Tesseract 5 LSTM (catches faint footers/IDs Pass 1 missed!)
-        if (!skipHandwritingCropReOcrForVlm) {
-            val recovered = runMissedInkZoneRecoveryMlKit(
+        var postVerifyBlocks = currentBlocks
+        try {
+            val numericVerify = runZoomedNumericSelfVerificationMlKit(
                 pageBitmap = workingBitmap,
-                blocks = postVerifyBlocks,
+                blocks = currentBlocks,
                 primaryRecognizer = primaryRecognizer,
                 latinRecognizer = latinRecognizerProvider(),
                 isIndicPrimary = basePass.isIndicPrimary,
@@ -958,8 +1011,30 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 tessAttemptedCounter = tessAttempted,
                 tessUpgradedCounter = tessUpgraded
             )
-            postVerifyBlocks = recovered.first
-            cropUpgrades += recovered.second
+            postVerifyBlocks = numericVerify.first
+            cropUpgrades += numericVerify.second
+        } catch (t: Throwable) {
+            Log.w(TAG, "Stage 5B numeric verification failed safely: ${t.message}")
+        }
+
+        // Stage 5C: Missed-Ink Zone Recovery via 2.5x zoomed ML Kit + Tesseract 5 LSTM (catches faint footers/IDs Pass 1 missed!)
+        if (!skipHandwritingCropReOcrForVlm) {
+            try {
+                val recovered = runMissedInkZoneRecoveryMlKit(
+                    pageBitmap = workingBitmap,
+                    blocks = postVerifyBlocks,
+                    primaryRecognizer = primaryRecognizer,
+                    latinRecognizer = latinRecognizerProvider(),
+                    isIndicPrimary = basePass.isIndicPrimary,
+                    tesseractEngine = tesseractEngine,
+                    tessAttemptedCounter = tessAttempted,
+                    tessUpgradedCounter = tessUpgraded
+                )
+                postVerifyBlocks = recovered.first
+                cropUpgrades += recovered.second
+            } catch (t: Throwable) {
+                Log.w(TAG, "Stage 5C missed-ink recovery failed safely: ${t.message}")
+            }
         }
 
         currentBlocks = IndicOrthographicCorrector.normalizeIndianInvoiceCurrencyAndTax(
@@ -968,9 +1043,16 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
             )
         )
 
-        // Stage 6: Sample authentic ink color & bold stroke weight on working bitmap
-        val styledBlocks = withContext(Dispatchers.Default) {
-            attachAuthenticInkAndBoldness(workingBitmap, currentBlocks)
+        // Stage 6: Clean stray Bengali-script bleed on confirmed Devanagari-dominant pages (down-weighting
+        // heavily corrupted cursive lines <= 0.25f for VLM priority) and sample authentic ink/boldness
+        currentBlocks = IndicOrthographicCorrector.cleanBengaliBleedInDevanagariBlocks(currentBlocks)
+        val styledBlocks = try {
+            withContext(Dispatchers.Default) {
+                attachAuthenticInkAndBoldness(workingBitmap, currentBlocks)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Stage 6 ink/bold sampling failed safely: ${t.message}")
+            currentBlocks
         }
 
         val finalFullText = styledBlocks.joinToString("\n\n") { blk ->
@@ -1188,7 +1270,7 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 if (candTokens.isNotEmpty()) {
                     val bandTolY = max(55, zone.height * 2)
                     val nearbyRowText = existingLines.filter { ln ->
-                        val b = ln.boxBounds!!
+                        val b = ln.boxBounds ?: return@filter false
                         abs(b.centerY - zone.centerY) <= bandTolY
                     }.joinToString(" ") { it.text.lowercase() }
                     val dupHits = candTokens.count { tok -> nearbyRowText.contains(tok) }
@@ -1251,6 +1333,10 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
         }
         if (weakCandidates.isEmpty()) return MlKitMultiPassVoter.FusionResult(blocks, 0)
 
+        val allPageLines = blocks.flatMap { it.lines }
+        val pageMeanConf = if (allPageLines.isNotEmpty()) allPageLines.map { it.confidence }.average().toFloat() else 0.7f
+        val skipCursiveDevaTess = isIndicPrimary && pageMeanConf < 0.35f
+
         val selected = weakCandidates.sortedBy { it.line.confidence }.take(MAX_CROP_REOCR_LINES)
         val replacements = HashMap<Pair<Int, Int>, OcrLineData>(selected.size)
 
@@ -1307,10 +1393,10 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                     }
                 }
 
-                // Option 4: Run Tesseract 5 LSTM targeted verification strictly on lines still weak (< 0.80, max 8/page)
-                // keeping mobile latency fast while focusing Tesseract where ML Kit actually struggles!
+                // Option 4: Run Tesseract 5 LSTM targeted verification strictly on lines still weak (< 0.80, max 8/page),
+                // skipping severely cursive Devanagari pages (avgConf < 0.35) where LSTM yields ~0% gain and burns 35-70s!
                 val currentTessCount = tessAttemptedCounter?.get(0) ?: 0
-                val tessCrop = if (tesseractEngine != null && currentTessCount < 8 && bestReplacementScore < 0.80f) {
+                val tessCrop = if (tesseractEngine != null && !skipCursiveDevaTess && currentTessCount < 8 && bestReplacementScore < 0.80f) {
                     tessAttemptedCounter?.let { it[0]++ }
                     tesseractEngine.verifyLineCrop(cropBmp, isIndicPrimary)
                 } else null
@@ -1374,17 +1460,21 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
             if (boxes.size == allLines.size) {
                 val cropCenterY = (boxes.minOf { it.top } + boxes.maxOf { it.bottom }) * 0.5f
                 val centerLine = allLines.minByOrNull { ln ->
-                    val b = ln.boundingBox!!
+                    val b = ln.boundingBox ?: return@minByOrNull Float.MAX_VALUE
                     abs((b.top + b.bottom) * 0.5f - cropCenterY)
-                }!!
-                val cBox = centerLine.boundingBox!!
-                val sameRowLines = allLines.filter { ln ->
-                    val b = ln.boundingBox!!
-                    val ov = max(0, min(b.bottom, cBox.bottom) - max(b.top, cBox.top))
-                    val minH = max(1, min(b.height(), cBox.height()))
-                    ov.toFloat() / minH.toFloat() >= 0.45f
-                }.sortedBy { it.boundingBox?.left ?: 0 }
-                sameRowLines.ifEmpty { listOf(centerLine) }
+                }
+                val cBox = centerLine?.boundingBox
+                if (centerLine != null && cBox != null) {
+                    val sameRowLines = allLines.filter { ln ->
+                        val b = ln.boundingBox ?: return@filter false
+                        val ov = max(0, min(b.bottom, cBox.bottom) - max(b.top, cBox.top))
+                        val minH = max(1, min(b.height(), cBox.height()))
+                        ov.toFloat() / minH.toFloat() >= 0.45f
+                    }.sortedBy { it.boundingBox?.left ?: 0 }
+                    sameRowLines.ifEmpty { listOf(centerLine) }
+                } else {
+                    allLines
+                }
             } else {
                 allLines
             }
@@ -1412,16 +1502,49 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
         return Triple(joined, avgConf, words)
     } // Close extractBestSingleLineFromCrop
 
+    /**
+     * Probes 90°, 270°, and 180° ML Kit orientations (zero bitmap copy via `InputImage.fromBitmap(bmp, deg)`)
+     * when upright `0°` OCR yielded blank/sparse text — rescuing sideways or upside-down phone PDF scans!
+     */
+    private suspend fun tryRotatedMlKitRescue(bitmap: Bitmap, pageWidthPt: Float): OcrResult? {
+        if (bitmap.isRecycled) return null
+        var best: OcrResult? = null
+        var bestAlnum = 0
+        for (deg in intArrayOf(90, 270, 180)) {
+            try {
+                val img = InputImage.fromBitmap(bitmap, deg)
+                val (rotW, rotH) = if (deg == 90 || deg == 270) bitmap.height to bitmap.width else bitmap.width to bitmap.height
+                val hRes = runRecognizerOnInputImage(img, rotW, rotH, devanagariRecognizerProvider(), pageWidthPt)
+                val eRes = runRecognizerOnInputImage(img, rotW, rotH, latinRecognizerProvider(), pageWidthPt)
+                val hAlnum = hRes.fullText?.count { it.isLetterOrDigit() } ?: 0
+                val eAlnum = eRes.fullText?.count { it.isLetterOrDigit() } ?: 0
+                val cand = if (hAlnum >= eAlnum) hRes else eRes
+                val candAlnum = max(hAlnum, eAlnum)
+                if (candAlnum > bestAlnum) {
+                    bestAlnum = candAlnum
+                    best = cand
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Rotated ($deg deg) ML Kit rescue failed safely: ${t.message}")
+            }
+        }
+        return if (bestAlnum >= 8) best else null
+    }
+
     private suspend fun recognizeRawMlKitText(inputImage: InputImage, recognizer: TextRecognizer): Text? {
         return try {
             withContext(Dispatchers.IO) {
                 suspendCancellableCoroutine { cont ->
                     recognizer.process(inputImage)
                         .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
-                        .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                        .addOnFailureListener { err ->
+                            Log.w(TAG, "ML Kit TextRecognizer.process failed: ${err.message}", err)
+                            if (cont.isActive) cont.resume(null)
+                        }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "ML Kit recognition threw safely: ${t.message}", t)
             null
         }
     } // Close recognizeRawMlKitText

@@ -120,9 +120,17 @@ fun ScanScreen( // Define root ScanOCR navigation host and state coordinator
     detectedLanguage: StateFlow<DetectedLanguage> = MutableStateFlow(DetectedLanguage.UNKNOWN), // Reactive language selection flow
     onDetectedLanguageChange: (DetectedLanguage) -> Unit = {}, // Callback when user overrides document OCR language
     savedPages: MutableState<List<ScannedPageData>> = remember { mutableStateOf(emptyList()) }, // Session list of scanned pages
-    onProcessImage: ((Bitmap, ImageProcessor.EnhancementFilter, List<PointF>?, (ScannedPageData?) -> Unit) -> Unit)? = null // Capture pipeline hook
+    onProcessImage: ((Bitmap, ImageProcessor.EnhancementFilter, List<PointF>?, (ScannedPageData?) -> Unit) -> Unit)? = null, // Capture pipeline hook
+    openGalleryRequest: State<Boolean>? = null, // Optional signal from phone notification tap to open Saved Documents view
+    onConsumeOpenGalleryRequest: () -> Unit = {}
 ) { // Begin ScanScreen composable body
     var currentScreen by remember { mutableStateOf(AppScreen.CAMERA) } // Start app on live camera scanner screen
+    LaunchedEffect(openGalleryRequest?.value) {
+        if (openGalleryRequest?.value == true) {
+            currentScreen = AppScreen.GALLERY
+            onConsumeOpenGalleryRequest()
+        }
+    }
     var pdfFormat by remember { mutableStateOf(PdfGenerationService.DocumentFormat.A4) } // Default target page size to A4
     var flashMode by remember { mutableStateOf(FlashMode.OFF) } // Default camera flash mode to OFF
     var selectedFilter by remember { mutableStateOf(ImageProcessor.EnhancementFilter.MAGIC_COLOR) } // Default capture filter to Magic Color

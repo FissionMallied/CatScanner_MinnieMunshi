@@ -3,11 +3,14 @@ package com.example.scanocr.ocr // Dedicated OCR orchestration layer
 import android.content.Context // Application context for shared singletons
 import android.graphics.Bitmap // Page raster bitmap
 import android.graphics.Rect // Optional native PDF embedded figure bounds
+import android.util.Log // Error & fallback diagnostics
 import com.example.scanocr.DetectedLanguage // Detected page language
 import com.example.scanocr.OcrResult // Structured OCR output
 import com.example.scanocr.OcrService // App-scoped shared ML Kit OCR service
 import com.example.scanocr.ai.AiModelManager // Active mode, VLM & Phase 3 DocLayout-YOLO ONNX manager
 import com.example.scanocr.ai.ProcessingEngine // ML_KIT vs AI processing mode
+import com.example.scanocr.conversion.LayoutBoundingBox // Safe fallback layout boxes
+import com.example.scanocr.conversion.LayoutCategory // Safe fallback layout categories
 import com.example.scanocr.conversion.PageLayoutModel // Unified single-pass typed layout IR
 import com.example.scanocr.conversion.PdfPageGraphicsMetadata // Native PDF figure projection
 
@@ -105,68 +108,120 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
         val activeEngine = engineOverride ?: aiManager.engineMode.value
         val usePureTesseract = activeEngine == ProcessingEngine.TESSERACT
         val useAiVlm = activeEngine == ProcessingEngine.AI && aiManager.isVisionModelReady
-        val layoutEngine = aiManager.getIndicDocLayoutEngine()
+        val layoutEngine = try {
+            aiManager.getIndicDocLayoutEngine()
+        } catch (t: Throwable) {
+            Log.w("DocOcrCoord", "Layout engine unavailable, using heuristic fallback: ${t.message}")
+            null
+        }
 
-        // 1. Primary text extraction: Option 1+2 Pure Tesseract OR Option 4 Hybrid ML Kit + Tesseract
+        // 1. Primary text extraction with cross-engine crash/failure protection
         val mlRes = if (usePureTesseract) {
-            ocrService.recognizePageWithTesseractArchitecture(
-                bitmap = rawBitmap,
-                pageWidthPt = pageWidthPt,
-                layoutEngine = layoutEngine,
-                allowAlignment = true
-            )
+            try {
+                ocrService.recognizePageWithTesseractArchitecture(
+                    bitmap = rawBitmap,
+                    pageWidthPt = pageWidthPt,
+                    layoutEngine = layoutEngine,
+                    allowAlignment = true
+                )
+            } catch (t: Throwable) {
+                Log.e("DocOcrCoord", "Pure Tesseract page OCR failed, falling back to Hybrid ML+T: ${t.message}", t)
+                ocrService.recognizePageWithMlKitArchitecture(
+                    bitmap = rawBitmap,
+                    pageWidthPt = pageWidthPt,
+                    skipHandwritingCropReOcrForVlm = false
+                )
+            }
         } else {
-            ocrService.recognizePageWithMlKitArchitecture(
-                bitmap = rawBitmap,
-                pageWidthPt = pageWidthPt,
-                skipHandwritingCropReOcrForVlm = useAiVlm
-            )
+            try {
+                ocrService.recognizePageWithMlKitArchitecture(
+                    bitmap = rawBitmap,
+                    pageWidthPt = pageWidthPt,
+                    skipHandwritingCropReOcrForVlm = useAiVlm
+                )
+            } catch (t: Throwable) {
+                Log.e("DocOcrCoord", "Hybrid ML+T page OCR failed, rescuing with Pure Tesseract: ${t.message}", t)
+                try {
+                    ocrService.recognizePageWithTesseractArchitecture(
+                        bitmap = rawBitmap,
+                        pageWidthPt = pageWidthPt,
+                        layoutEngine = null,
+                        allowAlignment = false
+                    )
+                } catch (t2: Throwable) {
+                    Log.e("DocOcrCoord", "Tesseract rescue also failed on page $pageNumber: ${t2.message}", t2)
+                    MlKitPageRecognitionResult(
+                        ocrResult = OcrResult(null, emptyList(), rawBitmap.width, rawBitmap.height),
+                        detectedLanguage = DetectedLanguage.UNKNOWN,
+                        alignedBitmap = rawBitmap,
+                        appliedDeskewDegrees = 0f
+                    )
+                }
+            }
         }
         val alignedBmp = mlRes.alignedBitmap
 
         // 2. Project native PDF embedded figures accurately through -appliedDeskewDegrees!
-        val deskewedNativeFigs = pdfPageMeta?.toDeskewedPixelRects(
-            bitmapWidth = alignedBmp.width,
-            bitmapHeight = alignedBmp.height,
-            appliedDeskewDegrees = mlRes.appliedDeskewDegrees
-        ).orEmpty()
-
-        // 3. Single-pass layout analysis (Phase 3 DocLayout-YOLO ONNX when installed, else 4-signal ruled/figure detector)
-        val initialLayout = PageLayoutModel.analyzePage(
-            bitmap = alignedBmp,
-            ocrBlocks = mlRes.ocrResult.blocks,
-            pageWidthPx = alignedBmp.width,
-            pageHeightPx = alignedBmp.height,
-            nativeFigureRects = deskewedNativeFigs,
-            layoutEngine = layoutEngine,
-            precomputedRuledGrids = mlRes.ocrResult.ruledGrids
-        )
-
-        // 4. Optional Stage 2 AI Mode (<2 GB LiteRT-LM Vision) respecting figure, table & cross-page context!
-        val finalOcr = if (useAiVlm) {
-            aiManager.inferenceService?.processTwoStageHybridOcr(
-                bitmap = alignedBmp,
-                mlKitResult = mlRes.ocrResult,
-                detectedLang = mlRes.detectedLanguage,
-                pageIndex = pageNumber,
-                pageLayout = initialLayout,
-                previousPageContext = previousPageContext
-            ) ?: mlRes.ocrResult
-        } else {
-            mlRes.ocrResult
+        val deskewedNativeFigs = try {
+            pdfPageMeta?.toDeskewedPixelRects(
+                bitmapWidth = alignedBmp.width,
+                bitmapHeight = alignedBmp.height,
+                appliedDeskewDegrees = mlRes.appliedDeskewDegrees
+            ).orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
         }
 
-        // If AI Mode recovered brand-new missed handwritten ink blocks, refresh layout IR once so Word includes them
-        val finalLayout = if (finalOcr.blocks.size != mlRes.ocrResult.blocks.size) {
+        // 3. Single-pass layout analysis (guarded so a layout/ONNX error NEVER discards extracted OCR text!)
+        val initialLayout = try {
             PageLayoutModel.analyzePage(
                 bitmap = alignedBmp,
-                ocrBlocks = finalOcr.blocks,
+                ocrBlocks = mlRes.ocrResult.blocks,
                 pageWidthPx = alignedBmp.width,
                 pageHeightPx = alignedBmp.height,
                 nativeFigureRects = deskewedNativeFigs,
                 layoutEngine = layoutEngine,
                 precomputedRuledGrids = mlRes.ocrResult.ruledGrids
             )
+        } catch (t: Throwable) {
+            Log.w("DocOcrCoord", "PageLayoutModel.analyzePage failed safely on page $pageNumber: ${t.message}")
+            buildFallbackTextOnlyLayout(mlRes.ocrResult.blocks, alignedBmp.width, alignedBmp.height)
+        }
+
+        // 4. Optional Stage 2 AI Mode (<2 GB LiteRT-LM Vision) respecting figure, table & cross-page context!
+        val finalOcr = if (useAiVlm) {
+            try {
+                aiManager.inferenceService?.processTwoStageHybridOcr(
+                    bitmap = alignedBmp,
+                    mlKitResult = mlRes.ocrResult,
+                    detectedLang = mlRes.detectedLanguage,
+                    pageIndex = pageNumber,
+                    pageLayout = initialLayout,
+                    previousPageContext = previousPageContext
+                ) ?: mlRes.ocrResult
+            } catch (t: Throwable) {
+                Log.w("DocOcrCoord", "AI VLM escalation failed safely on page $pageNumber: ${t.message}")
+                mlRes.ocrResult
+            }
+        } else {
+            mlRes.ocrResult
+        }
+
+        // If AI Mode recovered brand-new missed handwritten ink blocks, refresh layout IR once so Word includes them
+        val finalLayout = if (finalOcr.blocks.size != mlRes.ocrResult.blocks.size) {
+            try {
+                PageLayoutModel.analyzePage(
+                    bitmap = alignedBmp,
+                    ocrBlocks = finalOcr.blocks,
+                    pageWidthPx = alignedBmp.width,
+                    pageHeightPx = alignedBmp.height,
+                    nativeFigureRects = deskewedNativeFigs,
+                    layoutEngine = layoutEngine,
+                    precomputedRuledGrids = mlRes.ocrResult.ruledGrids
+                )
+            } catch (_: Throwable) {
+                initialLayout
+            }
         } else {
             initialLayout
         }
@@ -196,61 +251,131 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
         val activeEngine = engineOverride ?: aiManager.engineMode.value
         val usePureTesseract = activeEngine == ProcessingEngine.TESSERACT
         val useAiVlm = activeEngine == ProcessingEngine.AI && aiManager.isVisionModelReady
-        val layoutEngine = aiManager.getIndicDocLayoutEngine()
+        val layoutEngine = try {
+            aiManager.getIndicDocLayoutEngine()
+        } catch (t: Throwable) {
+            Log.w("DocOcrCoord", "Layout engine unavailable in recognizeInPlace: ${t.message}")
+            null
+        }
 
         val (mlResult, lang) = if (usePureTesseract) {
-            val tessRes = ocrService.recognizePageWithTesseractArchitecture(
-                bitmap = bitmap,
-                pageWidthPt = pageWidthPt,
-                layoutEngine = layoutEngine,
-                allowAlignment = false
-            )
-            Pair(tessRes.ocrResult, tessRes.detectedLanguage)
+            try {
+                val tessRes = ocrService.recognizePageWithTesseractArchitecture(
+                    bitmap = bitmap,
+                    pageWidthPt = pageWidthPt,
+                    layoutEngine = layoutEngine,
+                    allowAlignment = false
+                )
+                Pair(tessRes.ocrResult, tessRes.detectedLanguage)
+            } catch (t: Throwable) {
+                Log.e("DocOcrCoord", "Pure Tesseract in-place failed, falling back to Hybrid ML+T: ${t.message}", t)
+                ocrService.recognizeTextDetailedAuto(bitmap, pageWidthPt, skipHandwritingCropReOcrForVlm = false)
+            }
         } else {
-            ocrService.recognizeTextDetailedAuto(
-                bitmap = bitmap,
-                pageWidthPt = pageWidthPt,
-                skipHandwritingCropReOcrForVlm = useAiVlm
-            )
+            try {
+                ocrService.recognizeTextDetailedAuto(
+                    bitmap = bitmap,
+                    pageWidthPt = pageWidthPt,
+                    skipHandwritingCropReOcrForVlm = useAiVlm
+                )
+            } catch (t: Throwable) {
+                Log.e("DocOcrCoord", "Hybrid ML+T in-place failed, rescuing with Pure Tesseract: ${t.message}", t)
+                try {
+                    val tessRes = ocrService.recognizePageWithTesseractArchitecture(
+                        bitmap = bitmap,
+                        pageWidthPt = pageWidthPt,
+                        layoutEngine = null,
+                        allowAlignment = false
+                    )
+                    Pair(tessRes.ocrResult, tessRes.detectedLanguage)
+                } catch (_: Throwable) {
+                    Pair(OcrResult(null, emptyList(), bitmap.width, bitmap.height), DetectedLanguage.UNKNOWN)
+                }
+            }
         }
 
-        val initialLayout = PageLayoutModel.analyzePage(
-            bitmap = bitmap,
-            ocrBlocks = mlResult.blocks,
-            pageWidthPx = bitmap.width,
-            pageHeightPx = bitmap.height,
-            nativeFigureRects = emptyList(),
-            layoutEngine = layoutEngine,
-            precomputedRuledGrids = mlResult.ruledGrids
-        )
-
-        val finalOcr = if (useAiVlm) {
-            aiManager.inferenceService?.processTwoStageHybridOcr(
-                bitmap = bitmap,
-                mlKitResult = mlResult,
-                detectedLang = lang,
-                pageIndex = pageNumber,
-                pageLayout = initialLayout,
-                previousPageContext = previousPageContext
-            ) ?: mlResult
-        } else {
-            mlResult
-        }
-
-        val finalLayout = if (finalOcr.blocks.size != mlResult.blocks.size) {
+        val initialLayout = try {
             PageLayoutModel.analyzePage(
                 bitmap = bitmap,
-                ocrBlocks = finalOcr.blocks,
+                ocrBlocks = mlResult.blocks,
                 pageWidthPx = bitmap.width,
                 pageHeightPx = bitmap.height,
                 nativeFigureRects = emptyList(),
                 layoutEngine = layoutEngine,
                 precomputedRuledGrids = mlResult.ruledGrids
             )
+        } catch (t: Throwable) {
+            Log.w("DocOcrCoord", "Layout analysis failed safely in recognizeInPlace: ${t.message}")
+            buildFallbackTextOnlyLayout(mlResult.blocks, bitmap.width, bitmap.height)
+        }
+
+        val finalOcr = if (useAiVlm) {
+            try {
+                aiManager.inferenceService?.processTwoStageHybridOcr(
+                    bitmap = bitmap,
+                    mlKitResult = mlResult,
+                    detectedLang = lang,
+                    pageIndex = pageNumber,
+                    pageLayout = initialLayout,
+                    previousPageContext = previousPageContext
+                ) ?: mlResult
+            } catch (t: Throwable) {
+                Log.w("DocOcrCoord", "AI VLM escalation failed safely in recognizeInPlace: ${t.message}")
+                mlResult
+            }
+        } else {
+            mlResult
+        }
+
+        val finalLayout = if (finalOcr.blocks.size != mlResult.blocks.size) {
+            try {
+                PageLayoutModel.analyzePage(
+                    bitmap = bitmap,
+                    ocrBlocks = finalOcr.blocks,
+                    pageWidthPx = bitmap.width,
+                    pageHeightPx = bitmap.height,
+                    nativeFigureRects = emptyList(),
+                    layoutEngine = layoutEngine,
+                    precomputedRuledGrids = mlResult.ruledGrids
+                )
+            } catch (_: Throwable) {
+                initialLayout
+            }
         } else {
             initialLayout
         }
 
         return Triple(finalOcr, lang, finalLayout)
     } // Close recognizeInPlace
+
+    private fun buildFallbackTextOnlyLayout(
+        blocks: List<com.example.scanocr.data.OcrBlockData>,
+        pageW: Int,
+        pageH: Int
+    ): PageLayoutModel {
+        val w = pageW.coerceAtLeast(1)
+        val h = pageH.coerceAtLeast(1)
+        val boxes = blocks.mapIndexed { idx, blk ->
+            val b = blk.boxBounds
+            LayoutBoundingBox(
+                left = b?.left ?: 0,
+                top = b?.top ?: (blk.relativeTopPercent * h).toInt(),
+                right = b?.right ?: w,
+                bottom = b?.bottom ?: ((blk.relativeTopPercent + 0.06f) * h).toInt().coerceAtMost(h),
+                category = if (blk.isHeading) LayoutCategory.SECTION_HEADING else LayoutCategory.PARAGRAPH,
+                confidence = 0.85f,
+                readingOrder = idx + 1
+            )
+        }.ifEmpty {
+            listOf(LayoutBoundingBox(0, 0, w, h, LayoutCategory.PARAGRAPH, 0.5f, 1))
+        }
+        return PageLayoutModel(
+            pageWidthPx = w,
+            pageHeightPx = h,
+            layoutBoxes = boxes,
+            ruledGrids = emptyList(),
+            figureBoxes = emptyList(),
+            tableBoxes = emptyList()
+        )
+    }
 } // Close DocumentOcrCoordinator

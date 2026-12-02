@@ -189,6 +189,10 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
         DocumentOcrCoordinator(context.applicationContext)
     } // End lazy ocrCoordinator delegate
 
+    @Volatile
+    var lastSaveError: String? = null
+        private set
+
     /**
      * Get the dedicated ScanOCR directory inside the phone's public Documents folder.
      */
@@ -396,7 +400,8 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
         customName: String? = null, // Optional user-provided document name
         format: DocumentFormat = DocumentFormat.A4 // Physical page format (A4 or USLEGAL)
     ): File? = withContext(Dispatchers.IO) { // Perform OCR and buffered DOCX file writing on Dispatchers.IO
-        try { // Guard DOCX save flow against unexpected I/O or POI errors
+        lastSaveError = null
+        try { // Guard DOCX save flow against unexpected I/O, OOM, or POI errors
             ensureOcrProcessed(pages) // Guarantee OCR blocks and text exist for structured Word layout reconstruction
 
             val baseName = cleanBaseName(customName) // Sanitize custom name or generate timestamped base name
@@ -404,7 +409,7 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
             val targetFile = File(documentsDir, "$baseName.docx") // Resolve target .docx file path
 
             val success = generateDocxToFile(pages, targetFile, format) // Generate layout-accurate DOCX file to disk
-            if (success) { // Index file in MediaStore if DOCX generation succeeded
+            if (success && targetFile.exists() && targetFile.length() > 0L) { // Index file in MediaStore if DOCX generation succeeded
                 MediaScannerConnection.scanFile( // Trigger Android MediaScanner for immediate external visibility
                     context, // Pass application/activity Context
                     arrayOf(targetFile.absolutePath), // Pass saved DOCX file path
@@ -413,10 +418,15 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
                 ) // End MediaScannerConnection.scanFile call
                 targetFile // Return the saved DOCX File
             } else { // Return null when DOCX writer reported failure
+                if (lastSaveError == null) {
+                    lastSaveError = "Failed writing ${targetFile.name} to Documents/ScanOCR (check storage permission or free space)."
+                }
                 null // Indicate unsuccessful DOCX export
             } // End success check
-        } catch (e: Exception) { // Catch any unexpected exception during DOCX save pipeline
+        } catch (e: Throwable) { // Catch any unexpected exception or Error (e.g., OOM) during DOCX save pipeline
+            if (e is kotlinx.coroutines.CancellationException) throw e
             e.printStackTrace() // Log error stack trace for debugging
+            lastSaveError = e.localizedMessage ?: e.javaClass.simpleName
             null // Return null on failure
         } // End try-catch block
     } // End saveDocxToDocuments method
@@ -600,8 +610,10 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
             val layoutEngine = AiModelManager.getInstance(context).getIndicDocLayoutEngine()
             val reconstructor = com.example.scanocr.conversion.PdfLayoutReconstructor(context, layoutEngine)
             reconstructor.reconstructToDocx(pages, targetFile, format) // Reconstruct format-accurate DOCX
-        } catch (e: Exception) { // Catch any unexpected error during DOCX reconstruction
+        } catch (e: Throwable) { // Catch any unexpected exception or Error (e.g., OOM/XML) during DOCX reconstruction
+            if (e is kotlinx.coroutines.CancellationException) throw e
             e.printStackTrace() // Log exception stack trace
+            lastSaveError = e.localizedMessage ?: e.javaClass.simpleName
             false // Return false on error
         } // End try-catch block
     } // End generateDocxToFile method

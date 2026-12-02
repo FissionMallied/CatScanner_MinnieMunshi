@@ -3,6 +3,7 @@ package com.example.scanocr.ai // Declare on-device AI & DocLayout-YOLO ONNX mod
 import android.content.Context // Android Context for SharedPreferences, ContentResolver, and app storage
 import android.net.Uri // Uri for importing user-picked local model files via Storage Access Framework
 import android.os.Environment // Locate public Downloads and /sdcard model directories
+import com.example.scanocr.background.ModelDownloadService // Foreground service for resumable background model downloads
 import com.example.scanocr.conversion.IndicDocLayoutEngine // Phase 3 DocLayout-YOLO ONNX layout engine
 import kotlinx.coroutines.CoroutineScope // CoroutineScope for asynchronous model downloads and initialization
 import kotlinx.coroutines.Dispatchers // Dispatchers.IO for non-blocking disk and network operations
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow // Read-only state exposure to Compose 
 import kotlinx.coroutines.flow.asStateFlow // Safe immutable StateFlow wrapping
 import kotlinx.coroutines.isActive // Instant cooperative download cancellation
 import kotlinx.coroutines.launch // Background coroutine launcher
+import kotlinx.coroutines.sync.Mutex // Serialize native LiteRT-LM init/unload so two engines never race on GPU/CPU
+import kotlinx.coroutines.sync.withLock // Exception-safe lifecycle serialization
 import kotlinx.coroutines.withContext // Enforce IO dispatcher execution
 import java.io.BufferedInputStream // Minimize read syscalls during downloads
 import java.io.BufferedOutputStream // Batch disk writes in 128 KB chunks
@@ -31,6 +34,89 @@ import java.util.concurrent.ConcurrentHashMap // Lock-free O(1) model validation
  *    Microsoft ONNX Runtime Mobile for neural document layout segmentation (titles, tables, labeled
  *    site maps, diagrams, captions, footnotes) active across BOTH ML Kit Mode and AI Mode.
  */
+/**
+ * Selectable on-device ONNX neural layout engines active across ALL 3 OCR modes
+ * (`⚡ ML+T`, `◈ TESS`, and `✦ AI`):
+ * - [DOCLAYOUT_YOLO]: DocLayout-YOLO DocStructBench (`1024x1024`, ~77 MB, 10 classes).
+ * - [BODHAN_INDIC_OCR]: IITM Bodhan AI / AI4Bharat `IndicDocLayout` (`PPDocLayoutV3` RT-DETR INT8,
+ *   ~107 MB, 37 Indian-document classes + learned pairwise reading order).
+ */
+enum class LayoutModelType(
+    val id: String,
+    val displayName: String,
+    val defaultFilename: String,
+    val downloadUrl: String,
+    val approxSizeMb: Int,
+    val description: String,
+    val candidateFilenames: List<String>
+) {
+    DOCLAYOUT_YOLO(
+        id = "doclayout_yolo",
+        displayName = "DocLayout-YOLO ONNX",
+        defaultFilename = "doclayout_yolo_docstructbench_imgsz1024.onnx",
+        downloadUrl = "https://huggingface.co/wybxc/DocLayout-YOLO-DocStructBench-onnx/resolve/main/doclayout_yolo_docstructbench_imgsz1024.onnx",
+        approxSizeMb = 72,
+        description = "10-class DocStructBench layout model (~72 MB). Strong on maps, figures, formulas & invoices.",
+        candidateFilenames = listOf(
+            "doclayout_yolo_docstructbench_imgsz1024.onnx",
+            "doclayout_yolo_docstructbench.onnx",
+            "doclayout_yolo.onnx",
+            "doclayout-yolo.onnx"
+        )
+    ),
+    BODHAN_INDIC_OCR(
+        id = "bodhan_indic_ocr",
+        displayName = "Bodhan AI IndicOCR Layout",
+        defaultFilename = "indic_doclayout_int8.onnx",
+        downloadUrl = "https://huggingface.co/adidsh/indic-ocr-int8-onnx/resolve/main/onnx/indic_doclayout_int8.onnx",
+        approxSizeMb = 107,
+        description = "IITM Bodhan AI / AI4Bharat 37-class Indian-document RT-DETR INT8 (~107 MB) with learned reading order.",
+        candidateFilenames = listOf(
+            "indic_doclayout_int8.onnx",
+            "indic_doclayout.onnx",
+            "bodhan_indic_doclayout.onnx"
+        )
+    );
+
+    companion object {
+        fun fromId(id: String?): LayoutModelType = entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: DOCLAYOUT_YOLO
+    }
+}
+
+/**
+ * Explicit lifecycle state of the currently selected AI Vision or Neural Layout model,
+ * powering unmistakable visual status badges (`Loading`, `Loaded`, `Active`, `Not Loaded`, etc.).
+ */
+enum class AiModelRuntimeState(val badgeLabel: String) {
+    NOT_INSTALLED("Not Installed"),
+    PAUSED_RESUMABLE("Paused • Resumable"),
+    DOWNLOADING("Downloading"),
+    INSTALLED_NOT_LOADED("Installed • Not Loaded"),
+    LOADING("Loading Model..."),
+    LOADED_STANDBY("Loaded • Standby"),
+    ACTIVE("Active"),
+    ERROR("Load Error")
+}
+
+/**
+ * Live reactive snapshot for any active or recently paused/failed background model download,
+ * rendered both in the AI Hub and in the global in-app notification bar.
+ */
+data class ModelDownloadSnapshot(
+    val modelId: String,
+    val displayName: String,
+    val isLayoutModel: Boolean,
+    val bytesDownloaded: Long,
+    val totalBytes: Long,
+    val progress: Float,
+    val speedBytesPerSec: Long = 0L,
+    val statusText: String,
+    val isDownloading: Boolean = false,
+    val isPausedResumable: Boolean = false,
+    val isError: Boolean = false,
+    val isCompleted: Boolean = false
+)
+
 class AiModelManager private constructor(private val context: Context) { // Thread-safe singleton model manager
 
     private data class ValidationCacheEntry(
@@ -45,20 +131,21 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         const val KEY_CUSTOM_PATH = "pref_custom_model_path"
         const val KEY_SELECTED_AI_MODEL = "pref_selected_ai_model"
         const val KEY_CUSTOM_LAYOUT_ONNX_PATH = "pref_custom_layout_onnx_path"
+        const val KEY_SELECTED_LAYOUT_MODEL = "pref_selected_layout_model"
         private const val IO_BUFFER_BYTES = 131_072 // 128 KB streaming buffer
 
-        // Phase 3 DocLayout-YOLO-DocStructBench ONNX (~77 MB, ungated, stride-32 1024x1024)
+        // Phase 3 DocLayout-YOLO-DocStructBench ONNX (~72 MB, ungated, stride-32 1024x1024)
         const val DOCLAYOUT_YOLO_DISPLAY_NAME = "DocLayout-YOLO ONNX"
         const val DOCLAYOUT_YOLO_DEFAULT_FILENAME = "doclayout_yolo_docstructbench_imgsz1024.onnx"
         const val DOCLAYOUT_YOLO_DOWNLOAD_URL =
             "https://huggingface.co/wybxc/DocLayout-YOLO-DocStructBench-onnx/resolve/main/doclayout_yolo_docstructbench_imgsz1024.onnx"
-        const val DOCLAYOUT_YOLO_APPROX_SIZE_MB = 77
-        val DOCLAYOUT_YOLO_CANDIDATE_FILENAMES = listOf(
-            "doclayout_yolo_docstructbench_imgsz1024.onnx",
-            "doclayout_yolo_docstructbench.onnx",
-            "doclayout_yolo.onnx",
-            "doclayout-yolo.onnx"
-        )
+        const val DOCLAYOUT_YOLO_APPROX_SIZE_MB = 72
+        val DOCLAYOUT_YOLO_CANDIDATE_FILENAMES = LayoutModelType.DOCLAYOUT_YOLO.candidateFilenames
+
+        // Bodhan AI / AI4Bharat IndicOCR Stage 1 Layout INT8 ONNX (~107 MB, 37 Indian-doc classes)
+        const val BODHAN_INDIC_LAYOUT_DEFAULT_FILENAME = "indic_doclayout_int8.onnx"
+        const val BODHAN_INDIC_LAYOUT_DOWNLOAD_URL =
+            "https://huggingface.co/adidsh/indic-ocr-int8-onnx/resolve/main/onnx/indic_doclayout_int8.onnx"
 
         @Volatile
         private var instance: AiModelManager? = null
@@ -121,13 +208,30 @@ class AiModelManager private constructor(private val context: Context) { // Thre
     private val _statusMessage = MutableStateFlow("Google ML Kit Ready • Checking <2 GB Vision Model...")
     val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
 
-    private var downloadJob: Job? = null
+    private val _runtimeState = MutableStateFlow(AiModelRuntimeState.NOT_INSTALLED)
+    val runtimeState: StateFlow<AiModelRuntimeState> = _runtimeState.asStateFlow()
+
+    private val _loadedModelType = MutableStateFlow<AiModelType?>(null)
+    val loadedModelType: StateFlow<AiModelType?> = _loadedModelType.asStateFlow()
+
+    private val _activeBackendState = MutableStateFlow("")
+    val activeBackendState: StateFlow<String> = _activeBackendState.asStateFlow()
+
+    private val _aiDownloadSnapshot = MutableStateFlow<ModelDownloadSnapshot?>(null)
+    val aiDownloadSnapshot: StateFlow<ModelDownloadSnapshot?> = _aiDownloadSnapshot.asStateFlow()
+
+    private val modelLifecycleMutex = Mutex()
     private var initJob: Job? = null
     @Volatile
     var inferenceService: AiInferenceService? = null
         private set
 
-    // ---- Phase 3 DocLayout-YOLO ONNX State (active in BOTH ML Kit Mode & AI Mode) ----
+    // ---- Phase 3 Neural Layout Engine State (DocLayout-YOLO ONNX / Bodhan AI IndicOCR Layout) ----
+    private val _selectedLayoutModelType = MutableStateFlow(
+        LayoutModelType.fromId(prefs.getString(KEY_SELECTED_LAYOUT_MODEL, LayoutModelType.DOCLAYOUT_YOLO.id))
+    )
+    val selectedLayoutModelType: StateFlow<LayoutModelType> = _selectedLayoutModelType.asStateFlow()
+
     private val _layoutModelFileState = MutableStateFlow<File?>(null)
     val layoutModelFileState: StateFlow<File?> = _layoutModelFileState.asStateFlow()
 
@@ -137,27 +241,35 @@ class AiModelManager private constructor(private val context: Context) { // Thre
     private val _layoutDownloadProgress = MutableStateFlow(0f)
     val layoutDownloadProgress: StateFlow<Float> = _layoutDownloadProgress.asStateFlow()
 
-    private val _layoutStatusMessage = MutableStateFlow("OpenCV 4-Signal Layout Active • DocLayout-YOLO ONNX optional (~77 MB)")
+    private val _layoutStatusMessage = MutableStateFlow("OpenCV 4-Signal Layout Active • Neural Layout ONNX optional")
     val layoutStatusMessage: StateFlow<String> = _layoutStatusMessage.asStateFlow()
 
-    private var layoutDownloadJob: Job? = null
+    private val _layoutRuntimeState = MutableStateFlow(AiModelRuntimeState.NOT_INSTALLED)
+    val layoutRuntimeState: StateFlow<AiModelRuntimeState> = _layoutRuntimeState.asStateFlow()
+
+    private val _layoutDownloadSnapshot = MutableStateFlow<ModelDownloadSnapshot?>(null)
+    val layoutDownloadSnapshot: StateFlow<ModelDownloadSnapshot?> = _layoutDownloadSnapshot.asStateFlow()
+
     private val layoutEngineLock = Any()
     @Volatile
     private var cachedLayoutEngine: IndicDocLayoutEngine? = null
     @Volatile
     private var cachedLayoutModelPath: String? = null
 
+    private val modelsDir: File
+        get() = File(context.filesDir, "models").apply { mkdirs() }
+
     init {
         scope.launch {
             checkAndLoadLayoutModel()
-            checkAndLoadModel()
+            checkAndLoadModel(allowAutoFallback = true)
         }
     }
 
     fun selectModelType(type: AiModelType) {
         _selectedModelType.value = type
         prefs.edit().putString(KEY_SELECTED_AI_MODEL, type.id).apply()
-        scope.launch { checkAndLoadModel() }
+        scope.launch { checkAndLoadModel(allowAutoFallback = false) }
     }
 
     fun toggleEngineMode(): ProcessingEngine {
@@ -177,7 +289,30 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         if (mode != ProcessingEngine.AI) {
             unloadInference()
         } else if (previous != ProcessingEngine.AI || !isModelReady) {
-            scope.launch { checkAndLoadModel() }
+            scope.launch { checkAndLoadModel(allowAutoFallback = false) }
+        } else {
+            refreshRuntimeStateForSelected()
+        }
+    }
+
+    /**
+     * Explicitly loads the currently selected installed AI model into LiteRT-LM memory so the user
+     * can trigger model loading directly from the AI Hub dropdown and observe `Loading` -> `Active`.
+     */
+    fun loadSelectedModel(activateAiMode: Boolean = true) {
+        if (activateAiMode && _engineMode.value != ProcessingEngine.AI) {
+            _engineMode.value = ProcessingEngine.AI
+            prefs.edit().putString(KEY_ENGINE_MODE, ProcessingEngine.AI.name).apply()
+        }
+        scope.launch {
+            val type = _selectedModelType.value
+            val file = findValidModelFileForType(type)
+            if (file != null) {
+                _modelFileState.value = file
+                initInference(file, type)
+            } else {
+                refreshRuntimeStateForSelected()
+            }
         }
     }
 
@@ -190,18 +325,90 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         initJob = null
         val old = inferenceService
         inferenceService = null
+        _loadedModelType.value = null
+        _activeBackendState.value = ""
         if (old != null) {
             scope.launch {
-                try { old.close() } catch (_: Exception) {}
+                modelLifecycleMutex.withLock {
+                    try { old.close() } catch (_: Throwable) {}
+                }
             }
         }
-        val file = _modelFileState.value
+        refreshRuntimeStateForSelected()
+    }
+
+    fun getPartialDownloadInfo(type: AiModelType): ResumableModelDownloader.PartialDownloadInfo? =
+        ResumableModelDownloader.getPartialInfo(modelsDir, type.id)
+
+    fun getPartialLayoutDownloadInfo(type: LayoutModelType): ResumableModelDownloader.PartialDownloadInfo? =
+        ResumableModelDownloader.getPartialInfo(modelsDir, type.id)
+
+    fun getAllPartialAiDownloads(): Map<AiModelType, ResumableModelDownloader.PartialDownloadInfo?> =
+        AiModelType.entries.associateWith { getPartialDownloadInfo(it) }
+
+    fun getAllPartialLayoutDownloads(): Map<LayoutModelType, ResumableModelDownloader.PartialDownloadInfo?> =
+        LayoutModelType.entries.associateWith { getPartialLayoutDownloadInfo(it) }
+
+    fun dismissAiDownloadBanner() {
+        val snap = _aiDownloadSnapshot.value
+        if (snap != null && !snap.isDownloading) _aiDownloadSnapshot.value = null
+    }
+
+    fun dismissLayoutDownloadBanner() {
+        val snap = _layoutDownloadSnapshot.value
+        if (snap != null && !snap.isDownloading) _layoutDownloadSnapshot.value = null
+    }
+
+    private fun refreshRuntimeStateForSelected() {
         val type = _selectedModelType.value
-        val activeLabel = _engineMode.value.displayLabel
-        _statusMessage.value = if (file != null) {
-            "$activeLabel • ${type.displayName} ready on disk"
+        val activeDl = _aiDownloadSnapshot.value
+        if (_isDownloading.value && activeDl?.modelId == type.id) {
+            _runtimeState.value = AiModelRuntimeState.DOWNLOADING
+            return
+        }
+        if (initJob?.isActive == true && _loadedModelType.value == null) {
+            _runtimeState.value = AiModelRuntimeState.LOADING
+            return
+        }
+        val svc = inferenceService
+        if (svc != null && svc.isReady && svc.modelType == type) {
+            _loadedModelType.value = type
+            _activeBackendState.value = svc.activeBackend
+            _runtimeState.value = if (_engineMode.value == ProcessingEngine.AI) {
+                AiModelRuntimeState.ACTIVE
+            } else {
+                AiModelRuntimeState.LOADED_STANDBY
+            }
+            _statusMessage.value = if (_engineMode.value == ProcessingEngine.AI) {
+                "${type.displayName} Active • ${svc.activeBackend}"
+            } else {
+                "${type.displayName} Loaded (Standby) • Switch to ✦ AI mode to activate"
+            }
+            return
+        }
+        val installed = _modelFileState.value?.takeIf {
+            isValidModelBundle(it) && type.candidateFilenames.any { n -> n.equals(it.name, ignoreCase = true) }
+        } ?: findValidModelFileForType(type)
+
+        if (installed != null) {
+            _modelFileState.value = installed
+            _runtimeState.value = AiModelRuntimeState.INSTALLED_NOT_LOADED
+            _statusMessage.value = "${type.displayName} installed (${formatFileSize(installed.length())}) • Not loaded in memory"
+            return
+        }
+        _modelFileState.value = null
+        val partial = getPartialDownloadInfo(type)
+        if (partial != null && partial.bytesDownloaded > 0L) {
+            _runtimeState.value = AiModelRuntimeState.PAUSED_RESUMABLE
+            val totalStr = if (partial.expectedTotalBytes > 0L) {
+                " / ${ResumableModelDownloader.formatBytes(partial.expectedTotalBytes)}"
+            } else {
+                " / ~${type.approxSizeMb} MB"
+            }
+            _statusMessage.value = "${type.displayName} download paused at ${ResumableModelDownloader.formatBytes(partial.bytesDownloaded)}$totalStr • Tap Resume to continue"
         } else {
-            "$activeLabel Active"
+            _runtimeState.value = AiModelRuntimeState.NOT_INSTALLED
+            _statusMessage.value = "${type.displayName} not downloaded • Download in background (~${type.approxSizeMb} MB) or import .litertlm"
         }
     }
 
@@ -216,13 +423,39 @@ class AiModelManager private constructor(private val context: Context) { // Thre
 
     fun getModelFile(): File? = _modelFileState.value
 
+    fun selectLayoutModelType(type: LayoutModelType) {
+        _selectedLayoutModelType.value = type
+        _layoutModelFileState.value = null // Clear stale file reference immediately so next call loads the newly selected model
+        prefs.edit().putString(KEY_SELECTED_LAYOUT_MODEL, type.id).apply()
+        scope.launch { checkAndLoadLayoutModel() }
+    }
+
+    fun getAvailableLayoutModels(): Map<LayoutModelType, File?> {
+        val searchDirs = modelSearchDirectories
+        return LayoutModelType.entries.associateWith { type ->
+            findValidLayoutOnnxFileForType(type, searchDirs)
+        }
+    }
+
+    private fun findValidLayoutOnnxFileForType(type: LayoutModelType, searchDirs: List<File> = modelSearchDirectories): File? {
+        for (filename in type.candidateFilenames) {
+            for (dir in searchDirs) {
+                val cand = File(dir, filename)
+                if (isValidOnnxLayoutModel(cand)) return cand
+            }
+        }
+        return null
+    }
+
     /**
-     * Returns the shared cached **Phase 3 `IndicDocLayoutEngine`** backed by `DocLayout-YOLO` ONNX
-     * when installed on disk, or clean OpenCV + ML Kit heuristic fallback otherwise.
+     * Returns the shared cached **Phase 3 `IndicDocLayoutEngine`** backed by the selected neural
+     * ONNX layout model (`DocLayout-YOLO` or `Bodhan AI IndicOCR Layout`) when installed, or clean
+     * OpenCV + ML Kit heuristic fallback otherwise.
      * Note: Callers should NOT close the returned shared engine!
      */
     fun getIndicDocLayoutEngine(): IndicDocLayoutEngine {
-        val modelFile = _layoutModelFileState.value ?: findValidLayoutOnnxFile()
+        val selectedType = _selectedLayoutModelType.value
+        val modelFile = _layoutModelFileState.value?.takeIf { isValidOnnxLayoutModel(it) } ?: findValidLayoutOnnxFile()
         val path = modelFile?.absolutePath
         synchronized(layoutEngineLock) {
             val existing = cachedLayoutEngine
@@ -236,9 +469,9 @@ class AiModelManager private constructor(private val context: Context) { // Thre
             if (modelFile != null) {
                 _layoutModelFileState.value = modelFile
                 _layoutStatusMessage.value = if (created.isModelReady) {
-                    "$DOCLAYOUT_YOLO_DISPLAY_NAME Active (${formatFileSize(modelFile.length())}) • ML Kit & AI Format Mode"
+                    "${created.activeModelKind} Active (${formatFileSize(modelFile.length())}) • All 3 OCR Modes"
                 } else {
-                    "DocLayout-YOLO ONNX failed to load • Using OpenCV 4-Signal Layout"
+                    "${selectedType.displayName} failed to load • Using OpenCV 4-Signal Layout"
                 }
             }
             return created
@@ -246,33 +479,54 @@ class AiModelManager private constructor(private val context: Context) { // Thre
     } // Close getIndicDocLayoutEngine
 
     fun checkAndLoadLayoutModel(): File? {
-        val found = findValidLayoutOnnxFile()
+        val selectedType = _selectedLayoutModelType.value
+        val found = findValidLayoutOnnxFileForType(selectedType)
         _layoutModelFileState.value = found
         if (found != null) {
+            _layoutRuntimeState.value = AiModelRuntimeState.LOADING
+            _layoutStatusMessage.value = "Loading ${selectedType.displayName} (${formatFileSize(found.length())})..."
             val engine = getIndicDocLayoutEngine()
-            _layoutStatusMessage.value = if (engine.isModelReady) {
-                "$DOCLAYOUT_YOLO_DISPLAY_NAME Active (${formatFileSize(found.length())}) • Neural Tables, Maps & Figures"
+            if (engine.isModelReady) {
+                _layoutRuntimeState.value = AiModelRuntimeState.ACTIVE
+                _layoutStatusMessage.value = "${engine.activeModelKind} Active (${formatFileSize(found.length())}) • Neural Tables, Maps & Figures"
             } else {
-                "OpenCV 4-Signal Layout Active • Could not initialize ${found.name}"
+                _layoutRuntimeState.value = AiModelRuntimeState.ERROR
+                _layoutStatusMessage.value = "OpenCV 4-Signal Layout Active • Could not initialize ${found.name}"
             }
         } else {
-            _layoutStatusMessage.value = "OpenCV 4-Signal Layout Active • Download $DOCLAYOUT_YOLO_DISPLAY_NAME (~${DOCLAYOUT_YOLO_APPROX_SIZE_MB} MB)"
+            val partial = getPartialLayoutDownloadInfo(selectedType)
+            if (_isDownloadingLayoutModel.value && _layoutDownloadSnapshot.value?.modelId == selectedType.id) {
+                _layoutRuntimeState.value = AiModelRuntimeState.DOWNLOADING
+            } else if (partial != null && partial.bytesDownloaded > 0L) {
+                _layoutRuntimeState.value = AiModelRuntimeState.PAUSED_RESUMABLE
+                _layoutStatusMessage.value = "${selectedType.displayName} download paused at ${ResumableModelDownloader.formatBytes(partial.bytesDownloaded)} • Tap Resume"
+            } else {
+                _layoutRuntimeState.value = AiModelRuntimeState.NOT_INSTALLED
+                _layoutStatusMessage.value = "OpenCV 4-Signal Layout Active • Download ${selectedType.displayName} (~${selectedType.approxSizeMb} MB)"
+            }
         }
         return found
     } // Close checkAndLoadLayoutModel
 
     private fun findValidLayoutOnnxFile(): File? {
+        val selectedType = _selectedLayoutModelType.value
+        findValidLayoutOnnxFileForType(selectedType)?.let { return it }
         val customPath = prefs.getString(KEY_CUSTOM_LAYOUT_ONNX_PATH, null)
+        if (!customPath.isNullOrBlank()) {
+            val f = File(customPath)
+            if (isValidOnnxLayoutModel(f) && selectedType.candidateFilenames.any { it.equals(f.name, ignoreCase = true) }) {
+                return f
+            }
+        }
+        // Fallback: if selected layout model isn't installed yet, check the other neural layout engine
+        for (other in LayoutModelType.entries) {
+            if (other == selectedType) continue
+            findValidLayoutOnnxFileForType(other)?.let { return it }
+        }
         if (!customPath.isNullOrBlank()) {
             val f = File(customPath)
             if (isValidOnnxLayoutModel(f)) return f
             prefs.edit().remove(KEY_CUSTOM_LAYOUT_ONNX_PATH).apply()
-        }
-        for (filename in DOCLAYOUT_YOLO_CANDIDATE_FILENAMES) {
-            for (dir in modelSearchDirectories) {
-                val cand = File(dir, filename)
-                if (isValidOnnxLayoutModel(cand)) return cand
-            }
         }
         return null
     } // Close findValidLayoutOnnxFile
@@ -303,107 +557,127 @@ class AiModelManager private constructor(private val context: Context) { // Thre
     } // Close isValidOnnxLayoutModel
 
     /**
-     * Streams Phase 3 **DocLayout-YOLO ONNX** (~77 MB) over enforced HTTPS with 128 KB buffered I/O.
+     * Launches a resumable background download of the selected neural layout ONNX model
+     * (`DocLayout-YOLO` ~72 MB or `Bodhan AI IndicOCR Layout` ~107 MB) via [ModelDownloadService]
+     * with live Android notification progress and HTTP Range resume.
      */
-    fun startLayoutModelDownload(customUrl: String? = null) {
+    fun startLayoutModelDownload(customUrl: String? = null, forceRestart: Boolean = false) {
         if (_isDownloadingLayoutModel.value) return
-        layoutDownloadJob?.cancel()
-        layoutDownloadJob = scope.launch {
-            _isDownloadingLayoutModel.value = true
-            _layoutDownloadProgress.value = 0f
-            _layoutStatusMessage.value = "Connecting to DocLayout-YOLO ONNX repository..."
-
-            val targetDir = File(context.filesDir, "models").apply { mkdirs() }
-            val partFile = File(targetDir, "doclayout_yolo_download.part")
-            val finalFile = File(targetDir, DOCLAYOUT_YOLO_DEFAULT_FILENAME)
-            var connection: HttpURLConnection? = null
-
-            try {
-                val downloadUrl = customUrl?.takeIf { it.isNotBlank() } ?: DOCLAYOUT_YOLO_DOWNLOAD_URL
-                if (!downloadUrl.startsWith("https://", ignoreCase = true)) {
-                    throw SecurityException("Only secure HTTPS URLs are permitted.")
-                }
-                val url = URL(downloadUrl)
-                connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "ScanOCR-Android")
-                }
-                val code = connection.responseCode
-                if (code !in 200..299) throw Exception("Server returned HTTP $code")
-
-                val totalLen = connection.contentLengthLong
-                var bytesRead = 0L
-                BufferedInputStream(connection.inputStream, IO_BUFFER_BYTES).use { input ->
-                    BufferedOutputStream(FileOutputStream(partFile), IO_BUFFER_BYTES).use { output ->
-                        val buf = ByteArray(IO_BUFFER_BYTES)
-                        var n = 0
-                        var lastUiMs = System.currentTimeMillis()
-                        while (isActive && input.read(buf).also { n = it } != -1) {
-                            output.write(buf, 0, n)
-                            bytesRead += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiMs > 100L) {
-                                _layoutDownloadProgress.value = if (totalLen > 0L) (bytesRead.toFloat() / totalLen.toFloat()).coerceIn(0f, 1f) else 0.5f
-                                _layoutStatusMessage.value = "Downloading $DOCLAYOUT_YOLO_DISPLAY_NAME: ${formatFileSize(bytesRead)}" +
-                                    (if (totalLen > 0L) " / ${formatFileSize(totalLen)}" else "")
-                                lastUiMs = now
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                if (!isActive) {
-                    if (partFile.exists()) partFile.delete()
-                    return@launch
-                }
-                if (finalFile.exists()) finalFile.delete()
-                if (!partFile.renameTo(finalFile)) {
-                    partFile.copyTo(finalFile, overwrite = true)
-                    partFile.delete()
-                }
-                if (isValidOnnxLayoutModel(finalFile)) {
-                    _layoutDownloadProgress.value = 1.0f
-                    _layoutModelFileState.value = finalFile
-                    prefs.edit().putString(KEY_CUSTOM_LAYOUT_ONNX_PATH, finalFile.absolutePath).apply()
-                    val engine = getIndicDocLayoutEngine()
-                    _layoutStatusMessage.value = if (engine.isModelReady) {
-                        "$DOCLAYOUT_YOLO_DISPLAY_NAME Active (${formatFileSize(finalFile.length())}) • Neural Format Engine Ready"
-                    } else {
-                        "Downloaded ONNX could not be opened • Using OpenCV 4-Signal Layout"
-                    }
-                } else {
-                    finalFile.delete()
-                    throw Exception("Downloaded file is not a valid ONNX protobuf model.")
-                }
-            } catch (e: Exception) {
-                if (isActive) {
-                    _layoutDownloadProgress.value = 0f
-                    _layoutStatusMessage.value = "Layout Download Failed: ${e.localizedMessage ?: "Unknown error"}"
-                }
-                if (partFile.exists()) partFile.delete()
-            } finally {
-                connection?.disconnect()
-                _isDownloadingLayoutModel.value = false
-            }
+        val selectedType = _selectedLayoutModelType.value
+        val existingBytes = if (forceRestart) 0L else (getPartialLayoutDownloadInfo(selectedType)?.bytesDownloaded ?: 0L)
+        val totalApprox = selectedType.approxSizeMb.toLong() * 1024L * 1024L
+        _isDownloadingLayoutModel.value = true
+        _layoutRuntimeState.value = AiModelRuntimeState.DOWNLOADING
+        _layoutDownloadProgress.value = if (totalApprox > 0L) (existingBytes.toFloat() / totalApprox.toFloat()).coerceIn(0f, 0.99f) else 0f
+        _layoutStatusMessage.value = if (existingBytes > 0L) {
+            "Resuming ${selectedType.displayName} from ${ResumableModelDownloader.formatBytes(existingBytes)}..."
+        } else {
+            "Starting background download for ${selectedType.displayName}..."
         }
+        _layoutDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = selectedType.id,
+            displayName = selectedType.displayName,
+            isLayoutModel = true,
+            bytesDownloaded = existingBytes,
+            totalBytes = totalApprox,
+            progress = _layoutDownloadProgress.value,
+            statusText = _layoutStatusMessage.value,
+            isDownloading = true
+        )
+        ModelDownloadService.startLayoutDownload(context, selectedType, customUrl, forceRestart)
     } // Close startLayoutModelDownload
 
     fun cancelLayoutModelDownload() {
-        layoutDownloadJob?.cancel()
-        layoutDownloadJob = null
-        _isDownloadingLayoutModel.value = false
-        _layoutDownloadProgress.value = 0f
-        _layoutStatusMessage.value = "DocLayout-YOLO download cancelled."
+        ModelDownloadService.pauseLayoutDownload(context)
     } // Close cancelLayoutModelDownload
 
+    fun discardPartialLayoutDownload(type: LayoutModelType = _selectedLayoutModelType.value) {
+        ResumableModelDownloader.clearPartialFiles(modelsDir, type.id)
+        if (_layoutDownloadSnapshot.value?.modelId == type.id && !_isDownloadingLayoutModel.value) {
+            _layoutDownloadSnapshot.value = null
+        }
+        scope.launch { checkAndLoadLayoutModel() }
+    }
+
+    internal fun onLayoutDownloadProgress(layoutType: LayoutModelType, event: ResumableModelDownloader.ProgressEvent) {
+        _isDownloadingLayoutModel.value = true
+        _layoutDownloadProgress.value = event.progressFraction
+        if (_selectedLayoutModelType.value == layoutType) {
+            _layoutRuntimeState.value = AiModelRuntimeState.DOWNLOADING
+            _layoutStatusMessage.value = event.statusText
+        }
+        _layoutDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = layoutType.id,
+            displayName = layoutType.displayName,
+            isLayoutModel = true,
+            bytesDownloaded = event.bytesDownloaded,
+            totalBytes = event.totalBytes,
+            progress = event.progressFraction,
+            speedBytesPerSec = event.speedBytesPerSec,
+            statusText = event.statusText,
+            isDownloading = true
+        )
+    }
+
+    internal fun onLayoutDownloadCompleted(layoutType: LayoutModelType, finalFile: File) {
+        _isDownloadingLayoutModel.value = false
+        _layoutDownloadProgress.value = 1f
+        prefs.edit().putString(KEY_CUSTOM_LAYOUT_ONNX_PATH, finalFile.absolutePath).apply()
+        _layoutDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = layoutType.id,
+            displayName = layoutType.displayName,
+            isLayoutModel = true,
+            bytesDownloaded = finalFile.length(),
+            totalBytes = finalFile.length(),
+            progress = 1f,
+            statusText = "${layoutType.displayName} downloaded (${formatFileSize(finalFile.length())}) • Ready",
+            isCompleted = true
+        )
+        if (_selectedLayoutModelType.value == layoutType) {
+            _layoutModelFileState.value = finalFile
+            scope.launch { checkAndLoadLayoutModel() }
+        }
+    }
+
+    internal fun onLayoutDownloadPausedOrFailed(
+        layoutType: LayoutModelType,
+        message: String,
+        isError: Boolean,
+        bytesSaved: Long,
+        totalBytes: Long
+    ) {
+        _isDownloadingLayoutModel.value = false
+        val prog = if (totalBytes > 0L) (bytesSaved.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f) else 0f
+        _layoutDownloadProgress.value = prog
+        _layoutDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = layoutType.id,
+            displayName = layoutType.displayName,
+            isLayoutModel = true,
+            bytesDownloaded = bytesSaved,
+            totalBytes = totalBytes,
+            progress = prog,
+            statusText = message,
+            isDownloading = false,
+            isPausedResumable = bytesSaved > 0L,
+            isError = isError
+        )
+        if (_selectedLayoutModelType.value == layoutType) {
+            _layoutStatusMessage.value = message
+            _layoutRuntimeState.value = when {
+                bytesSaved > 0L -> AiModelRuntimeState.PAUSED_RESUMABLE
+                isError -> AiModelRuntimeState.ERROR
+                else -> AiModelRuntimeState.NOT_INSTALLED
+            }
+        }
+    }
+
     suspend fun importLocalLayoutModelFile(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        val selectedType = _selectedLayoutModelType.value
         val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
-        val targetFile = File(modelsDir, DOCLAYOUT_YOLO_DEFAULT_FILENAME)
-        val tempFile = File(modelsDir, "import_temp_doclayout.onnx")
+        val targetFile = File(modelsDir, selectedType.defaultFilename)
+        val tempFile = File(modelsDir, "import_temp_layout.onnx")
         try {
-            _layoutStatusMessage.value = "Importing local DocLayout-YOLO .onnx model..."
+            _layoutStatusMessage.value = "Importing local ${selectedType.displayName} (.onnx)..."
             val copied = context.contentResolver.openInputStream(uri)?.use { rawIn ->
                 BufferedInputStream(rawIn, IO_BUFFER_BYTES).use { input ->
                     BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_BYTES).use { output ->
@@ -425,7 +699,9 @@ class AiModelManager private constructor(private val context: Context) { // Thre
             }
             _layoutModelFileState.value = targetFile
             prefs.edit().putString(KEY_CUSTOM_LAYOUT_ONNX_PATH, targetFile.absolutePath).apply()
+            _layoutRuntimeState.value = AiModelRuntimeState.LOADING
             val engine = getIndicDocLayoutEngine()
+            _layoutRuntimeState.value = if (engine.isModelReady) AiModelRuntimeState.ACTIVE else AiModelRuntimeState.ERROR
             engine.isModelReady
         } catch (e: Exception) {
             if (tempFile.exists()) tempFile.delete()
@@ -483,10 +759,7 @@ class AiModelManager private constructor(private val context: Context) { // Thre
         return valid
     } // Close isValidModelBundle
 
-    fun checkAndLoadModel(): File? {
-        var currentType = _selectedModelType.value
-        val searchDirs = modelSearchDirectories
-
+    private fun findValidModelFileForType(type: AiModelType, searchDirs: List<File> = modelSearchDirectories): File? {
         val customPathStr = prefs.getString(KEY_CUSTOM_PATH, null)
         val validCustomFile = customPathStr?.let { path ->
             val f = File(path)
@@ -495,12 +768,18 @@ class AiModelManager private constructor(private val context: Context) { // Thre
                 null
             }
         }
+        return validCustomFile?.takeIf {
+            type.candidateFilenames.any { name -> name.equals(it.name, ignoreCase = true) }
+        } ?: findFirstValidCandidate(type, searchDirs)
+    }
 
-        var foundSelected = validCustomFile?.takeIf {
-            currentType.candidateFilenames.any { name -> name.equals(it.name, ignoreCase = true) }
-        } ?: findFirstValidCandidate(currentType, searchDirs)
+    fun checkAndLoadModel(allowAutoFallback: Boolean = false): File? {
+        var currentType = _selectedModelType.value
+        val searchDirs = modelSearchDirectories
 
-        if (foundSelected == null) {
+        var foundSelected = findValidModelFileForType(currentType, searchDirs)
+
+        if (foundSelected == null && allowAutoFallback) {
             for (altType in AiModelType.entries) {
                 if (altType == currentType) continue
                 val altFile = findFirstValidCandidate(altType, searchDirs)
@@ -519,164 +798,200 @@ class AiModelManager private constructor(private val context: Context) { // Thre
                 inferenceService?.modelType == currentType && isModelReady
             _modelFileState.value = foundSelected
             if (_engineMode.value != ProcessingEngine.AI) {
-                if (inferenceService != null) {
+                if (inferenceService != null && inferenceService?.modelType != currentType) {
                     unloadInference()
                 } else {
-                    _statusMessage.value = "Fast Mode (Google ML Kit) • ${currentType.displayName} ready on disk"
+                    refreshRuntimeStateForSelected()
                 }
             } else if (!alreadyLoaded) {
+                _runtimeState.value = AiModelRuntimeState.LOADING
                 _statusMessage.value = "${currentType.displayName} Found (${formatFileSize(foundSelected.length())}) • Loading..."
                 initInference(foundSelected, currentType)
+            } else {
+                refreshRuntimeStateForSelected()
             }
             return foundSelected
         }
 
         _modelFileState.value = null
-        _statusMessage.value = "Google ML Kit Active • Download ${currentType.displayName} (<2 GB) for handwriting vision escalation."
+        refreshRuntimeStateForSelected()
         return null
     } // Close checkAndLoadModel
 
     private fun initInference(file: File, modelType: AiModelType = _selectedModelType.value) {
-        initJob?.cancel()
+        val prevJob = initJob
+        prevJob?.cancel()
+        _runtimeState.value = AiModelRuntimeState.LOADING
+        _statusMessage.value = "Loading ${modelType.displayName} (${formatFileSize(file.length())}) into LiteRT-LM memory..."
         initJob = scope.launch {
-            try {
-                inferenceService?.close()
-                inferenceService = null
-                _statusMessage.value = "Initializing ${modelType.displayName} LiteRT-LM Vision Engine..."
-                val service = AiInferenceService(context, file, modelType)
-                if (!isActive) {
-                    service.close()
-                    return@launch
+            modelLifecycleMutex.withLock {
+                if (!isActive) return@withLock
+                // Skip redundant re-init if the exact same model file is already loaded and ready!
+                val currentSvc = inferenceService
+                if (currentSvc != null && currentSvc.isReady && currentSvc.modelType == modelType &&
+                    _modelFileState.value?.absolutePath == file.absolutePath
+                ) {
+                    refreshRuntimeStateForSelected()
+                    return@withLock
                 }
-                inferenceService = service
-                if (service.isReady) {
-                    _statusMessage.value = "${modelType.displayName} Ready • ${service.activeBackend}"
-                } else {
+                try {
+                    try { inferenceService?.close() } catch (_: Throwable) {}
+                    inferenceService = null
+                    _loadedModelType.value = null
+                    _activeBackendState.value = ""
+                    val service = AiInferenceService(context, file, modelType)
+                    if (!isActive) {
+                        try { service.close() } catch (_: Throwable) {}
+                        return@withLock
+                    }
+                    inferenceService = service
+                    _activeBackendState.value = service.activeBackend
+                    if (service.isReady) {
+                        _loadedModelType.value = modelType
+                        _runtimeState.value = if (_engineMode.value == ProcessingEngine.AI) {
+                            AiModelRuntimeState.ACTIVE
+                        } else {
+                            AiModelRuntimeState.LOADED_STANDBY
+                        }
+                        _statusMessage.value = if (_engineMode.value == ProcessingEngine.AI) {
+                            "${modelType.displayName} Active • ${service.activeBackend}"
+                        } else {
+                            "${modelType.displayName} Loaded (Standby) • Switch to ✦ AI mode to activate"
+                        }
+                    } else {
+                        _loadedModelType.value = null
+                        _runtimeState.value = AiModelRuntimeState.ERROR
+                        if (prefs.getString(KEY_CUSTOM_PATH, null) == file.absolutePath) {
+                            prefs.edit().remove(KEY_CUSTOM_PATH).apply()
+                        }
+                        _statusMessage.value = "${modelType.displayName} Unavailable (${service.activeBackend}) • Using Google ML Kit"
+                    }
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    e.printStackTrace()
+                    _loadedModelType.value = null
+                    _runtimeState.value = AiModelRuntimeState.ERROR
                     if (prefs.getString(KEY_CUSTOM_PATH, null) == file.absolutePath) {
                         prefs.edit().remove(KEY_CUSTOM_PATH).apply()
                     }
-                    _statusMessage.value = "${modelType.displayName} Unavailable (${service.activeBackend}) • Using Google ML Kit"
+                    _statusMessage.value = "Init Failed: ${e.localizedMessage} • Using Google ML Kit"
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                if (prefs.getString(KEY_CUSTOM_PATH, null) == file.absolutePath) {
-                    prefs.edit().remove(KEY_CUSTOM_PATH).apply()
-                }
-                _statusMessage.value = "Init Failed: ${e.localizedMessage} • Using Google ML Kit"
             }
         }
     } // Close initInference
 
-    fun startDownload(customUrl: String? = null) {
+    fun startDownload(customUrl: String? = null, forceRestart: Boolean = false) {
         if (_isDownloading.value) return
-        downloadJob?.cancel()
-
         val currentType = _selectedModelType.value
-        downloadJob = scope.launch {
-            _isDownloading.value = true
-            _downloadProgress.value = 0f
-            _statusMessage.value = "Connecting to ${currentType.displayName} repository..."
-
-            val targetDir = File(context.filesDir, "models").apply { mkdirs() }
-            val downloadPartFile = File(targetDir, "${currentType.id}_download.part")
-            val finalModelFile = File(targetDir, currentType.defaultFilename)
-
-            var connection: HttpURLConnection? = null
-            try {
-                val downloadUrl = customUrl?.takeIf { it.isNotBlank() } ?: currentType.downloadUrl
-                if (!downloadUrl.startsWith("https://", ignoreCase = true)) {
-                    throw SecurityException("Insecure download URL: Only secure HTTPS connections are permitted.")
-                }
-                val url = URL(downloadUrl)
-                if (!url.protocol.equals("https", ignoreCase = true)) {
-                    throw SecurityException("Only HTTPS protocol is supported for model downloads.")
-                }
-
-                connection = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "ScanOCR-Android")
-                }
-
-                val responseCode = connection.responseCode
-                if (responseCode !in 200..299) {
-                    throw Exception("Server returned HTTP $responseCode")
-                }
-
-                val totalLength = connection.contentLengthLong
-                var bytesReadTotal = 0L
-
-                BufferedInputStream(connection.inputStream, IO_BUFFER_BYTES).use { input ->
-                    BufferedOutputStream(FileOutputStream(downloadPartFile), IO_BUFFER_BYTES).use { output ->
-                        val buffer = ByteArray(IO_BUFFER_BYTES)
-                        var bytes = 0
-                        var lastProgressUpdate = System.currentTimeMillis()
-
-                        while (isActive && input.read(buffer).also { bytes = it } != -1) {
-                            output.write(buffer, 0, bytes)
-                            bytesReadTotal += bytes
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastProgressUpdate > 100L) {
-                                val progress = if (totalLength > 0L) {
-                                    bytesReadTotal.toFloat() / totalLength.toFloat()
-                                } else {
-                                    0.5f
-                                }
-                                _downloadProgress.value = progress.coerceIn(0f, 1f)
-                                _statusMessage.value = "Downloading ${currentType.displayName}: ${formatFileSize(bytesReadTotal)}" +
-                                    (if (totalLength > 0L) " / ${formatFileSize(totalLength)}" else "")
-                                lastProgressUpdate = now
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-
-                if (!isActive) {
-                    if (downloadPartFile.exists()) downloadPartFile.delete()
-                    return@launch
-                }
-
-                if (downloadPartFile.exists()) {
-                    if (finalModelFile.exists()) finalModelFile.delete()
-                    if (!downloadPartFile.renameTo(finalModelFile)) {
-                        downloadPartFile.copyTo(finalModelFile, overwrite = true)
-                        downloadPartFile.delete()
-                    }
-                }
-
-                validationCache.remove(finalModelFile.absolutePath)
-                if (isValidModelBundle(finalModelFile)) {
-                    _downloadProgress.value = 1.0f
-                    _statusMessage.value = "${currentType.displayName} downloaded. Initializing LiteRT-LM..."
-                    _modelFileState.value = finalModelFile
-                    initInference(finalModelFile, currentType)
-                } else {
-                    finalModelFile.delete()
-                    throw Exception("Downloaded file is not a verified LiteRT-LM (.litertlm) bundle.")
-                }
-            } catch (e: Exception) {
-                if (isActive) {
-                    e.printStackTrace()
-                    _downloadProgress.value = 0f
-                    _statusMessage.value = "Download Failed: ${e.localizedMessage ?: "Unknown error"}"
-                }
-                if (downloadPartFile.exists()) downloadPartFile.delete()
-            } finally {
-                connection?.disconnect()
-                _isDownloading.value = false
-            }
+        val existingBytes = if (forceRestart) 0L else (getPartialDownloadInfo(currentType)?.bytesDownloaded ?: 0L)
+        val totalApprox = currentType.approxSizeMb.toLong() * 1024L * 1024L
+        _isDownloading.value = true
+        _runtimeState.value = AiModelRuntimeState.DOWNLOADING
+        _downloadProgress.value = if (totalApprox > 0L) (existingBytes.toFloat() / totalApprox.toFloat()).coerceIn(0f, 0.99f) else 0f
+        _statusMessage.value = if (existingBytes > 0L) {
+            "Resuming ${currentType.displayName} from ${ResumableModelDownloader.formatBytes(existingBytes)}..."
+        } else {
+            "Starting background download for ${currentType.displayName}..."
         }
+        _aiDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = currentType.id,
+            displayName = currentType.displayName,
+            isLayoutModel = false,
+            bytesDownloaded = existingBytes,
+            totalBytes = totalApprox,
+            progress = _downloadProgress.value,
+            statusText = _statusMessage.value,
+            isDownloading = true
+        )
+        ModelDownloadService.startAiDownload(context, currentType, customUrl, forceRestart)
     } // Close startDownload
 
     fun cancelDownload() {
-        downloadJob?.cancel()
-        downloadJob = null
+        ModelDownloadService.pauseAiDownload(context)
+    }
+
+    fun discardPartialDownload(type: AiModelType = _selectedModelType.value) {
+        ResumableModelDownloader.clearPartialFiles(modelsDir, type.id)
+        if (_aiDownloadSnapshot.value?.modelId == type.id && !_isDownloading.value) {
+            _aiDownloadSnapshot.value = null
+        }
+        refreshRuntimeStateForSelected()
+    }
+
+    internal fun onAiDownloadProgress(modelType: AiModelType, event: ResumableModelDownloader.ProgressEvent) {
+        _isDownloading.value = true
+        _downloadProgress.value = event.progressFraction
+        if (_selectedModelType.value == modelType) {
+            _runtimeState.value = AiModelRuntimeState.DOWNLOADING
+            _statusMessage.value = event.statusText
+        }
+        _aiDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = modelType.id,
+            displayName = modelType.displayName,
+            isLayoutModel = false,
+            bytesDownloaded = event.bytesDownloaded,
+            totalBytes = event.totalBytes,
+            progress = event.progressFraction,
+            speedBytesPerSec = event.speedBytesPerSec,
+            statusText = event.statusText,
+            isDownloading = true
+        )
+    }
+
+    internal fun onAiDownloadCompleted(modelType: AiModelType, finalFile: File) {
+        validationCache.remove(finalFile.absolutePath)
         _isDownloading.value = false
-        _downloadProgress.value = 0f
-        _statusMessage.value = "Download cancelled."
+        _downloadProgress.value = 1f
+        _aiDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = modelType.id,
+            displayName = modelType.displayName,
+            isLayoutModel = false,
+            bytesDownloaded = finalFile.length(),
+            totalBytes = finalFile.length(),
+            progress = 1f,
+            statusText = "${modelType.displayName} downloaded (${formatFileSize(finalFile.length())}) • Ready",
+            isCompleted = true
+        )
+        if (_selectedModelType.value == modelType) {
+            _modelFileState.value = finalFile
+            if (_engineMode.value == ProcessingEngine.AI) {
+                initInference(finalFile, modelType)
+            } else {
+                refreshRuntimeStateForSelected()
+            }
+        }
+    }
+
+    internal fun onAiDownloadPausedOrFailed(
+        modelType: AiModelType,
+        message: String,
+        isError: Boolean,
+        bytesSaved: Long,
+        totalBytes: Long
+    ) {
+        _isDownloading.value = false
+        val prog = if (totalBytes > 0L) (bytesSaved.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f) else 0f
+        _downloadProgress.value = prog
+        _aiDownloadSnapshot.value = ModelDownloadSnapshot(
+            modelId = modelType.id,
+            displayName = modelType.displayName,
+            isLayoutModel = false,
+            bytesDownloaded = bytesSaved,
+            totalBytes = totalBytes,
+            progress = prog,
+            statusText = message,
+            isDownloading = false,
+            isPausedResumable = bytesSaved > 0L,
+            isError = isError
+        )
+        if (_selectedModelType.value == modelType) {
+            _statusMessage.value = message
+            _runtimeState.value = when {
+                bytesSaved > 0L -> AiModelRuntimeState.PAUSED_RESUMABLE
+                isError -> AiModelRuntimeState.ERROR
+                else -> AiModelRuntimeState.NOT_INSTALLED
+            }
+        }
     }
 
     suspend fun importLocalModelFile(uri: Uri): Boolean = withContext(Dispatchers.IO) {

@@ -237,16 +237,32 @@ class TesseractOcrEngine private constructor(private val appContext: Context) : 
                 val fileName = "$lang.traineddata"
                 val targetFile = File(tessDir, fileName)
 
-                // Prefer user-installed tessdata_best if larger than current target
-                val userBest = externalBestDirs.map { File(it, fileName) }
-                    .firstOrNull { it.exists() && it.length() > 500_000L }
-                if (userBest != null && (!targetFile.exists() || userBest.length() > targetFile.length())) {
-                    userBest.inputStream().use { input ->
-                        FileOutputStream(targetFile).use { output -> input.copyTo(output) }
+                // Prefer user-installed tessdata_best if readable (guarded against Android 11+ Scoped Storage EACCES!)
+                var installedFromExternal = false
+                try {
+                    val userBest = externalBestDirs.map { File(it, fileName) }
+                        .firstOrNull { it.exists() && it.canRead() && it.length() > 500_000L }
+                    if (userBest != null && (!targetFile.exists() || userBest.length() > targetFile.length())) {
+                        val tmpBest = File(tessDir, "$fileName.tmp")
+                        userBest.inputStream().use { input ->
+                            FileOutputStream(tmpBest).use { output -> input.copyTo(output) }
+                        }
+                        if (tmpBest.exists() && tmpBest.length() > 500_000L) {
+                            if (targetFile.exists()) targetFile.delete()
+                            if (!tmpBest.renameTo(targetFile)) {
+                                tmpBest.copyTo(targetFile, overwrite = true)
+                                tmpBest.delete()
+                            }
+                            Log.i(TAG, "Installed external tessdata_best: $fileName (${targetFile.length()} B)")
+                            installedFromExternal = true
+                        } else {
+                            tmpBest.delete()
+                        }
                     }
-                    Log.i(TAG, "Installed external tessdata_best: $fileName (${targetFile.length()} B)")
-                    continue
+                } catch (extErr: Throwable) {
+                    Log.w(TAG, "Skipping unreadable external tessdata ($fileName): ${extErr.message}")
                 }
+                if (installedFromExternal) continue
 
                 if (!targetFile.exists() || targetFile.length() < 100_000L) {
                     appContext.assets.open("$ASSET_TESSDATA_DIR/$fileName").use { input ->
@@ -278,7 +294,12 @@ class TesseractOcrEngine private constructor(private val appContext: Context) : 
         val effectiveSpec = availableLangs.joinToString("+").ifBlank { return null }
         cachedApis[effectiveSpec]?.let { return it }
 
-        val api = TessBaseAPI()
+        val api = try {
+            TessBaseAPI()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to instantiate native TessBaseAPI: ${t.message}", t)
+            return null
+        }
         val ok = try {
             api.init(rootDir.absolutePath, effectiveSpec, TessBaseAPI.OEM_LSTM_ONLY)
         } catch (t: Throwable) {

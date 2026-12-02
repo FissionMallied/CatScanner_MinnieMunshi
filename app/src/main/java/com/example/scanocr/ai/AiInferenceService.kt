@@ -24,18 +24,27 @@ import com.example.scanocr.ocr.OcrPipelineTrace // Per-page pipeline trace count
 import com.google.ai.edge.litertlm.Backend // LiteRT-LM hardware backend selector (GPU / CPU)
 import com.google.ai.edge.litertlm.Content // LiteRT-LM multimodal content primitives (ImageBytes / Text)
 import com.google.ai.edge.litertlm.Contents // LiteRT-LM multimodal message content list
+import com.google.ai.edge.litertlm.Conversation // LiteRT-LM cancelable conversation session
 import com.google.ai.edge.litertlm.ConversationConfig // LiteRT-LM conversation configuration
 import com.google.ai.edge.litertlm.Engine // LiteRT-LM on-device multimodal engine
 import com.google.ai.edge.litertlm.EngineConfig // LiteRT-LM engine configuration
+import com.google.ai.edge.litertlm.Message // LiteRT-LM streaming message chunk
+import com.google.ai.edge.litertlm.MessageCallback // LiteRT-LM non-blocking streaming callback
+import com.google.ai.edge.litertlm.RepetitionPenaltyConfig // LiteRT-LM repetition penalty preventing token loops
 import com.google.ai.edge.litertlm.SamplerConfig // LiteRT-LM deterministic decoding sampler configuration
 import com.google.ai.edge.litertlm.ThinkingConfig // LiteRT-LM thinking toggle for models that expose thinking channels
 import kotlinx.coroutines.Dispatchers // Coroutine Dispatchers for background compute offloading
+import kotlinx.coroutines.suspendCancellableCoroutine // Bridge async LiteRT-LM callbacks with instant cancelProcess()
 import kotlinx.coroutines.sync.Mutex // Coroutine Mutex to serialize concurrent native inference calls
 import kotlinx.coroutines.sync.withLock // Exception-safe mutex acquisition
 import kotlinx.coroutines.withContext // Offload generation off the main UI thread
+import kotlinx.coroutines.withTimeoutOrNull // Hard timeout preventing infinite native hangs on Mali/Exynos GPUs
 import java.io.ByteArrayOutputStream // In-memory PNG encoder for LiteRT-LM Content.ImageBytes
 import java.io.File // Verified local .litertlm model bundle file on disk
 import java.util.Locale // Locale-invariant string normalization
+import java.util.concurrent.atomic.AtomicBoolean // Thread-safe single-completion guard for MessageCallback
+import java.util.concurrent.atomic.AtomicInteger // Thread-safe consecutive timeout/failure circuit breaker
+import kotlin.coroutines.resume // Resume cancellable coroutine cleanly
 import kotlin.math.max // Coordinate clamping
 import kotlin.math.roundToInt // Coordinate rescaling
 
@@ -62,6 +71,17 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
     companion object {
         private const val TAG = "ScanOCR_Pipeline"
         private const val HANDWRITING_TRUST_VLM_CUTOFF = 0.58f // Always trust validated VLM over <0.58 unreadable ML Kit handwriting
+        private const val CROP_INFERENCE_TIMEOUT_MS = 22_000L // Hard per-crop timeout on physical phones (prevents infinite GPU/CPU hangs)
+        private const val CROP_INFERENCE_TIMEOUT_EMULATOR_MS = 45_000L // Generous per-crop timeout on software x86_64 emulator
+        private const val NUMERIC_INFERENCE_TIMEOUT_MS = 10_000L // Hard per-token numeric zoom timeout
+        private const val NUMERIC_INFERENCE_TIMEOUT_EMULATOR_MS = 20_000L
+        private const val TEXT_INFERENCE_TIMEOUT_MS = 25_000L
+        private const val MAX_VLM_BUDGET_PER_PAGE_MS = 45_000L // Bounded per-page VLM time budget so multi-page PDFs always finish promptly
+        private const val MAX_VLM_BUDGET_PER_PAGE_EMULATOR_MS = 150_000L
+        private const val MAX_CONSECUTIVE_VLM_FAILURES = 2 // Auto-trip circuit breaker if VLM hangs/stalls twice consecutively
+        private const val MAX_STRIPS_PER_PAGE = 6 // Prioritized top low-confidence strips per page (prevents 18-call/page multi-hour stalls)
+        private const val MAX_MISSED_ZONES_PER_PAGE = 2 // Bounded missed handwritten ink zones per page
+        private const val MAX_NUMERIC_SUSPECTS_PER_PAGE = 2 // Bounded zoomed numeric verifications per page
 
         private const val SYSTEM_OCR_INSTRUCTION =
             "You are a precise optical character recognition (OCR) engine for scanned Indian documents " +
@@ -71,12 +91,131 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                 "Never translate, summarize, explain, or apologize. Output ONLY the exact transcribed text."
 
         private val IS_EMULATOR: Boolean by lazy {
-            Build.HARDWARE.contains("goldfish") ||
-                Build.HARDWARE.contains("ranchu") ||
-                Build.MODEL.contains("google_sdk") ||
-                Build.MODEL.contains("Emulator") ||
-                Build.PRODUCT.contains("sdk") ||
-                Build.FINGERPRINT.startsWith("generic")
+            isEmulatorDevice(
+                hardware = Build.HARDWARE.orEmpty(),
+                model = Build.MODEL.orEmpty(),
+                product = Build.PRODUCT.orEmpty(),
+                fingerprint = Build.FINGERPRINT.orEmpty()
+            )
+        }
+
+        private val PREFER_CPU_ONLY_BACKEND: Boolean by lazy {
+            val socMfg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
+            val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL.orEmpty() else ""
+            shouldPreferCpuOnlyBackend(
+                hardware = Build.HARDWARE.orEmpty(),
+                board = Build.BOARD.orEmpty(),
+                socManufacturer = socMfg,
+                socModel = socModel,
+                model = Build.MODEL.orEmpty(),
+                product = Build.PRODUCT.orEmpty(),
+                fingerprint = Build.FINGERPRINT.orEmpty()
+            )
+        }
+
+        fun isEmulatorDevice(
+            hardware: String,
+            model: String,
+            product: String,
+            fingerprint: String
+        ): Boolean {
+            return hardware.contains("goldfish", ignoreCase = true) ||
+                hardware.contains("ranchu", ignoreCase = true) ||
+                model.contains("google_sdk", ignoreCase = true) ||
+                model.contains("emulator", ignoreCase = true) ||
+                product.contains("sdk", ignoreCase = true) ||
+                fingerprint.startsWith("generic", ignoreCase = true)
+        }
+
+        /**
+         * Pure-JVM hardware classifier routing Emulators and ARM Mali / Samsung Exynos / MediaTek /
+         * Tensor SoCs straight to deterministic multi-threaded CPU (XNNPACK) instead of LiteRT-LM's
+         * OpenCL `Backend.GPU()`, which is known to deadlock or hang indefinitely inside `libGLES_mali.so`
+         * / `clFinish` on Exynos 2100 (Samsung S21 Ultra `SM-G998B` Mali-G78) and similar Mali GPUs.
+         * Qualcomm Snapdragon Adreno devices continue using GPU acceleration.
+         */
+        fun shouldPreferCpuOnlyBackend(
+            hardware: String,
+            board: String,
+            socManufacturer: String,
+            socModel: String,
+            model: String,
+            product: String,
+            fingerprint: String
+        ): Boolean {
+            if (isEmulatorDevice(hardware, model, product, fingerprint)) return true
+            val combined = "$hardware $board $socManufacturer $socModel $model $product".lowercase(Locale.ROOT)
+            // Explicit Qualcomm Snapdragon Adreno tokens keep GPU acceleration unless also tagged Exynos/Mali
+            val isQualcomm = combined.contains("qcom") || combined.contains("qualcomm") ||
+                combined.contains("lahaina") || combined.contains("taro") ||
+                combined.contains("kalama") || combined.contains("pineapple") || combined.contains("adreno")
+            val isExynosOrMali = combined.contains("exynos") ||
+                combined.contains("s5e") ||
+                combined.contains("slsi") ||
+                combined.contains("universal") ||
+                combined.contains("mali") ||
+                combined.contains("xclipse") ||
+                combined.contains("sm-g998b") || // Galaxy S21 Ultra Exynos 2100
+                combined.contains("sm-g996b") || // Galaxy S21+ Exynos 2100
+                combined.contains("sm-g991b") || // Galaxy S21 Exynos 2100
+                combined.contains("sm-s908b") || // Galaxy S22 Ultra Exynos 2200
+                combined.contains("sm-s906b") || // Galaxy S22+ Exynos 2200
+                combined.contains("sm-s901b") || // Galaxy S22 Exynos 2200
+                combined.contains("sm-s926b") || // Galaxy S24+ Exynos 2400
+                combined.contains("sm-s921b") || // Galaxy S24 Exynos 2400
+                combined.contains("tensor") ||
+                combined.contains("gs101") ||
+                combined.contains("gs201") ||
+                combined.contains("zuma") ||
+                combined.contains("mt6") ||
+                combined.contains("mediatek")
+            if (isExynosOrMali && !isQualcomm) return true
+            return false
+        }
+
+        /**
+         * Fast streaming-loop detector called on each streamed VLM token chunk so runaway `</think>`
+         * loops, repeated underscores/digits (`111111111111...`), or repeated phrases are cancelled
+         * immediately via `conv.cancelProcess()` instead of stalling until `maxOutputToken`.
+         */
+        fun detectEarlyLoopInStreamingText(text: String): Boolean {
+            if (text.length < 32) return false
+            // 1. Runaway Qwen3.5 thinking tags
+            var thinkHits = 0
+            var idx = 0
+            while (true) {
+                val found = text.indexOf("</think>", idx, ignoreCase = true)
+                if (found < 0) break
+                thinkHits++
+                if (thinkHits >= 3) return true
+                idx = found + 8
+            }
+            // 2. Single-character run >= 18 identical consecutive chars (e.g., "111111111111111111", "__________________")
+            var run = 1
+            for (i in 1 until text.length) {
+                if (text[i] == text[i - 1] && !text[i].isWhitespace()) {
+                    run++
+                    if (run >= 18) return true
+                } else {
+                    run = 1
+                }
+            }
+            // 3. Repeated 2-char unit like "\_\_\_\_\_\_\_\_\_" (>= 12 repeats)
+            if (text.length >= 24) {
+                val tail = text.takeLast(24)
+                val unit = tail.substring(0, 2)
+                if (unit.isNotBlank() && unit.repeat(12) == tail) return true
+            }
+            // 4. Repeated phrase tail (any 12..36 char window repeated 3 consecutive times)
+            val len = text.length
+            for (w in 12..minOf(36, len / 3)) {
+                val a = text.substring(len - w, len)
+                if (a.isBlank()) continue
+                val b = text.substring(len - 2 * w, len - w)
+                val c = text.substring(len - 3 * w, len - 2 * w)
+                if (a == b && b == c) return true
+            }
+            return false
         }
 
         fun isAiOcrCompatibleScript(detectedLang: String?): Boolean {
@@ -261,6 +400,9 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
     private var liteRtEngine: Engine? = null
     private var hasVisionCapability: Boolean = false
     private val inferenceMutex = Mutex()
+    private val consecutiveFailures = AtomicInteger(0)
+    @Volatile
+    private var vlmCircuitBroken: Boolean = false
     var activeBackend: String = "Initializing"
         private set
 
@@ -297,24 +439,53 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
     } // Close initEngine
 
     private fun initLiteRtLmEngine() {
-        val totalRamGb = try {
+        val (totalRamGb, availRamMb, isLowMemory) = try {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val memInfo = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(memInfo)
-            memInfo.totalMem / (1024L * 1024L * 1024L)
-        } catch (_: Exception) {
-            6L
+            Triple(
+                memInfo.totalMem / (1024L * 1024L * 1024L),
+                memInfo.availMem / (1024L * 1024L),
+                memInfo.lowMemory
+            )
+        } catch (_: Throwable) {
+            Triple(6L, 2048L, false)
+        }
+        val modelMb = (modelFile.length() / (1024L * 1024L)).coerceAtLeast(1L)
+        // Guard device stability: refuse to allocate a VLM if OS is in low-memory state or free RAM < 350 MB
+        if (isLowMemory || availRamMb < 350L) {
+            Log.w(TAG, "Skipping ${modelType.displayName} load to protect device stability (avail=${availRamMb}MB, lowMem=$isLowMemory)")
+            liteRtEngine = null
+            hasVisionCapability = false
+            activeBackend = "Paused (Low Free RAM: ${availRamMb} MB) • Using ML Kit Fallback"
+            return
         }
         val maxTokens = when {
-            totalRamGb <= 4L -> 768
+            totalRamGb <= 4L || availRamMb < modelMb + 400L -> 768
             totalRamGb <= 6L -> 1024
-            else -> 1536
+            else -> minOf(1536, modelType.recommendedMaxTokens)
         }
         val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val cacheDirFile = File(context.cacheDir, "litertlm_cache").apply { mkdirs() }
+        // Reclaim stale XNNPACK/GPU caches from previously loaded models (~0.6-1.4 GB each) so switching models never fills device storage!
+        try {
+            cacheDirFile.listFiles()?.forEach { cached ->
+                if (!cached.name.startsWith(modelFile.name)) {
+                    cached.deleteRecursively()
+                }
+            }
+        } catch (_: Throwable) {}
         val cachePath = cacheDirFile.absolutePath
 
-        if (!IS_EMULATOR && !modelType.preferCpuVisionBackend) {
+        if (PREFER_CPU_ONLY_BACKEND && !IS_EMULATOR) {
+            Log.i(
+                TAG,
+                "Exynos/Mali/Tensor SoC detected (hw=${Build.HARDWARE}, board=${Build.BOARD}, model=${Build.MODEL}): " +
+                    "routing ${modelType.displayName} directly to multi-threaded CPU (XNNPACK) to prevent Mali OpenCL GPU hangs."
+            )
+        }
+
+        if (!PREFER_CPU_ONLY_BACKEND && !modelType.preferCpuVisionBackend) {
             try {
                 val gpuConfig = EngineConfig(
                     modelPath = modelFile.absolutePath,
@@ -331,12 +502,12 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                 activeBackend = "${modelType.displayName} • LiteRT-LM GPU (Vision)"
                 Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
                 return
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "LiteRT-LM GPU+VisionGPU init failed, trying CPU vision backend: ${e.message}")
             }
         }
 
-        if (!IS_EMULATOR) {
+        if (!PREFER_CPU_ONLY_BACKEND) {
             try {
                 val mixedConfig = EngineConfig(
                     modelPath = modelFile.absolutePath,
@@ -353,7 +524,7 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                 activeBackend = "${modelType.displayName} • LiteRT-LM GPU + CPU Vision"
                 Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
                 return
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "LiteRT-LM mixed GPU/CPU init failed, falling back to CPU: ${e.message}")
             }
         }
@@ -373,11 +544,11 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             hasVisionCapability = true
             activeBackend = "${modelType.displayName} • LiteRT-LM CPU (Vision)"
             Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
-        } catch (cpuEx: Exception) {
-            Log.e(TAG, "LiteRT-LM CPU init failed", cpuEx)
+        } catch (cpuEx: Throwable) {
+            Log.e(TAG, "LiteRT-LM CPU init failed safely without crashing app", cpuEx)
             liteRtEngine = null
             hasVisionCapability = false
-            val cleanErr = cpuEx.localizedMessage?.lines()?.firstOrNull()?.trim() ?: "LiteRT-LM initialization failed"
+            val cleanErr = cpuEx.localizedMessage?.lines()?.firstOrNull()?.trim() ?: cpuEx.javaClass.simpleName
             activeBackend = "Engine Error: $cleanErr"
         }
     } // Close initLiteRtLmEngine
@@ -386,9 +557,113 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         get() = liteRtEngine != null
 
     val isVisionReady: Boolean
-        get() = liteRtEngine != null && hasVisionCapability
+        get() = liteRtEngine != null && hasVisionCapability && !vlmCircuitBroken
+
+    private fun recordVlmSuccess() {
+        consecutiveFailures.set(0)
+    }
+
+    private fun recordVlmTimeoutOrError(reason: String) {
+        val count = consecutiveFailures.incrementAndGet()
+        Log.w(TAG, "${modelType.displayName} VLM failure #$count/$MAX_CONSECUTIVE_VLM_FAILURES: $reason")
+        if (count >= MAX_CONSECUTIVE_VLM_FAILURES && !vlmCircuitBroken) {
+            vlmCircuitBroken = true
+            activeBackend = "${modelType.displayName} • Auto-Paused ($reason) • Using ML Kit"
+            Log.e(
+                TAG,
+                "Tripped VLM circuit breaker for ${modelType.displayName} after $count consecutive stalls/errors; " +
+                    "remaining pages will complete via ML Kit + Tesseract so document export always finishes."
+            )
+        }
+    }
+
+    /**
+     * Executes a LiteRT-LM conversation turn asynchronously via [Conversation.sendMessageAsync]
+     * wrapped in a hard [withTimeoutOrNull] deadline that invokes [Conversation.cancelProcess]
+     * immediately on timeout, cancellation, char ceiling, or streaming token repetition loops.
+     * Prevents infinite hangs on Mali/Exynos GPUs or runaway `</think>` / repeated-char generation.
+     */
+    private suspend fun runConversationWithTimeout(
+        conv: Conversation,
+        contents: Contents,
+        timeoutMs: Long,
+        maxChars: Int,
+        repetitionPenalty: Float = 1.15f
+    ): String? {
+        val repConfig = RepetitionPenaltyConfig(repetitionPenalty = repetitionPenalty)
+        val abortedEarlyLoop = AtomicBoolean(false)
+        val buffer = StringBuilder()
+
+        val result = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<String?> { cont ->
+                val done = AtomicBoolean(false)
+                fun finish(value: String?) {
+                    if (done.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(value)
+                    }
+                }
+                cont.invokeOnCancellation {
+                    try { conv.cancelProcess() } catch (_: Throwable) {}
+                }
+                try {
+                    conv.sendMessageAsync(
+                        contents,
+                        object : MessageCallback {
+                            override fun onMessage(message: Message) {
+                                val chunk = message.contents.contents
+                                    .filterIsInstance<Content.Text>()
+                                    .joinToString("") { it.text }
+                                if (chunk.isEmpty()) return
+                                synchronized(buffer) {
+                                    buffer.append(chunk)
+                                    val snap = buffer.toString()
+                                    if (snap.length >= maxChars || detectEarlyLoopInStreamingText(snap)) {
+                                        if (abortedEarlyLoop.compareAndSet(false, true)) {
+                                            try { conv.cancelProcess() } catch (_: Throwable) {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            override fun onDone() {
+                                val text = synchronized(buffer) { buffer.toString() }
+                                finish(if (abortedEarlyLoop.get() && detectEarlyLoopInStreamingText(text)) "" else text)
+                            }
+
+                            override fun onError(throwable: Throwable) {
+                                val text = synchronized(buffer) { buffer.toString() }
+                                if (abortedEarlyLoop.get()) {
+                                    // Cancellation triggered intentionally by our loop/char-cap guard
+                                    finish(if (detectEarlyLoopInStreamingText(text)) "" else text)
+                                } else {
+                                    Log.w(TAG, "${modelType.displayName} streaming error: ${throwable.message}")
+                                    finish(null)
+                                }
+                            }
+                        },
+                        emptyMap(),
+                        repConfig
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "${modelType.displayName} sendMessageAsync threw: ${t.message}")
+                    finish(null)
+                }
+            }
+        }
+
+        if (result == null) {
+            // Hard timeout or native callback error: cancel native decode immediately!
+            try { conv.cancelProcess() } catch (_: Throwable) {}
+            recordVlmTimeoutOrError("Timed out after ${timeoutMs / 1000}s or native error")
+            return null
+        }
+
+        recordVlmSuccess()
+        return result
+    }
 
     suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) {
+        if (vlmCircuitBroken) return@withContext ""
         inferenceMutex.withLock {
             val rtEngine = liteRtEngine ?: return@withLock ""
             try {
@@ -399,13 +674,16 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                     thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
                 )
                 rtEngine.createConversation(convConfig).use { conv ->
-                    val reply = conv.sendMessage(prompt)
-                    reply.contents.contents
-                        .filterIsInstance<Content.Text>()
-                        .joinToString("") { it.text }
+                    runConversationWithTimeout(
+                        conv = conv,
+                        contents = Contents.of(Content.Text(prompt)),
+                        timeoutMs = TEXT_INFERENCE_TIMEOUT_MS,
+                        maxChars = 2048
+                    ).orEmpty()
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "LiteRT-LM text generation failed: ${e.message}")
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "LiteRT-LM text generation failed safely: ${e.message}")
                 ""
             }
         }
@@ -413,8 +691,8 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
 
     /**
      * Executes genuine multimodal Vision-to-Text OCR on a blue-ink-conditioned, slant-deskewed crop
-     * using the active compact (<2 GB) Google LiteRT-LM Vision model (`Qwen2-VL 2B`, `InternVL3.5 1B/2B`,
-     * or `Apple FastVLM 0.5B`).
+     * using the active compact (<2 GB) Google LiteRT-LM Vision model (`Qwen2-VL 2B`, `Qwen3.5 0.8B VL`,
+     * `InternVL3.5 1B/2B`, or `Apple FastVLM 0.5B`).
      */
     suspend fun transcribeImageCrop( // Multimodal <2 GB LiteRT-LM Vision crop OCR
         cropBitmap: Bitmap,
@@ -425,7 +703,7 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         previousPageContext: String = ""
     ): String? = withContext(Dispatchers.Default) {
         val rtEngine = liteRtEngine
-        if (rtEngine == null || !hasVisionCapability || cropBitmap.isRecycled) return@withContext null
+        if (rtEngine == null || !hasVisionCapability || vlmCircuitBroken || cropBitmap.isRecycled) return@withContext null
 
         val preparedCrop = try {
             MlKitImageConditioner.prepareCropForVlm(cropBitmap, lineAngleDegrees, imageProcessor)
@@ -463,9 +741,10 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             }
             append("Keep exact Devanagari matras, half-letters, numbers, and punctuation. ")
             append("Do NOT translate, explain, or add extra words. Output ONLY the exact transcribed text.")
-            if (previousPageContext.isNotBlank()) {
+            // Only attach previousPageContext when an OCR draft already anchors the crop — avoids 0.5B–1B VLMs echoing prior-page footers onto blurry cursive strips!
+            if (previousPageContext.isNotBlank() && !ocrHint.isNullOrBlank()) {
                 append("\nRead-only previous page context (for consistent party names/table headers; do NOT re-transcribe):\n")
-                append(previousPageContext.take(300))
+                append(previousPageContext.take(240))
             }
             if (!ocrHint.isNullOrBlank()) {
                 append("\nRough OCR draft (trust the image pixels wherever the draft is wrong):\n")
@@ -473,9 +752,11 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             }
         }
 
-        val maxOutTokens = (expectedLineCount * 64).coerceIn(96, 384)
+        val maxOutTokens = (expectedLineCount * 48).coerceIn(64, 256)
+        val timeoutMs = if (IS_EMULATOR) CROP_INFERENCE_TIMEOUT_EMULATOR_MS else CROP_INFERENCE_TIMEOUT_MS
 
         inferenceMutex.withLock {
+            if (vlmCircuitBroken) return@withLock null
             try {
                 val convConfig = ConversationConfig(
                     systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
@@ -488,14 +769,21 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                         Content.ImageBytes(pngBytes),
                         Content.Text(prompt)
                     )
-                    val message = conv.sendMessage(multimodalContents)
-                    message.contents.contents
-                        .filterIsInstance<Content.Text>()
-                        .joinToString("") { it.text }
+                    runConversationWithTimeout(
+                        conv = conv,
+                        contents = multimodalContents,
+                        timeoutMs = timeoutMs,
+                        maxChars = (maxOutTokens * 6).coerceAtLeast(256)
+                    )
+                } ?: return@withLock null
+                val validated = CropEscalationPlanner.sanitizeAndValidateVlmOutput(rawReply, expectedLineCount)
+                if (validated == null && rawReply.isNotBlank()) {
+                    Log.i(TAG, "${modelType.displayName} rawReply rejected by sanitizer (len=${rawReply.length}): '${rawReply.replace("\n", " / ").take(240)}'")
                 }
-                CropEscalationPlanner.sanitizeAndValidateVlmOutput(rawReply, expectedLineCount)
-            } catch (e: Exception) {
-                Log.w(TAG, "${modelType.displayName} Vision crop inference failed: ${e.message}")
+                validated
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                recordVlmTimeoutOrError(e.message ?: e.javaClass.simpleName)
                 null
             }
         }
@@ -510,7 +798,7 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         suspectToken: String
     ): String? = withContext(Dispatchers.Default) {
         val rtEngine = liteRtEngine
-        if (rtEngine == null || !hasVisionCapability || zoomCropBitmap.isRecycled) return@withContext null
+        if (rtEngine == null || !hasVisionCapability || vlmCircuitBroken || zoomCropBitmap.isRecycled) return@withContext null
 
         val pngBytes = try {
             ByteArrayOutputStream(16_384).use { bos ->
@@ -525,7 +813,10 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             "Initial OCR guessed: \"$suspectToken\". " +
             "Output ONLY the exact characters visible in the crop (no explanation, no quotes, no markdown)."
 
+        val timeoutMs = if (IS_EMULATOR) NUMERIC_INFERENCE_TIMEOUT_EMULATOR_MS else NUMERIC_INFERENCE_TIMEOUT_MS
+
         inferenceMutex.withLock {
+            if (vlmCircuitBroken) return@withLock null
             try {
                 val convConfig = ConversationConfig(
                     systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
@@ -538,16 +829,19 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
                         Content.ImageBytes(pngBytes),
                         Content.Text(prompt)
                     )
-                    val message = conv.sendMessage(multimodalContents)
-                    message.contents.contents
-                        .filterIsInstance<Content.Text>()
-                        .joinToString("") { it.text }
-                }
+                    runConversationWithTimeout(
+                        conv = conv,
+                        contents = multimodalContents,
+                        timeoutMs = timeoutMs,
+                        maxChars = 128
+                    )
+                } ?: return@withLock null
                 val cleaned = CropEscalationPlanner.sanitizeAndValidateVlmOutput(rawReply, expectedLineCount = 1)
                     ?: return@withLock null
                 com.example.scanocr.ocr.NumericCitationVerifier.extractBestNumericToken(suspectToken, cleaned)
-            } catch (e: Exception) {
-                Log.w(TAG, "Numeric zoom verification failed for '$suspectToken': ${e.message}")
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                recordVlmTimeoutOrError("numeric '$suspectToken': ${e.message}")
                 null
             }
         }
@@ -621,20 +915,29 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
         var regionsAttempted = 0
         var regionsAccepted = 0
         val recoveredMissedBlocks = mutableListOf<OcrBlockData>()
+        val pageVlmBudgetMs = if (IS_EMULATOR) MAX_VLM_BUDGET_PER_PAGE_EMULATOR_MS else MAX_VLM_BUDGET_PER_PAGE_MS
+        val vlmStageStartMs = System.currentTimeMillis()
+        fun hasVlmPageBudget(): Boolean =
+            isVisionReady && !vlmCircuitBroken && (System.currentTimeMillis() - vlmStageStartMs) < pageVlmBudgetMs
 
-        if (isVisionReady && isAiOcrCompatibleScript(detectedLang.displayName)) {
+        if (hasVlmPageBudget() && isAiOcrCompatibleScript(detectedLang.displayName)) {
             // Stage 2A: Layout-aware low-confidence strip escalation (skips figures, respects table columns!)
             val strips = CropEscalationPlanner.planStrips(
                 lines = mutableCandidates,
                 pageWidth = imgW,
                 pageHeight = imgH,
+                maxStripsPerPage = MAX_STRIPS_PER_PAGE,
                 figureBoxes = figureBounds,
                 tableBoxes = tableBounds,
                 ruledGrids = ruledGrids,
                 lineAngles = candidateAngles
             )
-            Log.i(TAG, "Stage 2 (${modelType.displayName} Vision): planned ${strips.size} layout-safe strip(s) from ${mutableCandidates.size} ML Kit lines")
+            Log.i(TAG, "Stage 2 (${modelType.displayName} Vision): planned ${strips.size} layout-safe strip(s) from ${mutableCandidates.size} ML Kit lines (pageBudget=${pageVlmBudgetMs / 1000}s)")
             for ((stripIdx, strip) in strips.withIndex()) {
+                if (!hasVlmPageBudget()) {
+                    Log.i(TAG, "Stage 2 page $pageIndex VLM budget/guard reached after $stripIdx/${strips.size} strips (${System.currentTimeMillis() - vlmStageStartMs}ms); keeping ML Kit for remainder")
+                    break
+                }
                 val b = strip.cropBounds
                 if (b.width < 16 || b.height < 12) continue
                 val cropBmp = try {
@@ -674,14 +977,19 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             }
 
             // Stage 2B: Missed Handwritten Ink Zone Recovery (recovers cursive handwriting ML Kit failed to box!)
-            val missedZones = MlKitImageConditioner.detectMissedInkZones(
-                pageBitmap = bitmap,
-                existingLineBoxes = mutableCandidates.map { it.bounds },
-                tableBoxes = tableBounds,
-                figureBoxes = figureBounds,
-                maxZones = 4
-            )
+            val missedZones = if (hasVlmPageBudget()) {
+                MlKitImageConditioner.detectMissedInkZones(
+                    pageBitmap = bitmap,
+                    existingLineBoxes = mutableCandidates.map { it.bounds },
+                    tableBoxes = tableBounds,
+                    figureBoxes = figureBounds,
+                    maxZones = MAX_MISSED_ZONES_PER_PAGE
+                )
+            } else {
+                emptyList()
+            }
             for (zone in missedZones) {
+                if (!hasVlmPageBudget()) break
                 if (zone.width < 48 || zone.height < 18) continue
                 val zoneBmp = try {
                     Bitmap.createBitmap(bitmap, zone.left, zone.top, zone.width, zone.height)
@@ -747,17 +1055,18 @@ class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrappe
             patchedBase
         }
 
-        // Stage 2C: Upgrade #1 — Zoomed Numeric, Date & Citation Self-Verification via <2 GB VLM (up to 4 low-conf tokens!)
+        // Stage 2C: Upgrade #1 — Zoomed Numeric, Date & Citation Self-Verification via <2 GB VLM
         var numericPatchedCount = 0
-        if (isVisionReady && isAiOcrCompatibleScript(detectedLang.displayName)) {
+        if (hasVlmPageBudget() && isAiOcrCompatibleScript(detectedLang.displayName)) {
             val suspects = com.example.scanocr.ocr.NumericCitationVerifier.findSuspectNumericWords(
                 blocks = finalBlocks,
                 confThreshold = com.example.scanocr.ocr.NumericCitationVerifier.VLM_WORD_CONF_THRESHOLD,
-                maxSuspects = 4
+                maxSuspects = MAX_NUMERIC_SUSPECTS_PER_PAGE
             )
             if (suspects.isNotEmpty()) {
                 val replacements = LinkedHashMap<com.example.scanocr.ocr.SuspectNumericWord, Pair<String, Float>>()
                 for (suspect in suspects) {
+                    if (!hasVlmPageBudget()) break
                     val cropBounds = com.example.scanocr.ocr.NumericCitationVerifier.computePaddedZoomCropBounds(suspect.bounds, imgW, imgH)
                     val zoomBmp = MlKitImageConditioner.prepareZoomedWordCrop(bitmap, cropBounds, minTargetHeightPx = 96, maxWidthPx = 640)
                         ?: continue

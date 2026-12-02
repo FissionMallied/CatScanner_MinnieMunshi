@@ -9,15 +9,17 @@ import kotlinx.coroutines.flow.StateFlow // Expose read-only reactive state for 
 import kotlinx.coroutines.flow.asStateFlow // Downcast MutableStateFlow to read-only StateFlow interface
 import java.io.File // Represent target document files on local filesystem
 
-enum class BackgroundTaskType(val displayName: String) { // Enumerate distinct document operations supported in background
-    OCR("Background OCR"), // OCR text recognition producing searchable PDF and DOCX
+enum class BackgroundTaskType(val displayName: String) { // Enumerate distinct document operations tracked in live UI
+    OCR("Background OCR"), // OCR text recognition producing an editable Word .docx file
     TRANSLATION("Document Translation"), // Offline neural machine translation powered 100% by Google ML Kit
-    PDF_TO_DOCX("PDF to Word Conversion") // Document format conversion transforming PDF into editable Word .docx
+    PDF_TO_DOCX("PDF to Word Conversion"), // Document format conversion transforming PDF into editable Word .docx
+    DOCUMENT_SAVE("Saving Document"), // Foreground scanned pages PDF/DOCX compilation
+    IMPORT_OCR("Import & OCR") // Importing an external document and generating editable Word .docx
 } // End of BackgroundTaskType enum
 
-data class BackgroundProcessingTask( // Immutable snapshot describing active or recently completed background task
-    val id: String, // Unique identifier for the background task
-    val type: BackgroundTaskType, // High-level operation category (OCR, Translation, PDF to DOCX)
+data class BackgroundProcessingTask( // Immutable snapshot describing active or recently completed document processing task
+    val id: String, // Unique identifier for the task
+    val type: BackgroundTaskType, // High-level operation category (OCR, Translation, PDF to DOCX, Save)
     val documentName: String, // Filename of the document being processed
     val targetFileName: String? = null, // Anticipated or final generated output filename
     val currentPage: Int = 0, // Current 1-based page index being processed
@@ -25,87 +27,138 @@ data class BackgroundProcessingTask( // Immutable snapshot describing active or 
     val statusMessage: String, // Human-readable status description displayed on phone notification and in-app banner
     val isCompleted: Boolean = false, // True if task finished successfully
     val isError: Boolean = false, // True if task terminated with an exception
-    val errorMessage: String? = null // Optional diagnostic error message if failed
+    val errorMessage: String? = null, // Optional diagnostic error message if failed
+    val updatedAtMs: Long = System.currentTimeMillis() // Timestamp for ordering newest active tasks first
 ) // End of BackgroundProcessingTask data class
 
-object BackgroundProcessingManager { // Thread-safe singleton coordinating background service commands and UI observation
-    private val _activeTask = MutableStateFlow<BackgroundProcessingTask?>(null) // Private mutable state holder for active task
-    val activeTask: StateFlow<BackgroundProcessingTask?> = _activeTask.asStateFlow() // Public read-only StateFlow observed by GalleryScreen
+object BackgroundProcessingManager { // Thread-safe singleton coordinating live document tasks across all screens
+    private val tasksLock = Any()
 
-    fun updateTask(task: BackgroundProcessingTask?) { // Update reactive task state on main thread or background dispatcher
-        _activeTask.value = task // Publish updated task snapshot to all observing UI composables
-    } // End of updateTask method
+    private val _activeTasks = MutableStateFlow<List<BackgroundProcessingTask>>(emptyList())
+    /** All currently processing and recently completed/failed document tasks (shown in global in-app notification bar). */
+    val activeTasks: StateFlow<List<BackgroundProcessingTask>> = _activeTasks.asStateFlow()
 
-    fun clearTask() { // Clear active task state once dismissed or acknowledged by user
-        _activeTask.value = null // Reset active task to null
-    } // End of clearTask method
+    private val _activeTask = MutableStateFlow<BackgroundProcessingTask?>(null)
+    /** Most recently updated document task (kept for backwards compatibility with GalleryScreen auto-refresh). */
+    val activeTask: StateFlow<BackgroundProcessingTask?> = _activeTask.asStateFlow()
 
-    fun startBackgroundOcr( // Start long-running background OCR task via BackgroundProcessingService
-        context: Context, // Android Context to launch service
-        file: File, // Target PDF or DOCX file to process
-        runDocxExport: Boolean = true // Flag indicating whether to also produce matching Word .docx
-    ) { // Begin startBackgroundOcr
-        val task = BackgroundProcessingTask( // Construct initial task state model
-            id = "ocr_${System.currentTimeMillis()}", // Generate unique timestamped ID
-            type = BackgroundTaskType.OCR, // Mark as OCR task
-            documentName = file.name, // Record target filename
-            statusMessage = "Starting background OCR on ${file.name}..." // Set initial status
-        ) // End task construction
-        _activeTask.value = task // Publish initial task to UI StateFlow
+    fun updateTask(task: BackgroundProcessingTask?) {
+        synchronized(tasksLock) {
+            if (task == null) {
+                _activeTask.value = null
+                _activeTasks.value = emptyList()
+                return
+            }
+            val stamped = task.copy(updatedAtMs = System.currentTimeMillis())
+            val current = _activeTasks.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == stamped.id }
+            if (idx >= 0) {
+                current[idx] = stamped
+            } else {
+                current.add(0, stamped)
+            }
+            // Keep all active running tasks plus at most 3 recent completed/error cards so the bar stays uncluttered
+            val running = current.filter { !it.isCompleted && !it.isError }
+            val finished = current.filter { it.isCompleted || it.isError }.sortedByDescending { it.updatedAtMs }.take(3)
+            val merged = running + finished
+            _activeTasks.value = merged
+            _activeTask.value = stamped
+        }
+    }
 
-        val intent = Intent(context, BackgroundProcessingService::class.java).apply { // Construct service intent
-            action = BackgroundProcessingService.ACTION_START_OCR // Specify OCR service action
-            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath) // Pass target file absolute path
-            putExtra(BackgroundProcessingService.EXTRA_EXPORT_DOCX, runDocxExport) // Pass DOCX export preference flag
-            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id) // Pass task ID for notification correlation
-        } // End intent construction
-        ContextCompat.startForegroundService(context, intent) // Start Foreground Service with live phone notification
-    } // End of startBackgroundOcr method
+    fun dismissTask(taskId: String) {
+        synchronized(tasksLock) {
+            val remaining = _activeTasks.value.filterNot { it.id == taskId }
+            _activeTasks.value = remaining
+            if (_activeTask.value?.id == taskId) {
+                _activeTask.value = remaining.firstOrNull()
+            }
+        }
+    }
 
-    fun startBackgroundTranslation( // Start long-running background translation task via BackgroundProcessingService
-        context: Context, // Android Context to launch service
-        file: File, // Target document file to translate
-        targetLanguage: SupportedTranslationLanguage // Selected Google ML Kit target language
-    ) { // Begin startBackgroundTranslation
-        val cleanBaseName = file.nameWithoutExtension.replace(Regex("""_Translated_[A-Z]{2}"""), "") // Strip prior translation suffix
-        val anticipatedTargetName = "${cleanBaseName}_Translated_${targetLanguage.fileSuffix}.docx" // Compute target filename
-        val task = BackgroundProcessingTask( // Construct initial translation task state
-            id = "trans_${System.currentTimeMillis()}", // Generate unique timestamped ID
-            type = BackgroundTaskType.TRANSLATION, // Mark as Translation task
-            documentName = file.name, // Record source filename
-            targetFileName = anticipatedTargetName, // Record anticipated target filename
-            statusMessage = "Translating ${file.name} to ${targetLanguage.displayName} (100% Google ML Kit)..." // Initial status
-        ) // End task construction
-        _activeTask.value = task // Publish initial task to UI StateFlow
+    fun clearCompletedTasks() {
+        synchronized(tasksLock) {
+            val stillRunning = _activeTasks.value.filter { !it.isCompleted && !it.isError }
+            _activeTasks.value = stillRunning
+            _activeTask.value = stillRunning.firstOrNull()
+        }
+    }
 
-        val intent = Intent(context, BackgroundProcessingService::class.java).apply { // Construct service intent
-            action = BackgroundProcessingService.ACTION_START_TRANSLATION // Specify translation service action
-            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath) // Pass file absolute path
-            putExtra(BackgroundProcessingService.EXTRA_TARGET_LANG, targetLanguage.name) // Pass enum name of target language
-            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id) // Pass task ID
-        } // End intent construction
-        ContextCompat.startForegroundService(context, intent) // Start Foreground Service with live phone notification
-    } // End of startBackgroundTranslation method
+    fun clearTask() {
+        synchronized(tasksLock) {
+            _activeTasks.value = emptyList()
+            _activeTask.value = null
+        }
+    }
 
-    fun startBackgroundPdfToDocx( // Start long-running PDF-to-DOCX conversion in the background
-        context: Context, // Android Context to launch service
-        file: File // Target PDF file to convert into Word .docx
-    ) { // Begin startBackgroundPdfToDocx
-        val anticipatedTargetName = "${file.nameWithoutExtension}_Converted.docx" // Compute target DOCX filename
-        val task = BackgroundProcessingTask( // Construct initial conversion task state
-            id = "conv_${System.currentTimeMillis()}", // Generate unique timestamped ID
-            type = BackgroundTaskType.PDF_TO_DOCX, // Mark as PDF_TO_DOCX conversion task
-            documentName = file.name, // Record source PDF filename
-            targetFileName = anticipatedTargetName, // Record target DOCX filename
-            statusMessage = "Converting ${file.name} to Word .docx in background..." // Initial status
-        ) // End task construction
-        _activeTask.value = task // Publish initial task to UI StateFlow
+    fun startBackgroundOcr(
+        context: Context,
+        file: File,
+        runDocxExport: Boolean = true
+    ) {
+        val cleanBase = file.nameWithoutExtension.removeSuffix("_OCR")
+        val task = BackgroundProcessingTask(
+            id = "ocr_${System.currentTimeMillis()}",
+            type = BackgroundTaskType.OCR,
+            documentName = file.name,
+            targetFileName = "${cleanBase}_OCR.docx",
+            statusMessage = "Starting background OCR on ${file.name}..."
+        )
+        updateTask(task)
 
-        val intent = Intent(context, BackgroundProcessingService::class.java).apply { // Construct service intent
-            action = BackgroundProcessingService.ACTION_START_CONVERSION // Specify conversion service action
-            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath) // Pass PDF file path
-            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id) // Pass task ID
-        } // End intent construction
-        ContextCompat.startForegroundService(context, intent) // Start Foreground Service with live phone notification
-    } // End of startBackgroundPdfToDocx method
-} // End of BackgroundProcessingManager singleton
+        val intent = Intent(context, BackgroundProcessingService::class.java).apply {
+            action = BackgroundProcessingService.ACTION_START_OCR
+            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath)
+            putExtra(BackgroundProcessingService.EXTRA_EXPORT_DOCX, runDocxExport)
+            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun startBackgroundTranslation(
+        context: Context,
+        file: File,
+        targetLanguage: SupportedTranslationLanguage
+    ) {
+        val cleanBaseName = file.nameWithoutExtension.replace(Regex("""_Translated_[A-Z]{2}"""), "")
+        val anticipatedTargetName = "${cleanBaseName}_Translated_${targetLanguage.fileSuffix}.docx"
+        val task = BackgroundProcessingTask(
+            id = "trans_${System.currentTimeMillis()}",
+            type = BackgroundTaskType.TRANSLATION,
+            documentName = file.name,
+            targetFileName = anticipatedTargetName,
+            statusMessage = "Translating ${file.name} to ${targetLanguage.displayName} (100% Google ML Kit)..."
+        )
+        updateTask(task)
+
+        val intent = Intent(context, BackgroundProcessingService::class.java).apply {
+            action = BackgroundProcessingService.ACTION_START_TRANSLATION
+            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath)
+            putExtra(BackgroundProcessingService.EXTRA_TARGET_LANG, targetLanguage.name)
+            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun startBackgroundPdfToDocx(
+        context: Context,
+        file: File
+    ) {
+        val anticipatedTargetName = "${file.nameWithoutExtension}_Converted.docx"
+        val task = BackgroundProcessingTask(
+            id = "conv_${System.currentTimeMillis()}",
+            type = BackgroundTaskType.PDF_TO_DOCX,
+            documentName = file.name,
+            targetFileName = anticipatedTargetName,
+            statusMessage = "Converting ${file.name} to Word .docx in background..."
+        )
+        updateTask(task)
+
+        val intent = Intent(context, BackgroundProcessingService::class.java).apply {
+            action = BackgroundProcessingService.ACTION_START_CONVERSION
+            putExtra(BackgroundProcessingService.EXTRA_FILE_PATH, file.absolutePath)
+            putExtra(BackgroundProcessingService.EXTRA_TASK_ID, task.id)
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
+}

@@ -751,15 +751,18 @@ object OpenCvTableAndFigureDetector { // OpenCV-backed physical table grid & 4-s
                         horizAligned && vertProximity
                     }
 
-                    // Guard: Reject uncaptioned monochrome text-dense blocks / tables from turning into FIGURE crops
+                    // Guard: Reject uncaptioned text-dense blocks / forms / tables from turning into FIGURE crops
+                    // (even when a stamp overlaps a full-page form, never swallow >= 30% page with >= 8 text lines!)
                     val origBounds = com.example.scanocr.ocr.BoxBounds(origRect.left, origRect.top, origRect.right, origRect.bottom)
-                    if (!isColorStampOrPhoto && PageLayoutModel.isTextDenseFalseFigure(
-                            figBounds = origBounds,
-                            ocrLines = ocrTextLines,
-                            tableBoxes = tableRectBounds,
-                            nearCaptionAnchor = nearCaptionAnchor
-                        )
-                    ) {
+                    val origPageArea = origW.toLong() * origH.toLong()
+                    val swallowsFullForm = PageLayoutModel.isTextDenseFalseFigure(
+                        figBounds = origBounds,
+                        ocrLines = ocrTextLines,
+                        tableBoxes = tableRectBounds,
+                        nearCaptionAnchor = nearCaptionAnchor,
+                        pageAreaPx = origPageArea
+                    )
+                    if (swallowsFullForm && (!isColorStampOrPhoto || areaRatio >= 0.30)) {
                         continue
                     }
 

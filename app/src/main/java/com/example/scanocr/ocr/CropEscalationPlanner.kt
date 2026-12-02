@@ -236,6 +236,8 @@ object CropEscalationPlanner { // Stateless crop escalation & VLM output validat
 
         if (text.contains("<|im_start|>assistant")) text = text.substringAfter("<|im_start|>assistant").trim()
         if (text.contains("<|im_end|>")) text = text.substringBefore("<|im_end|>").trim()
+        text = text.replace(Regex("<\\|box_start\\|>[\\s\\S]*?<\\|box_end\\|>"), "").trim()
+        text = text.replace(Regex("<\\|object_ref_start\\|>[\\s\\S]*?<\\|object_ref_end\\|>"), "").trim()
         text = text.replace("<end_of_turn>", "").replace("<start_of_turn>", "").trim()
 
         if (text.startsWith("```")) text = text.substringAfter("\n", text.removePrefix("```")).trim()

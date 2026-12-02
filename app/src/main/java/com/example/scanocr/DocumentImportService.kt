@@ -45,11 +45,64 @@ class DocumentImportService(private val context: Context) { // Construct Documen
         private const val CACHE_JPEG_QUALITY = 95 // Compress cached page bitmaps as 95%-quality JPEGs (25x faster than PNG DEFLATE)
         private const val MAX_IMPORT_IMAGE_DIMENSION = 2560 // Cap decoded image dimension at 2560px to prevent OutOfMemoryError
         const val STREAMING_PAGE_THRESHOLD = 12 // Disk-backed streaming for large PDFs (>12 pages) keeps RAM flat!
+
+        private val DEVANAGARI_LANG_NAMES = setOf("Hindi", "Marathi", "Sanskrit")
+
+        /**
+         * Detects whether [file] is a PDF by checking BOTH its filename/displayName extension AND
+         * actual `%PDF-` magic bytes inside the first 1024 bytes (catching SAF/Drive/WhatsApp URIs
+         * whose display name omits `.pdf`).
+         */
+        fun isPdfFile(file: File, displayName: String? = null): Boolean {
+            if (file.extension.equals("pdf", ignoreCase = true) ||
+                displayName?.endsWith(".pdf", ignoreCase = true) == true
+            ) {
+                return true
+            }
+            if (!file.exists() || !file.isFile || file.length() < 5L) return false
+            return try {
+                val head = ByteArray(minOf(1024L, file.length()).toInt())
+                val n = file.inputStream().use { it.read(head) }
+                if (n < 5) return false
+                val ascii = String(head, 0, n, Charsets.US_ASCII)
+                ascii.contains("%PDF-")
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Pure-JVM document-level majority language smoother: on multi-page PDFs (`>= 3` pages) where
+         * a single Devanagari language (e.g., Hindi) accounts for `>= 70%` of pages, smooths isolated
+         * minority Devanagari flips (e.g., 1 circle-rate page tagged Marathi inside a 24-page Hindi file).
+         */
+        fun smoothDocumentLanguages(pages: List<ScannedPageData>): List<ScannedPageData> {
+            if (pages.size < 3) return pages.toList()
+            val counts = pages.mapNotNull { it.detectedLanguage }
+                .filter { it in DEVANAGARI_LANG_NAMES }
+                .groupingBy { it }
+                .eachCount()
+            val winner = counts.maxByOrNull { it.value } ?: return pages.toList()
+            val totalDevanagari = counts.values.sum()
+            if (totalDevanagari < 3 || winner.value.toFloat() / totalDevanagari.toFloat() < 0.70f) return pages.toList()
+            return pages.map { page ->
+                val cur = page.detectedLanguage
+                if (cur != null && cur in DEVANAGARI_LANG_NAMES && cur != winner.key) {
+                    page.copy(detectedLanguage = winner.key)
+                } else {
+                    page
+                }
+            }
+        }
     } // End companion object
 
     private val ocrCoordinator by lazy { // Lazily create unified OCR & single-pass layout coordinator sharing app-scoped OcrService
         DocumentOcrCoordinator(context.applicationContext)
     } // End lazy ocrCoordinator delegate
+
+    @Volatile
+    var lastImportError: String? = null
+        private set
 
     /**
      * Copies a content Uri into a cache file for direct file access using 64 KB buffered streams.
@@ -74,13 +127,18 @@ class DocumentImportService(private val context: Context) { // Construct Documen
             throw SecurityException("Invalid file destination path detected") // Abort immediately if canonical path escapes app cache directory
         } // End canonical containment check
 
-        context.contentResolver.openInputStream(uri)?.use { rawInput -> // Open raw input stream from ContentResolver for the source URI
+        val rawStream = context.contentResolver.openInputStream(uri)
+            ?: throw java.io.IOException("Could not open selected file stream (check storage permissions).")
+        rawStream.use { rawInput -> // Open raw input stream from ContentResolver for the source URI
             BufferedInputStream(rawInput, IO_BUFFER_SIZE).use { input -> // Wrap raw URI stream in 64 KB BufferedInputStream to reduce read syscalls
                 BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_SIZE).use { output -> // Wrap target FileOutputStream in 64 KB BufferedOutputStream
                     input.copyTo(output, IO_BUFFER_SIZE) // Stream bytes from buffered input to buffered output in 64 KB blocks
                 } // Automatically flush and close BufferedOutputStream and FileOutputStream
             } // Automatically close BufferedInputStream
         } // Automatically close raw ContentResolver InputStream
+        if (!tempFile.exists() || tempFile.length() <= 0L) {
+            throw java.io.IOException("Selected file is empty or could not be copied.")
+        }
         return Pair(tempFile, fileName) // Return pair of copied temporary cache File and original display filename
     } // End copyUriToTempFile method
 
@@ -216,92 +274,128 @@ class DocumentImportService(private val context: Context) { // Construct Documen
         startingPageNumber: Int = 1, // 1-based page number offset for the first PDF page
         onProgress: ((current: Int, total: Int) -> Unit)? = null // Optional progress listener receiving (currentPage, totalPages)
     ): List<ScannedPageData> = withContext(Dispatchers.IO) { // Execute native PDF rendering, JPEG caching, and OCR on Dispatchers.IO
+        lastImportError = null
         val pages = mutableListOf<ScannedPageData>() // Collect ScannedPageData objects for all rendered PDF pages
         var pfd: ParcelFileDescriptor? = null // Hold ParcelFileDescriptor reference for guaranteed cleanup in finally
         var renderer: PdfRenderer? = null // Hold PdfRenderer reference for guaranteed cleanup in finally
         var graphicsSession: com.example.scanocr.conversion.PdfNativeGraphicsExtractor.PdfGraphicsSession? = null
         try { // Guard PDF descriptor opening and page iteration against corrupt PDF exceptions
+            if (!file.exists() || file.length() <= 0L) {
+                lastImportError = "PDF file not found or empty: ${file.name}"
+                return@withContext emptyList()
+            }
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) // Open local PDF file in read-only descriptor mode
             renderer = PdfRenderer(pfd) // Initialize Android native PdfRenderer over the file descriptor
             val total = renderer.pageCount // Query total number of pages in the PDF document
+            if (total <= 0) {
+                lastImportError = "PDF contains 0 pages."
+                return@withContext emptyList()
+            }
             val useDiskStreaming = total > STREAMING_PAGE_THRESHOLD // Upgrade #8: Free per-page Bitmaps on 13+ page PDFs!
-            graphicsSession = com.example.scanocr.conversion.PdfNativeGraphicsExtractor.openSession(file)
+            graphicsSession = try {
+                com.example.scanocr.conversion.PdfNativeGraphicsExtractor.openSession(file)
+            } catch (_: Throwable) {
+                null
+            }
             var rollingPageContext = "" // Upgrade #6: Forward-ordered sliding context from Page i -> Page i+1
 
             for (i in 0 until total) { // Iterate sequentially across all PDF pages from 0 to total - 1
                 onProgress?.invoke(i + 1, total) // Notify UI observer of 1-based page import progress
-                val page = renderer.openPage(i) // Open PDF page at index i in native PdfRenderer
-                val pageMeta = graphicsSession?.extractPageMetadata(i + 1)
-                val pageWidthPt = pageMeta?.pageWidthPt ?: page.width.toFloat().coerceAtLeast(280f)
-                val pageHeightPt = pageMeta?.pageHeightPt ?: page.height.toFloat().coerceAtLeast(280f)
-                val rawRenderedBitmap = try { // Ensure PdfRenderer.Page is always closed even if bitmap creation or rendering throws
-                    val (width, height) = com.example.scanocr.ocr.PdfRenderSizer.computeOcrRenderSize(page.width, page.height) // Compute ~300 DPI OCR-grade dimensions (prevents tiny 576x864 renders on phone-scanned PDFs)
-                    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate ARGB_8888 bitmap for the rendered page
-                    val canvas = Canvas(bmp) // Attach Canvas to pre-fill opaque white paper background
-                    canvas.drawColor(Color.WHITE) // Fill bitmap with solid white so transparent PDFs render cleanly
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) // Render vector text and graphics onto bitmap
-                    bmp // Yield rendered page bitmap
-                } finally { // Always close open PdfRenderer.Page before opening next page or closing renderer
-                    page.close() // Release native PdfRenderer.Page handle
-                } // End try-finally around single PDF page render
-
-                // Unified single-pass ML Kit OCR Architecture + deskewed native figures + DocLayout-YOLO/OpenCV layout IR + cross-page context
-                val coordRes = ocrCoordinator.recognizePageAligned(
-                    rawBitmap = rawRenderedBitmap,
-                    pageWidthPt = pageWidthPt,
-                    pdfPageMeta = pageMeta,
-                    pageNumber = startingPageNumber + i,
-                    previousPageContext = rollingPageContext
-                )
-                val bitmap = coordRes.alignedBitmap
-                if (bitmap !== rawRenderedBitmap && !rawRenderedBitmap.isRecycled) {
-                    rawRenderedBitmap.recycle()
-                }
-                if (coordRes.trailingContext.isNotBlank()) {
-                    rollingPageContext = coordRes.trailingContext
-                }
-                val finalOcrResult = coordRes.ocrResult
-                val detectedLang = coordRes.detectedLanguage
-                val nativeFigs = coordRes.nativeFigureRects.ifEmpty { null }
-
-                val savedPath = saveBitmapToCache(bitmap, "pdf_p_${i + 1}") // Persist aligned page bitmap to cacheDir as fast 95%-quality JPEG
-                val keptDisplayBmp: Bitmap?
-                val keptOriginalBmp: Bitmap?
-                if (useDiskStreaming && !savedPath.isNullOrBlank()) {
-                    // Disk-backed streaming: recycle full-page bitmap immediately; UI & DOCX/PDF writers decode imagePath on demand!
-                    if (!bitmap.isRecycled) bitmap.recycle()
-                    keptDisplayBmp = null
-                    keptOriginalBmp = null
-                } else {
-                    keptDisplayBmp = bitmap
-                    keptOriginalBmp = try {
-                        bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
-                    } catch (_: Exception) {
-                        bitmap
+                try {
+                    val page = renderer.openPage(i) // Open PDF page at index i in native PdfRenderer
+                    val pageMeta = try {
+                        graphicsSession?.extractPageMetadata(i + 1)
+                    } catch (_: Throwable) {
+                        null
                     }
+                    val pageWidthPt = pageMeta?.pageWidthPt ?: page.width.toFloat().coerceAtLeast(280f)
+                    val pageHeightPt = pageMeta?.pageHeightPt ?: page.height.toFloat().coerceAtLeast(280f)
+                    val rawRenderedBitmap = try { // Ensure PdfRenderer.Page is always closed even if bitmap creation or rendering throws
+                        val (width, height) = com.example.scanocr.ocr.PdfRenderSizer.computeOcrRenderSize(page.width, page.height) // Compute ~300 DPI OCR-grade dimensions (prevents tiny 576x864 renders on phone-scanned PDFs)
+                        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate ARGB_8888 bitmap for the rendered page
+                        val canvas = Canvas(bmp) // Attach Canvas to pre-fill opaque white paper background
+                        canvas.drawColor(Color.WHITE) // Fill bitmap with solid white so transparent PDFs render cleanly
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) // Render vector text and graphics onto bitmap
+                        bmp // Yield rendered page bitmap
+                    } finally { // Always close open PdfRenderer.Page before opening next page or closing renderer
+                        page.close() // Release native PdfRenderer.Page handle
+                    } // End try-finally around single PDF page render
+
+                    // Unified single-pass ML Kit + Tesseract / Pure Tesseract / AI OCR with full per-page error isolation
+                    val coordRes = ocrCoordinator.recognizePageAligned(
+                        rawBitmap = rawRenderedBitmap,
+                        pageWidthPt = pageWidthPt,
+                        pdfPageMeta = pageMeta,
+                        pageNumber = startingPageNumber + i,
+                        previousPageContext = rollingPageContext
+                    )
+                    val bitmap = coordRes.alignedBitmap
+                    if (bitmap !== rawRenderedBitmap && !rawRenderedBitmap.isRecycled) {
+                        rawRenderedBitmap.recycle()
+                    }
+                    if (coordRes.trailingContext.isNotBlank()) {
+                        rollingPageContext = coordRes.trailingContext
+                    }
+                    val finalOcrResult = coordRes.ocrResult
+                    val detectedLang = coordRes.detectedLanguage
+                    val nativeFigs = coordRes.nativeFigureRects.ifEmpty { null }
+
+                    val savedPath = saveBitmapToCache(bitmap, "pdf_p_${i + 1}") // Persist aligned page bitmap to cacheDir as fast 95%-quality JPEG
+                    val keptDisplayBmp: Bitmap?
+                    val keptOriginalBmp: Bitmap?
+                    if (useDiskStreaming && !savedPath.isNullOrBlank()) {
+                        // Disk-backed streaming: recycle full-page bitmap immediately; UI & DOCX/PDF writers decode imagePath on demand!
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        keptDisplayBmp = null
+                        keptOriginalBmp = null
+                    } else {
+                        keptDisplayBmp = bitmap
+                        keptOriginalBmp = try {
+                            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+                        } catch (_: Throwable) {
+                            bitmap
+                        }
+                    }
+
+                    val langBadge = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Clean detected language name without AI badges
+
+                    pages.add( // Append populated ScannedPageData for this PDF page
+                        ScannedPageData( // Construct page model with rendered visuals and extracted spatial OCR blocks
+                            bitmap = keptDisplayBmp, // In-memory bitmap (<=12 pages) or null when disk-streamed (>12 pages)
+                            originalBitmap = keptOriginalBmp, // Baseline unfiltered copy (<=12 pages) or null when disk-streamed
+                            imagePath = savedPath, // Cached .jpg file path on disk used for lazy UI & figure decode
+                            pageNumber = startingPageNumber + i, // Assign 1-based sequential page number
+                            ocrText = finalOcrResult.fullText, // Store recognized format-accurate page text
+                            ocrBlocks = finalOcrResult.blocks, // Store spatial paragraph and line layout metadata
+                            appliedFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Default imported PDF pages to MAGIC_COLOR label
+                            detectedLanguage = langBadge, // Attach detected language badge
+                            pageWidthPt = pageWidthPt, // Preserve physical PDF page width in points
+                            pageHeightPt = pageHeightPt, // Preserve physical PDF page height in points
+                            embeddedFigureRects = nativeFigs, // Attach deskewed native PDF image/vector figure bounds
+                            precomputedLayout = coordRes.layoutModel // Reuse single-pass layout IR on Word export!
+                        ) // End ScannedPageData construction
+                    ) // End pages.add call
+                } catch (pageErr: Throwable) {
+                    if (pageErr is kotlinx.coroutines.CancellationException) throw pageErr
+                    android.util.Log.e("DocumentImport", "Failed processing PDF page ${i + 1}/$total of ${file.name}: ${pageErr.message}", pageErr)
+                    lastImportError = "Page ${i + 1} error: ${pageErr.localizedMessage ?: pageErr.javaClass.simpleName}"
                 }
-
-                val langBadge = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Clean detected language name without AI badges
-
-                pages.add( // Append populated ScannedPageData for this PDF page
-                    ScannedPageData( // Construct page model with rendered visuals and extracted spatial OCR blocks
-                        bitmap = keptDisplayBmp, // In-memory bitmap (<=12 pages) or null when disk-streamed (>12 pages)
-                        originalBitmap = keptOriginalBmp, // Baseline unfiltered copy (<=12 pages) or null when disk-streamed
-                        imagePath = savedPath, // Cached .jpg file path on disk used for lazy UI & figure decode
-                        pageNumber = startingPageNumber + i, // Assign 1-based sequential page number
-                        ocrText = finalOcrResult.fullText, // Store recognized format-accurate page text
-                        ocrBlocks = finalOcrResult.blocks, // Store spatial paragraph and line layout metadata
-                        appliedFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Default imported PDF pages to MAGIC_COLOR label
-                        detectedLanguage = langBadge, // Attach detected language badge
-                        pageWidthPt = pageWidthPt, // Preserve physical PDF page width in points
-                        pageHeightPt = pageHeightPt, // Preserve physical PDF page height in points
-                        embeddedFigureRects = nativeFigs, // Attach deskewed native PDF image/vector figure bounds
-                        precomputedLayout = coordRes.layoutModel // Reuse single-pass layout IR on Word export!
-                    ) // End ScannedPageData construction
-                ) // End pages.add call
             } // End loop over PDF pages
-        } catch (e: Exception) { // Catch any IOException, SecurityException, or malformed PDF exception
-            e.printStackTrace() // Log error stack trace safely
+            val smoothed = smoothDocumentLanguages(pages)
+            if (smoothed !== pages) {
+                pages.clear()
+                pages.addAll(smoothed)
+            }
+        } catch (se: SecurityException) {
+            android.util.Log.e("DocumentImport", "SecurityException opening PDF ${file.name}: ${se.message}", se)
+            lastImportError = "PDF is password-protected or access was denied (${se.localizedMessage ?: "SecurityException"})."
+        } catch (fnf: java.io.FileNotFoundException) {
+            android.util.Log.e("DocumentImport", "FileNotFoundException opening PDF ${file.name}: ${fnf.message}", fnf)
+            lastImportError = "Permission denied or file missing: ${fnf.localizedMessage ?: file.name}. Try re-importing the PDF via the Import button."
+        } catch (e: Throwable) { // Catch any IOException, OutOfMemoryError, or malformed PDF exception
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            android.util.Log.e("DocumentImport", "Failed opening/rendering PDF ${file.name}: ${e.message}", e)
+            lastImportError = e.localizedMessage ?: e.javaClass.simpleName
         } finally { // Guarantee native PdfRenderer, iText graphics session, and OS file descriptor are always closed
             try { graphicsSession?.close() } catch (_: Throwable) {}
             try { // Close PdfRenderer independently first

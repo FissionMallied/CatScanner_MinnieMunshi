@@ -266,6 +266,92 @@ object IndicOrthographicCorrector { // Singleton object performing multi-pass or
     } // End applyDeterministicUnicodeRepairs
 
     /**
+     * Counts Bengali Unicode block characters (`U+0980..U+09FF`) in [text]. ML Kit Devanagari OCR
+     * frequently leaks Bengali letters (`স`, `ব`, `ম`, `ত`, `প`, `ন`, etc.) on cursive Hindi handwriting.
+     */
+    fun countBengaliScriptChars(text: String): Int {
+        var n = 0
+        for (ch in text) {
+            if (ch.code in 0x0980..0x09FF) n++
+        }
+        return n
+    }
+
+    /**
+     * Cleans stray Bengali Unicode letters/digits bleeding into Devanagari-dominant documents
+     * (mapping Bengali digits `০-৯` -> `0-9` and stripping isolated stray Bengali letter tokens
+     * strictly when the page/line is confirmed Devanagari-dominant, leaving genuine Bengali text intact).
+     */
+    fun cleanBengaliBleedInDevanagariBlocks(
+        blocks: List<com.example.scanocr.data.OcrBlockData>
+    ): List<com.example.scanocr.data.OcrBlockData> {
+        if (blocks.isEmpty()) return blocks
+        var totalDeva = 0
+        var totalBeng = 0
+        for (blk in blocks) {
+            for (ln in blk.lines) {
+                for (ch in ln.text) {
+                    val c = ch.code
+                    if (c in 0x0900..0x097F) totalDeva++
+                    else if (c in 0x0980..0x09FF) totalBeng++
+                }
+            }
+        }
+        // Only apply on confirmed Devanagari-dominant pages (never touch genuine Bengali documents!)
+        if (totalBeng == 0 || totalDeva < 30 || totalDeva < totalBeng * 2) return blocks
+
+        fun cleanToken(tok: String): String {
+            var out = tok
+            // Always map Bengali digits -> ASCII digits first
+            val sb = StringBuilder(out.length)
+            var bengLetters = 0
+            for (ch in out) {
+                val c = ch.code
+                when {
+                    c in 0x09E6..0x09EF -> sb.append(('0'.code + (c - 0x09E6)).toChar())
+                    c in 0x0980..0x09FF -> {
+                        bengLetters++
+                        // Strip stray single Bengali letter embedded inside Devanagari/Latin noise
+                    }
+                    else -> sb.append(ch)
+                }
+            }
+            out = sb.toString().trim()
+            return if (bengLetters > 0 && out.count { it.isLetterOrDigit() } == 0) "" else out
+        }
+
+        return blocks.map { blk ->
+            var changed = false
+            val newLines = blk.lines.map { ln ->
+                val lineBeng = countBengaliScriptChars(ln.text)
+                if (lineBeng == 0) {
+                    ln
+                } else {
+                    changed = true
+                    val cleanedText = ln.text.split(Regex("\\s+"))
+                        .map { cleanToken(it) }
+                        .filter { it.isNotEmpty() }
+                        .joinToString(" ")
+                        .trim()
+                    val cleanedWords = ln.words.mapNotNull { w ->
+                        val wt = cleanToken(w.text)
+                        if (wt.isEmpty()) null else w.copy(text = wt)
+                    }
+                    // Heavily Bengali-corrupted Hindi lines (>= 2 Bengali letters) are almost always
+                    // cursive handwriting: cap confidence <= 0.25f so AI VLM escalation prioritizes them!
+                    val adjustedConf = if (lineBeng >= 2) minOf(ln.confidence, 0.25f) else ln.confidence
+                    ln.copy(
+                        text = if (cleanedText.isNotEmpty()) cleanedText else ln.text,
+                        words = cleanedWords,
+                        confidence = adjustedConf
+                    )
+                }
+            }
+            if (changed) blk.copy(lines = newLines) else blk
+        }
+    }
+
+    /**
      * Repairs cross-script Bengali numeral hallucinations (`০-৯` -> `0-9`, e.g., `1৪` -> `14`,
      * `৪3.64` -> `83.64`, `संख्या- ৪` -> `संख्या- 8`) when the surrounding text is Devanagari-dominant
      * or mixed ASCII+Devanagari digits with zero Bengali lexical words.
