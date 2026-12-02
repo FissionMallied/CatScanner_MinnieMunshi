@@ -4,71 +4,97 @@ import android.graphics.Bitmap // Import Android Bitmap for holding decoded and 
 import android.graphics.PointF // Import PointF for normalized 2D quadrilateral corner coordinates
 import android.graphics.Rect // Import Rect for pixel-space bounding boxes of OCR lines and blocks
 import com.example.scanocr.ImageProcessor // Import ImageProcessor for referencing EnhancementFilter presets
+import com.example.scanocr.conversion.PageLayoutModel // Shared typed layout intermediate representation (IR)
+import com.example.scanocr.ocr.BoxBounds // Pure-Kotlin platform-independent bounding box
 
 /**
  * Text alignment classification for spatially accurate document layout reconstruction.
  */
-enum class TextAlignmentType { // Define enumeration of supported horizontal paragraph alignments
-    LEFT, // Left-aligned paragraph text
-    CENTER, // Horizontally centered heading or paragraph text
-    RIGHT, // Right-aligned header, date, or signature block text
-    JUSTIFY // Full-width justified multi-line body paragraph text
-} // Close TextAlignmentType enum
+enum class TextAlignmentType {
+    LEFT,
+    CENTER,
+    RIGHT,
+    JUSTIFY
+}
 
 /**
- * Single line of OCR text with bounding box, recognition confidence, provenance, and formatting metadata.
+ * Word/element-level ML Kit OCR token capturing individual word bounding box and confidence score.
  */
-data class OcrLineData( // Define immutable data holder for one recognized text line
-    val text: String, // Recognized Unicode text content of this line
-    val boundingBox: Rect? = null, // Pixel bounding rectangle of this line in the source image
-    val isTitleOrHeading: Boolean = false, // True when font scale indicates a title or section heading
-    val endsWithPunctuation: Boolean = false, // True when the line terminates with sentence punctuation
-    val confidence: Float = 1.0f, // Per-line recognition confidence in 0.0..1.0 (from ML Kit or <2 GB Vision VLM)
-    val engineSource: String = "ML_KIT" // Provenance tag ("ML_KIT" or "VLM_VISION") for trace & routing
-) // Close OcrLineData data class
+data class OcrWordData(
+    val text: String,
+    val boundingBox: Rect? = null,
+    val confidence: Float = 1.0f
+) {
+    val boxBounds: BoxBounds? get() = BoxBounds.fromRect(boundingBox)
+}
+
+/**
+ * Single line of OCR text with bounding box, ML Kit tilt angle, tilt-immune glyph height,
+ * per-word ML Kit elements, recognition confidence, provenance, and polish status.
+ */
+data class OcrLineData(
+    val text: String,
+    val boundingBox: Rect? = null,
+    val isTitleOrHeading: Boolean = false,
+    val endsWithPunctuation: Boolean = false,
+    val confidence: Float = 1.0f,
+    val engineSource: String = "ML_KIT",
+    val angle: Float = 0f,
+    val glyphHeightPx: Float = 0f,
+    val words: List<OcrWordData> = emptyList(),
+    val isOrthographicallyPolished: Boolean = false // Prevents redundant downstream correctText() re-runs
+) {
+    val boxBounds: BoxBounds? get() = BoxBounds.fromRect(boundingBox)
+}
 
 /**
  * Cohesive paragraph or block of text with spatial coordinates from the scanned image.
- * Preserves original line breaks, paragraphing, layout alignment, font sizing, and spacing.
  */
-data class OcrBlockData( // Define immutable data holder for a spatial OCR text block
-    val lines: List<OcrLineData>, // Ordered list of recognized text lines belonging to this block
-    val boundingBox: Rect? = null, // Union pixel bounding rectangle enclosing the entire block
-    val alignment: TextAlignmentType = TextAlignmentType.LEFT, // Detected horizontal alignment of the block
-    val isHeading: Boolean = false, // True when the block represents a prominent document heading
-    val fontSizePt: Int = 11, // Estimated typographic font size in points for DOCX/PDF rendering
-    val relativeTopPercent: Float = 0f, // Normalized top Y offset (0.0 to 1.0) relative to page height
-    val relativeLeftPercent: Float = 0f, // Normalized left X offset (0.0 to 1.0) relative to page width
-    val relativeWidthPercent: Float = 1f // Normalized block width (0.0 to 1.0) relative to page width
-) // Close OcrBlockData data class
+data class OcrBlockData(
+    val lines: List<OcrLineData>,
+    val boundingBox: Rect? = null,
+    val alignment: TextAlignmentType = TextAlignmentType.LEFT,
+    val isHeading: Boolean = false,
+    val fontSizePt: Int = 11,
+    val relativeTopPercent: Float = 0f,
+    val relativeLeftPercent: Float = 0f,
+    val relativeWidthPercent: Float = 1f,
+    val inkColorHex: String? = null,
+    val isBoldDetected: Boolean = false
+) {
+    val boxBounds: BoxBounds? get() = BoxBounds.fromRect(boundingBox)
+}
 
 /**
  * Data class representing a single scanned page of a document.
- * Holds current enhanced bitmap, original unenhanced bitmap for lossless filter adjustments,
- * raw uncropped capture for re-cropping, deferred OCR layout blocks, and language metadata.
  */
-data class ScannedPageData( // Define mutable page state holder for multi-page scanning workflows
-    var bitmap: Bitmap?, // Currently active enhanced/cropped Bitmap displayed and exported for this page
-    var imagePath: String?, // Absolute filesystem path to the cached preview image on internal storage
-    var pageNumber: Int = 1, // 1-based sequential page index within the current multi-page document
-    var ocrText: String? = null, // Full recognized text of the edited page (populated on demand at save time)
-    var ocrBlocks: List<OcrBlockData>? = null, // Spatial OCR blocks preserving columns, spacing, and alignment
-    var originalBitmap: Bitmap? = null, // Unenhanced perspective-cropped Bitmap for lossless filter switching
-    var appliedFilter: ImageProcessor.EnhancementFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Active enhancement filter preset
-    var filterIntensity: Float = 1.0f, // Blend strength of the applied filter from 0.0f (raw) to 1.0f (full)
-    var rawOriginalBitmap: Bitmap? = null, // Full-frame uncropped camera Bitmap enabling interactive re-cropping
-    var detectedCorners: List<PointF>? = null, // Four normalized corner points (0..1) defining the crop quad
-    var isAutoCropped: Boolean = true, // True when perspective auto-crop was applied to rawOriginalBitmap
-    var detectedLanguage: String? = null // Human-readable label of the detected script/language and engine
-) { // Open ScannedPageData class body
-    override fun equals(other: Any?): Boolean = when (other) { // Override structural equality for fast Compose state diffing
-        is ScannedPageData -> this.bitmap === other.bitmap && this.pageNumber == other.pageNumber // Compare bitmap pointer identity and page index in O(1)
-        else -> false // Return false when compared against any non-ScannedPageData instance
-    } // Close equals method
+data class ScannedPageData(
+    var bitmap: Bitmap?,
+    var imagePath: String?,
+    var pageNumber: Int = 1,
+    var ocrText: String? = null,
+    var ocrBlocks: List<OcrBlockData>? = null,
+    var originalBitmap: Bitmap? = null,
+    var appliedFilter: ImageProcessor.EnhancementFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR,
+    var filterIntensity: Float = 1.0f,
+    var rawOriginalBitmap: Bitmap? = null,
+    var detectedCorners: List<PointF>? = null,
+    var isAutoCropped: Boolean = true,
+    var detectedLanguage: String? = null,
+    var pageWidthPt: Float = 595f,
+    var pageHeightPt: Float = 842f,
+    var embeddedFigureRects: List<Rect>? = null,
+    var figureTranslatedLegends: Map<Int, String>? = null,
+    var precomputedLayout: PageLayoutModel? = null // Reuses single-pass layout IR between translation & DOCX writer
+) {
+    override fun equals(other: Any?): Boolean = when (other) {
+        is ScannedPageData -> this.bitmap === other.bitmap && this.pageNumber == other.pageNumber
+        else -> false
+    }
 
-    override fun hashCode(): Int { // Override hashCode consistently with pointer-identity equals
-        var result = System.identityHashCode(bitmap) // Compute O(1) identity hash of the active Bitmap reference
-        result = 31 * result + pageNumber // Mix in the 1-based page number using prime multiplier 31
-        return result // Return combined integer hash code
-    } // Close hashCode method
-} // Close ScannedPageData data class
+    override fun hashCode(): Int {
+        var result = System.identityHashCode(bitmap)
+        result = 31 * result + pageNumber
+        return result
+    }
+}

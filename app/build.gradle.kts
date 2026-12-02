@@ -44,7 +44,7 @@ android { // Configure Android build settings for the ScanOCR module
     } // End of buildFeatures block
 
     androidResources { // Configure AAPT2 asset packaging rules
-        noCompress += listOf("task", "bin", "model", "pb", "tflite", "onnx", "litertlm", "gguf") // Prevent compression of memory-mapped AI model files
+        noCompress += listOf("task", "bin", "model", "pb", "tflite", "onnx", "litertlm", "gguf", "traineddata") // Prevent compression of memory-mapped AI & Tesseract model files
     } // End of androidResources block
 
     packaging { // Configure APK/AAB archive merge and duplicate exclusion rules
@@ -109,12 +109,11 @@ dependencies { // Declare compile, runtime, and test library dependencies
     implementation(libs.androidx.compose.ui.tooling.preview) // Compose IDE @Preview annotation support
     implementation(libs.androidx.compose.foundation) // Compose Foundation layouts, scrolling, LazyColumn, and gestures
 
-    implementation("org.opencv:opencv:4.12.0") // Official OpenCV 4.12.0 native C++ computer vision library with 16 KB ELF alignment
+    implementation("org.opencv:opencv:4.12.0") // Official OpenCV 4.12.0 native C++ computer vision library preserved for image conditioning (16 KB ELF aligned)
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0") // Tesseract 5 LSTM + Leptonica native OCR engine (16 KB Android 15+ ELF aligned)
 
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1") // Google LiteRT-LM on-device multimodal runtime for <2 GB VLMs (Qwen2-VL, InternVL3.5, FastVLM)
-    implementation("com.google.mediapipe:tasks-genai:0.10.35") // Legacy MediaPipe GenAI runtime for multimodal .task bundles (<2 GB)
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0") // Microsoft ONNX Runtime Mobile with 16 KB ELF alignment for optional ONNX layout models
-    implementation("com.squareup.okhttp3:okhttp:4.12.0") // OkHttp HTTP client for Ollama Mobile local inference endpoint communications
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0") // Microsoft ONNX Runtime Mobile with 16 KB ELF alignment for Phase 3 DocLayout-YOLO ONNX layout detection
 
     testImplementation(libs.junit) // JUnit 4 framework for local JVM unit tests
     androidTestImplementation(platform(libs.androidx.compose.bom)) // Compose BOM alignment for instrumented UI tests

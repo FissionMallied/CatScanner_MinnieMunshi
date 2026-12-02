@@ -100,6 +100,7 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
     var isTranslating by remember { mutableStateOf(false) } // Track active translation progress dialog visibility
     var translatingTargetLang by remember { mutableStateOf(SupportedTranslationLanguage.ENGLISH) } // Track language shown in translating dialog
     var currentFilter by remember { mutableStateOf(GalleryFilter.ALL) } // Track active filter chip selection
+    var searchQuery by remember { mutableStateOf("") } // Track filename search text
 
     var pendingImport by remember { mutableStateOf<Pair<File, String>?>(null) } // Hold cached (tempFile, displayName) awaiting import action
     var pendingImageUris by remember { mutableStateOf<List<Uri>?>(null) } // Hold selected image URIs awaiting multi-image PDF setup
@@ -283,13 +284,15 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
         } // End non-null uri check
     } // End translationDocPickerLauncher registration
 
-    val filteredDocuments = remember(documents, currentFilter) { // Memoize filtered list so opening menus does not re-filter documents
-        when (currentFilter) { // Filter saved documents according to active filter chip
+    val filteredDocuments = remember(documents, currentFilter, searchQuery) { // Memoize filtered list so opening menus does not re-filter documents
+        val byType = when (currentFilter) { // Filter saved documents according to active filter chip
             GalleryFilter.ALL -> documents // Return full unfiltered list
             GalleryFilter.PDF -> documents.filter { !it.isDocx } // Keep only PDF files
             GalleryFilter.DOCX -> documents.filter { it.isDocx } // Keep only Word .docx files
             GalleryFilter.IMPORTED -> documents.filter { isImportedDocument(it) } // Keep only imported files
         } // End of currentFilter when expression
+        val query = searchQuery.trim() // Normalize search text
+        if (query.isEmpty()) byType else byType.filter { it.name.contains(query, ignoreCase = true) } // Apply case-insensitive filename search
     } // End of filteredDocuments remember block
 
     val pdfCount = remember(documents) { // Memoize PDF document count across unrelated UI recompositions
@@ -342,9 +345,13 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 if (newMode == ProcessingEngine.AI && !aiModelManager.isModelReady) { // Prompt model setup if AI weights aren't ready
                                     showAiSetupDialog = true // Open AI Model Hub dialog
                                 } else { // Announce newly selected document engine via Toast
-                                    val activeModel = aiModelManager.selectedModelType.value.displayName // Read active AI model display name
-                                    val msg = if (newMode == ProcessingEngine.AI) "Document Engine: $activeModel" else "Document Engine: ML Kit" // Build engine confirmation message
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() // Show brief engine switch Toast
+                                    val activeModel = aiModelManager.selectedModelType.value.displayName
+                                    val msg = when (newMode) {
+                                        ProcessingEngine.AI -> "Document Engine: $activeModel"
+                                        ProcessingEngine.TESSERACT -> "Document Engine: Tesseract + Leptonica + YOLO"
+                                        ProcessingEngine.ML_KIT -> "Document Engine: Hybrid ML Kit + Tesseract"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 } // End of model readiness check
                             }, // End of onToggle handler
                             onOpenModelSettings = { showAiSetupDialog = true } // Open AI Model Hub dialog on long-press
@@ -623,20 +630,28 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                     if (newMode == ProcessingEngine.AI && !aiModelManager.isModelReady) { // Prompt setup if model not ready
                                         showAiSetupDialog = true // Open AI Model Hub dialog
                                     } else { // Announce active OCR engine via Toast
-                                        val activeModel = aiModelManager.selectedModelType.value.displayName // Read active model name
-                                        val msg = if (newMode == ProcessingEngine.AI) "OCR Engine: $activeModel (English & Devanagari)" else "OCR Engine: Google ML Kit" // Build confirmation
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() // Show Toast
-                                    } // End model readiness check
-                                }, // End of onClick
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), // Apply compact padding
-                                shape = RoundedCornerShape(6.dp) // Round button corners to 6dp
-                            ) { // Begin Engine Toggle button content
-                                Text( // Display active OCR engine indicator
-                                    text = if (engineMode == ProcessingEngine.AI) "✦ AI OCR" else "⚡ ML Kit OCR", // Display engine tag
-                                    fontSize = 11.sp, // Set 11sp font size
-                                    fontWeight = FontWeight.Bold, // Bolden engine label
-                                    color = if (engineMode == ProcessingEngine.AI) CaramelAccent else MaterialTheme.colorScheme.primary // Highlight AI in caramel
-                                ) // End of engine indicator Text
+                                        val activeModel = aiModelManager.selectedModelType.value.displayName
+                                        val msg = when (newMode) {
+                                            ProcessingEngine.AI -> "OCR Engine: $activeModel (English & Devanagari)"
+                                            ProcessingEngine.TESSERACT -> "OCR Engine: Tesseract + Leptonica + DocLayout-YOLO"
+                                            ProcessingEngine.ML_KIT -> "OCR Engine: Hybrid ML Kit + Tesseract"
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "${engineMode.glyph} ${engineMode.shortBadge} OCR",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when (engineMode) {
+                                        ProcessingEngine.AI -> CaramelAccent
+                                        ProcessingEngine.TESSERACT -> Color(0xFF00ACC1)
+                                        ProcessingEngine.ML_KIT -> MaterialTheme.colorScheme.primary
+                                    }
+                                )
                             } // End of Engine Toggle FilledTonalButton
                             OutlinedButton( // Render button prompting to run OCR on an external or new document
                                 onClick = { // Launch file chooser specifically to run offline OCR
@@ -828,7 +843,29 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
             } // End of capabilities hub Surface
 
             // Horizontally scrollable Filter Chips Row (All | PDF | Word .docx | Imported) using memoized counts
-            if (documents.isNotEmpty()) { // Show filter bar only when at least one saved document exists
+            if (documents.isNotEmpty()) { // Show search + filter bar only when at least one saved document exists
+                OutlinedTextField( // Filename search field
+                    value = searchQuery, // Bind search text
+                    onValueChange = { searchQuery = it }, // Update query on typing
+                    modifier = Modifier // Span width with margins
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    singleLine = true, // One-line search
+                    placeholder = { Text("Search documents", fontSize = 13.sp) }, // Hint text
+                    trailingIcon = { // Clear button when query is not empty
+                        if (searchQuery.isNotEmpty()) {
+                            TextButton(onClick = { searchQuery = "" }) { Text("Clear", fontSize = 12.sp, color = CaramelAccent) }
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp), // Rounded glass field
+                    colors = OutlinedTextFieldDefaults.colors( // Dark brown theme colors
+                        focusedBorderColor = CaramelAccent,
+                        unfocusedBorderColor = DarkBrown600,
+                        focusedTextColor = WarmOffWhite,
+                        unfocusedTextColor = WarmOffWhite,
+                        cursorColor = CaramelAccent
+                    )
+                ) // End search field
                 Row( // Arrange filter chips horizontally with scroll support
                     modifier = Modifier // Span width with horizontal scroll and padding
                         .fillMaxWidth() // Fill parent width
@@ -1459,10 +1496,18 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         fontWeight = FontWeight.SemiBold // Emphasize text in semi-bold
                                     ) // End of status Text
                                     Text( // Show active engine caption
-                                        text = if (engineMode == ProcessingEngine.AI) "✦ On-Device Two-Stage Hybrid OCR" else "⚡ Google ML Kit Neural OCR", // Show Two-Stage Hybrid engine mode
-                                        style = MaterialTheme.typography.bodySmall, // Use bodySmall typography
-                                        color = if (engineMode == ProcessingEngine.AI) CaramelAccent else MaterialTheme.colorScheme.primary // Tint according to engine
-                                    ) // End of engine caption Text
+                                        text = when (engineMode) {
+                                            ProcessingEngine.AI -> "✦ On-Device Two-Stage AI Hybrid OCR"
+                                            ProcessingEngine.TESSERACT -> "◈ Tesseract 5 + Leptonica + DocLayout-YOLO OCR"
+                                            ProcessingEngine.ML_KIT -> "⚡ Hybrid ML Kit + Tesseract Targeted OCR"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = when (engineMode) {
+                                            ProcessingEngine.AI -> CaramelAccent
+                                            ProcessingEngine.TESSERACT -> Color(0xFF00ACC1)
+                                            ProcessingEngine.ML_KIT -> MaterialTheme.colorScheme.primary
+                                        }
+                                    )
                                 } // End of Column
                             } // End of Row
                         }, // End of text slot

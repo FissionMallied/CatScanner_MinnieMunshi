@@ -7,12 +7,11 @@ import android.graphics.Color // Import Color.WHITE constant for high-contrast P
 import android.graphics.pdf.PdfRenderer // Import Android native PdfRenderer to rasterize PDF pages into bitmaps
 import android.media.MediaScannerConnection // Import MediaScannerConnection to index newly generated translated DOCX files
 import android.os.ParcelFileDescriptor // Import ParcelFileDescriptor for read-only native PDF file access
-import com.example.scanocr.ai.AiModelManager // Access active OCR engine ONLY for PDF OCR stage (NEVER for translation)
-import com.example.scanocr.ai.ProcessingEngine // Check OCR mode ONLY for PDF OCR stage (translation is 100% ML Kit)
 import com.example.scanocr.conversion.DocxRunTranslator // Non-destructive run-aware DOCX translator preserving drawings, breaks, tabs, and styles
 import com.example.scanocr.data.OcrBlockData // Import OcrBlockData representing spatial paragraph layout blocks
 import com.example.scanocr.data.OcrLineData // Import OcrLineData representing individual translated text lines
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData representing translated pages returned for visual review
+import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass OCR + DocLayout-YOLO layout coordinator (translation remains 100% ML Kit!)
 import com.example.scanocr.ocr.PdfRenderSizer // Crisp high-DPI PDF rasterization sizing for accurate Devanagari OCR
 import com.example.scanocr.ocr.TranslationTextChunker // Sentence-aware ML Kit chunking & multi-page language voting
 import com.google.mlkit.common.model.DownloadConditions // Import DownloadConditions to configure ML Kit translation model downloads
@@ -160,11 +159,13 @@ class TranslationService(private val context: Context) { // Construct Translatio
     private val translatorPool = ConcurrentHashMap<String, Translator>() // Thread-safe pool reusing ML Kit Translator instances per language pair
     private val languageCache = ConcurrentHashMap<String, DocumentLanguageStatus>() // Thread-safe cache storing inspected DocumentLanguageStatus by file path
 
-    private var ocrInitialized = false // Track whether lazy OcrService was instantiated so close() only cleans up if used
-    private val ocrService by lazy { // Lazily instantiate OcrService only when PDF page OCR is required
-        ocrInitialized = true // Record OcrService initialization for safe disposal in close()
-        OcrService(context.applicationContext) // Create on-device ML Kit OcrService instance
+    private val ocrService by lazy { // Shared app-scoped ML Kit OcrService singleton for lightweight inspection
+        OcrService.getInstance(context.applicationContext)
     } // End lazy ocrService delegate
+
+    private val ocrCoordinator by lazy { // Unified single-pass OCR + DocLayout-YOLO coordinator (NEVER used for translation!)
+        DocumentOcrCoordinator(context.applicationContext)
+    } // End lazy ocrCoordinator delegate
 
     private var pdfServiceInitialized = false // Track whether lazy PdfGenerationService was instantiated
     private val pdfService by lazy { // Reuse a single lazy PdfGenerationService instance across all translation operations
@@ -251,7 +252,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
      * while preserving explicit line breaks and leaving pure-numeric/date tokens verbatim.
      * Accurately bridges through English (source -> English -> target) when needed for Indian pairs.
      */
-    suspend fun translateText( // Translate text strictly via Google ML Kit with sentence-aware chunking
+    suspend fun translateText( // Translate text strictly via Google ML Kit with deterministic glossary, masking & chunking (ZERO AI!)
         text: String, // Source Unicode text to translate
         targetLanguage: SupportedTranslationLanguage, // Desired target language configuration
         sourceLanguage: String = TranslateLanguage.HINDI // Source ML Kit language code (defaults to Hindi)
@@ -259,8 +260,26 @@ class TranslationService(private val context: Context) { // Construct Translatio
         if (text.isBlank()) return@withContext text // Return whitespace/empty strings immediately without invoking inference
         if (sourceLanguage.equals(targetLanguage.code, ignoreCase = true)) return@withContext text // Return original text when source and target languages match
 
-        TranslationTextChunker.translatePreservingLineBreaks(text) { chunk ->
-            translateSingleChunkWithMlKit(chunk, targetLanguage, sourceLanguage)
+        val maxChunk = com.example.scanocr.ocr.TranslationGlossaryAndMasker.recommendedChunkChars(
+            sourceLanguage,
+            targetLanguage.code
+        )
+        TranslationTextChunker.translatePreservingLineBreaks(text, maxChunkChars = maxChunk) { chunk ->
+            val masked = com.example.scanocr.ocr.TranslationGlossaryAndMasker.prepareForMlKitTranslation(
+                rawText = chunk,
+                sourceLangCode = sourceLanguage,
+                targetLangCode = targetLanguage.code
+            )
+            val rawMlTranslated = if (!TranslationTextChunker.isTranslatableText(masked.maskedText)) {
+                masked.maskedText
+            } else {
+                translateSingleChunkWithMlKit(masked.maskedText, targetLanguage, sourceLanguage)
+            }
+            com.example.scanocr.ocr.TranslationGlossaryAndMasker.restoreAfterMlKitTranslation(
+                translatedText = rawMlTranslated,
+                input = masked,
+                targetLangCode = targetLanguage.code
+            )
         }
     } // End translateText method
 
@@ -787,19 +806,24 @@ class TranslationService(private val context: Context) { // Construct Translatio
     ): Pair<File, List<ScannedPageData>>? = withContext(Dispatchers.IO) { // Execute rendering, OCR, translation, and DOCX export on Dispatchers.IO
         var pfd: ParcelFileDescriptor? = null // Hold ParcelFileDescriptor for guaranteed cleanup in finally block
         var renderer: PdfRenderer? = null // Hold PdfRenderer for guaranteed cleanup in finally block
+        var graphicsSession: com.example.scanocr.conversion.PdfNativeGraphicsExtractor.PdfGraphicsSession? = null
         try { // Guard PDF rasterization, OCR, and DOCX generation against exceptions
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) // Open PDF file descriptor in read-only mode
             renderer = PdfRenderer(pfd) // Initialize Android native PdfRenderer
             val pageCount = renderer.pageCount // Read total number of pages to translate
 
-            val aiManager = AiModelManager.getInstance(context)
-            val useVisionOcr = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isVisionModelReady
+            val useDiskStreaming = pageCount > DocumentImportService.STREAMING_PAGE_THRESHOLD // Upgrade #8: Disk-stream >12 page PDFs!
+            graphicsSession = com.example.scanocr.conversion.PdfNativeGraphicsExtractor.openSession(file)
             val translatedPages = mutableListOf<ScannedPageData>()
             var resolvedSourceLang = sourceLanguage
+            var rollingPageContext = "" // Upgrade #6: Cross-page sliding context from Page i -> Page i+1
 
-            for (i in 0 until pageCount) { // Stream page-by-page to keep peak RAM bounded even on 24+ page PDFs
+            for (i in 0 until pageCount) { // Stream page-by-page to keep peak RAM bounded even on 100+ page PDFs
                 val page = renderer.openPage(i)
-                val ocrBitmap = try {
+                val pageMeta = graphicsSession?.extractPageMetadata(i + 1)
+                val rawPageWidthPt = pageMeta?.pageWidthPt ?: page.width.toFloat().coerceAtLeast(280f)
+                val rawPageHeightPt = pageMeta?.pageHeightPt ?: page.height.toFloat().coerceAtLeast(280f)
+                val rawRenderedBitmap = try {
                     val (width, height) = PdfRenderSizer.computeOcrRenderSize(page.width, page.height)
                     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     val canvas = Canvas(bmp)
@@ -810,16 +834,27 @@ class TranslationService(private val context: Context) { // Construct Translatio
                     page.close()
                 }
 
-                // Step 1: Structure-preserving OCR (Google ML Kit + optional <2 GB LiteRT-LM Vision OCR ONLY)
-                val (stage1Result, pageLang) = ocrService.recognizeTextDetailedAuto(ocrBitmap)
-                val ocrResult = if (useVisionOcr) {
-                    // NOTE: On-device Vision VLM is invoked strictly for OCR on low-confidence crops, NEVER for translation!
-                    aiManager.inferenceService?.processTwoStageHybridOcr(ocrBitmap, stage1Result, pageLang, i + 1) ?: stage1Result
-                } else {
-                    stage1Result
+                // Step 1: Unified single-pass OCR + deskewed native figures + DocLayout-YOLO/OpenCV layout IR + cross-page context
+                // (On-device Vision VLM is strictly for OCR in AI mode, NEVER for translation!)
+                val coordRes = ocrCoordinator.recognizePageAligned(
+                    rawBitmap = rawRenderedBitmap,
+                    pageWidthPt = rawPageWidthPt,
+                    pdfPageMeta = pageMeta,
+                    pageNumber = i + 1,
+                    previousPageContext = rollingPageContext
+                )
+                val alignedBitmap = coordRes.alignedBitmap
+                if (alignedBitmap !== rawRenderedBitmap && !rawRenderedBitmap.isRecycled) {
+                    rawRenderedBitmap.recycle()
                 }
+                if (coordRes.trailingContext.isNotBlank()) {
+                    rollingPageContext = coordRes.trailingContext
+                }
+                val ocrResult = coordRes.ocrResult
+                val nativeFigRects = coordRes.nativeFigureRects
+                val pageLayoutModel = coordRes.layoutModel
 
-                // Step 2: Confirm per-page / document source language from actual OCR output (prevents page-0 stamp misclassification)
+                // Step 2: Confirm per-page / document source language from actual OCR output
                 val pageText = ocrResult.fullText.orEmpty()
                 val ocrDetectedLang = LanguageDetector.detectFromScriptAndText(pageText)
                 val pageSourceLang = when (ocrDetectedLang) {
@@ -838,90 +873,51 @@ class TranslationService(private val context: Context) { // Construct Translatio
                     ensureModelDownloaded(resolvedSourceLang, targetLanguage)
                 }
 
-                // Step 3: Translate every block strictly via Google ML Kit Translate (NEVER AI!), preserving spatial geometry
-                val translatedBlocks = ocrResult.blocks.map { block ->
-                    val blockJoined = block.lines.joinToString(" ") { it.text.trim() }
-                    val blockScript = LanguageDetector.detectFromScriptAndText(blockJoined)
-                    val effectiveBlockSource = when {
-                        blockScript != DetectedLanguage.UNKNOWN && blockScript.code.equals(targetLanguage.code, ignoreCase = true) ->
-                            targetLanguage.code // Already in target language -> keep verbatim
-                        else -> pageSourceLang
-                    }
-
-                    val isTabularOrSplit = block.lines.size >= 2 && block.lines.zipWithNext().any { (a, b) ->
-                        val ba = a.boundingBox
-                        val bb = b.boundingBox
-                        ba != null && bb != null &&
-                            com.example.scanocr.conversion.DocxLayoutGeometry.verticalOverlapRatio(ba.top, ba.bottom, bb.top, bb.bottom) >= 0.42f
-                    }
-
-                    val translatedLines = if (isTabularOrSplit) {
-                        block.lines.mapNotNull { ln ->
-                            val raw = ln.text.trim()
-                            if (raw.isEmpty()) return@mapNotNull null
-                            val tr = translateText(raw, targetLanguage, effectiveBlockSource) // Strictly Google ML Kit
-                            ln.copy(text = tr)
-                        }
-                    } else if (blockJoined.isNotBlank()) {
-                        val translatedBlockText = translateText(blockJoined, targetLanguage, effectiveBlockSource) // Strictly Google ML Kit
-                        if (translatedBlockText.isNotBlank()) {
-                            listOf(
-                                OcrLineData(
-                                    text = translatedBlockText,
-                                    boundingBox = block.boundingBox,
-                                    isTitleOrHeading = block.isHeading,
-                                    endsWithPunctuation = true
-                                )
-                            )
-                        } else {
-                            emptyList()
-                        }
-                    } else {
-                        emptyList()
-                    }
-
-                    OcrBlockData(
-                        lines = translatedLines,
-                        boundingBox = block.boundingBox,
-                        alignment = block.alignment,
-                        isHeading = block.isHeading,
-                        fontSizePt = block.fontSizePt,
-                        relativeTopPercent = block.relativeTopPercent,
-                        relativeLeftPercent = block.relativeLeftPercent,
-                        relativeWidthPercent = block.relativeWidthPercent
-                    )
+                // Step 3: LAYOUT-FIRST PDF TRANSLATION reusing the single-pass PageLayoutModel (ZERO duplicate OpenCV/ONNX passes!)
+                val layoutTranslated = com.example.scanocr.ocr.TranslationGlossaryAndMasker.translatePagePreservingLayout(
+                    ocrBlocks = ocrResult.blocks,
+                    layoutBoxes = pageLayoutModel.layoutBoxes,
+                    ruledGrids = pageLayoutModel.ruledGrids,
+                    pageWidth = alignedBitmap.width,
+                    pageSourceLangCode = pageSourceLang,
+                    targetLangCode = targetLanguage.code
+                ) { chunkText, effSrc ->
+                    translateText(chunkText, targetLanguage, effSrc) // Strictly Google ML Kit Translate (ZERO AI!)
                 }
 
+                val translatedBlocks = layoutTranslated.translatedBlocks
                 val translatedFullText = translatedBlocks.joinToString("\n\n") { b ->
                     b.lines.joinToString(" ") { it.text }
                 }
 
-                // Keep memory-efficient bitmap matching OCR coordinate space (or scaled proportionally for multi-page safety)
+                // Keep memory-efficient aligned bitmap matching OCR, figure & layout IR coordinate space
                 val maxKeepDim = if (pageCount > 6) 1600 else 2800
-                val longSide = maxOf(ocrBitmap.width, ocrBitmap.height)
+                val longSide = maxOf(alignedBitmap.width, alignedBitmap.height)
                 val keptBitmap = if (longSide > maxKeepDim) {
                     val s = maxKeepDim.toFloat() / longSide.toFloat()
                     val scaled = Bitmap.createScaledBitmap(
-                        ocrBitmap,
-                        (ocrBitmap.width * s).toInt().coerceAtLeast(1),
-                        (ocrBitmap.height * s).toInt().coerceAtLeast(1),
+                        alignedBitmap,
+                        (alignedBitmap.width * s).toInt().coerceAtLeast(1),
+                        (alignedBitmap.height * s).toInt().coerceAtLeast(1),
                         true
                     )
-                    if (scaled !== ocrBitmap && !ocrBitmap.isRecycled) ocrBitmap.recycle()
+                    if (scaled !== alignedBitmap && !alignedBitmap.isRecycled) alignedBitmap.recycle()
                     scaled
                 } else {
-                    ocrBitmap
+                    alignedBitmap
                 }
-                val scaledBlocks = if (keptBitmap.width != ocrResult.imageWidth && ocrResult.imageWidth > 0 && ocrResult.imageHeight > 0) {
-                    val sx = keptBitmap.width.toFloat() / ocrResult.imageWidth.toFloat()
-                    val sy = keptBitmap.height.toFloat() / ocrResult.imageHeight.toFloat()
+                val scaleX = if (ocrResult.imageWidth > 0) keptBitmap.width.toFloat() / ocrResult.imageWidth.toFloat() else 1f
+                val scaleY = if (ocrResult.imageHeight > 0) keptBitmap.height.toFloat() / ocrResult.imageHeight.toFloat() else 1f
+                val needsScale = keptBitmap.width != ocrResult.imageWidth && ocrResult.imageWidth > 0 && ocrResult.imageHeight > 0
+
+                val scaledBlocks = if (needsScale) {
                     translatedBlocks.map { blk ->
                         val scaledRect = blk.boundingBox?.let { r ->
-                            android.graphics.Rect((r.left * sx).toInt(), (r.top * sy).toInt(), (r.right * sx).toInt(), (r.bottom * sy).toInt())
+                            android.graphics.Rect((r.left * scaleX).toInt(), (r.top * scaleY).toInt(), (r.right * scaleX).toInt(), (r.bottom * scaleY).toInt())
                         }
                         val scaledLines = blk.lines.map { ln ->
                             ln.copy(boundingBox = ln.boundingBox?.let { r ->
-                                android.graphics.Rect((r.left * sx).toInt(), (r.top * sy).toInt(), (r.right * sx).toInt(), (r.bottom * sy).toInt())
+                                android.graphics.Rect((r.left * scaleX).toInt(), (r.top * scaleY).toInt(), (r.right * scaleX).toInt(), (r.bottom * scaleY).toInt())
                             })
                         }
                         blk.copy(lines = scaledLines, boundingBox = scaledRect)
@@ -929,16 +925,55 @@ class TranslationService(private val context: Context) { // Construct Translatio
                 } else {
                     translatedBlocks
                 }
+                val scaledNativeFigs = if (needsScale) {
+                    nativeFigRects.map { r ->
+                        android.graphics.Rect((r.left * scaleX).toInt(), (r.top * scaleY).toInt(), (r.right * scaleX).toInt(), (r.bottom * scaleY).toInt())
+                    }
+                } else {
+                    nativeFigRects
+                }
+                val scaledLayout = if (needsScale) {
+                    pageLayoutModel.scaledTo(keptBitmap.width, keptBitmap.height)
+                } else {
+                    pageLayoutModel
+                }
+
+                // Upgrade #8: For >12 page PDFs, persist page JPEG to cacheDir and recycle Bitmap immediately!
+                var streamedPath: String? = null
+                val finalPageBmp: Bitmap?
+                if (useDiskStreaming) {
+                    val cacheImg = File(context.cacheDir, "trans_pdf_p${i + 1}_${System.currentTimeMillis()}.jpg")
+                    try {
+                        BufferedOutputStream(FileOutputStream(cacheImg), IO_BUFFER_SIZE).use { bos ->
+                            keptBitmap.compress(Bitmap.CompressFormat.JPEG, PREVIEW_JPEG_QUALITY, bos)
+                        }
+                        streamedPath = cacheImg.absolutePath
+                    } catch (_: Exception) {
+                    }
+                    if (streamedPath != null) {
+                        if (!keptBitmap.isRecycled) keptBitmap.recycle()
+                        finalPageBmp = null
+                    } else {
+                        finalPageBmp = keptBitmap
+                    }
+                } else {
+                    finalPageBmp = keptBitmap
+                }
 
                 translatedPages.add(
                     ScannedPageData(
-                        bitmap = keptBitmap,
-                        originalBitmap = keptBitmap,
-                        imagePath = null,
+                        bitmap = finalPageBmp,
+                        originalBitmap = finalPageBmp,
+                        imagePath = streamedPath,
                         pageNumber = i + 1,
                         ocrText = translatedFullText,
                         ocrBlocks = scaledBlocks,
-                        detectedLanguage = targetLanguage.displayName
+                        detectedLanguage = targetLanguage.displayName,
+                        pageWidthPt = rawPageWidthPt,
+                        pageHeightPt = rawPageHeightPt,
+                        embeddedFigureRects = scaledNativeFigs.ifEmpty { null },
+                        figureTranslatedLegends = layoutTranslated.figureTranslatedLegends.ifEmpty { null },
+                        precomputedLayout = scaledLayout // Word reconstructor reuses single-pass layout directly!
                     )
                 )
             }
@@ -967,7 +1002,8 @@ class TranslationService(private val context: Context) { // Construct Translatio
         } catch (e: Exception) { // Catch any PDF rendering, OCR, translation, or I/O error
             e.printStackTrace() // Log error stack trace
             null // Return null on failure
-        } finally { // Always close native PdfRenderer and ParcelFileDescriptor handles
+        } finally { // Always close native iText graphics session, PdfRenderer and ParcelFileDescriptor handles
+            try { graphicsSession?.close() } catch (_: Throwable) {}
             try { // Close PdfRenderer safely
                 renderer?.close() // Release native PdfRenderer resources
             } catch (e: Exception) { // Catch renderer close exceptions
@@ -991,9 +1027,6 @@ class TranslationService(private val context: Context) { // Construct Translatio
             } // End translator disposal loop
             translatorPool.clear() // Clear pooled Translator map entries
             languageCache.clear() // Clear cached document language inspection entries
-            if (ocrInitialized) { // Only close ocrService if it was actually instantiated
-                ocrService.close() // Close ML Kit text recognizers inside OcrService
-            } // End conditional ocrService cleanup
             if (pdfServiceInitialized) { // Only close pdfService if it was actually instantiated
                 pdfService.close() // Close PdfGenerationService resources
             } // End conditional pdfService cleanup

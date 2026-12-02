@@ -1,6 +1,7 @@
 package com.example.scanocr.conversion // Declare conversion package for layout analysis and DOCX reconstruction
 
 import android.graphics.Rect // Android Rect representing pixel coordinates of layout bounding boxes
+import com.example.scanocr.ocr.BoxBounds // Pure-Kotlin bounding box interoperability
 import kotlin.math.max // Compute maximum coordinate for intersection bounds
 import kotlin.math.min // Compute minimum coordinate for intersection bounds
 
@@ -88,6 +89,7 @@ data class LayoutBoundingBox( // Immutable data class holding detected region ge
     ) : this(rect.left, rect.top, rect.right, rect.bottom, category, confidence, readingOrder, columnIndex) // Delegate to primary constructor
 
     val rect: Rect get() = Rect(left, top, right, bottom) // Expose Android Rect property
+    fun toBoxBounds(): BoxBounds = BoxBounds(left, top, right, bottom) // Pure-Kotlin BoxBounds conversion (100% JVM-safe)
     val width: Int get() = max(0, right - left) // Compute pixel width without framework stub dependency
     val height: Int get() = max(0, bottom - top) // Compute pixel height without framework stub dependency
     val centerX: Float get() = (left + right) / 2f // Shortcut accessor for horizontal center

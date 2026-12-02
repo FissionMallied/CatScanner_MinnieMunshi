@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp // Define scale-independent pixel font sizes
 import androidx.compose.ui.window.Dialog // Display modal floating window over active screen
 import com.example.scanocr.ai.AiModelManager // Manager coordinating AI model selection, downloads, and runtime status
 import com.example.scanocr.ai.AiModelType // Enum defining all supported on-device vision and OCR AI models
+import com.example.scanocr.ai.ProcessingEngine // Enum selecting Hybrid ML+T, Pure Tesseract+Leptonica+YOLO, or AI VLM
 import com.example.scanocr.ui.theme.* // Import dark brown, caramel accent, and frosted glass theme colors
 import kotlinx.coroutines.Dispatchers // Provide background IO thread pool for non-blocking disk checks
 import kotlinx.coroutines.launch // Launch asynchronous coroutines for local model file importing
@@ -48,12 +49,17 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
     val context = LocalContext.current // Obtain current Android Context for displaying Toast notifications
     val coroutineScope = rememberCoroutineScope() // Create composition-scoped coroutine launcher for file imports
 // Blank line
+    val engineMode by modelManager.engineMode.collectAsState() // Observe active 3-mode OCR engine selection
     val selectedModelType by modelManager.selectedModelType.collectAsState() // Observe currently selected AI model type
     val modelFile by modelManager.modelFileState.collectAsState() // Observe active resolved model File on disk
     val isDownloading by modelManager.isDownloading.collectAsState() // Observe whether a model download is running
     val progress by modelManager.downloadProgress.collectAsState() // Observe download completion fraction (0.0f..1.0f)
     val statusMessage by modelManager.statusMessage.collectAsState() // Observe human-readable runtime or download status text
     val isModelReady = modelManager.isModelReady // Check whether the selected AI inference engine is loaded and ready
+    val layoutModelFile by modelManager.layoutModelFileState.collectAsState() // Phase 3 DocLayout-YOLO ONNX file
+    val isDownloadingLayout by modelManager.isDownloadingLayoutModel.collectAsState() // Phase 3 ONNX download state
+    val layoutProgress by modelManager.layoutDownloadProgress.collectAsState() // Phase 3 ONNX download progress
+    val layoutStatusMessage by modelManager.layoutStatusMessage.collectAsState() // Phase 3 ONNX status message
 // Blank line
     val availableModels by produceState( // Asynchronously scan disk for installed AI models without blocking the UI thread
         initialValue = emptyMap<AiModelType, File?>(), // Start with an empty map before background IO probe finishes
@@ -84,6 +90,21 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
         } // End of non-null URI check
     } // End of filePickerLauncher registration
 // Blank line
+    val layoutPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val ok = modelManager.importLocalLayoutModelFile(uri)
+                Toast.makeText(
+                    context,
+                    if (ok) "DocLayout-YOLO ONNX imported successfully!" else "Invalid DocLayout-YOLO .onnx file.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     Dialog(onDismissRequest = onDismiss) { // Render modal dialog window dismissing via onDismiss callback
         Surface( // Draw dark-brown frosted glass card container for the AI Hub dialog
             shape = RoundedCornerShape(22.dp), // Round outer dialog corners to 22dp
@@ -138,8 +159,64 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                 } // End of header Row
 // Blank line
                 HorizontalDivider(color = DarkBrown600, thickness = 0.8.dp) // Draw subtle divider below header
+                Text(
+                    text = "ACTIVE OCR ENGINE MODE",
+                    color = CaramelLight,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ProcessingEngine.entries.forEach { mode ->
+                        val active = engineMode == mode
+                        val modeTint = when (mode) {
+                            ProcessingEngine.ML_KIT -> Color(0xFF81C784)
+                            ProcessingEngine.TESSERACT -> Color(0xFF4DD0E1)
+                            ProcessingEngine.AI -> CaramelAccent
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (active) modeTint.copy(alpha = 0.18f) else DarkBrown900.copy(alpha = 0.7f),
+                            border = BorderStroke(if (active) 1.4.dp else 0.8.dp, if (active) modeTint else GlassBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    modelManager.setEngineMode(mode)
+                                    Toast.makeText(context, "Active OCR: ${mode.displayLabel}", Toast.LENGTH_SHORT).show()
+                                }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "${mode.glyph} ${mode.shortBadge}",
+                                    color = if (active) modeTint else WarmOffWhite,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = when (mode) {
+                                        ProcessingEngine.ML_KIT -> "ML + Tess"
+                                        ProcessingEngine.TESSERACT -> "Tess + YOLO"
+                                        ProcessingEngine.AI -> "Hybrid VLM"
+                                    },
+                                    color = WarmMutedWhite,
+                                    fontSize = 9.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
 // Blank line
-                // Section label introducing on-device Gemma multimodal vision models
+                // Section label introducing on-device compact (<2 GB) multimodal Vision models
                 Text( // Render uppercase section header above model list
                     text = "SELECT ON-DEVICE AI ENGINE (<2 GB)", // Display model list section heading
                     color = CaramelLight, // Tint section header in light caramel
@@ -473,9 +550,95 @@ fun AiModelSetupDialog( // Define modal dialog for selecting, downloading, and i
                             border = BorderStroke(1.dp, GlassBorderSpecular), // Draw specular glass outline border
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = WarmOffWhite) // Tint label warm off-white
                         ) { // Begin local model button content
-                            Text("Select Local Vision Model (.litertlm / .task)", fontSize = 12.sp) // Display supported local formats
+                            Text("Select Local Vision Model (.litertlm)", fontSize = 12.sp) // Display supported LiteRT-LM format
                         } // End of local model OutlinedButton
                     } // End of downloading vs idle action branch
+
+                    HorizontalDivider(color = DarkBrown600, thickness = 0.8.dp)
+
+                    // Phase 3 Format-Accurate Layout Engine (DocLayout-YOLO ONNX — active in BOTH ML Kit & AI Mode)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = DarkBrown900.copy(alpha = 0.75f),
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (layoutModelFile != null) Color(0xFF81C784) else CaramelAccent)
+                                )
+                                Text(
+                                    text = "Format Layout Engine: DocLayout-YOLO ONNX",
+                                    color = WarmOffWhite,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.5.sp
+                                )
+                            }
+                            Text(
+                                text = layoutStatusMessage,
+                                color = WarmMutedWhite,
+                                fontSize = 10.5.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isDownloadingLayout) {
+                                LinearProgressIndicator(
+                                    progress = { layoutProgress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
+                                    color = CaramelAccent,
+                                    trackColor = DarkBrown600
+                                )
+                                OutlinedButton(
+                                    onClick = { modelManager.cancelLayoutModelDownload() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFE57373))
+                                ) {
+                                    Text("Cancel Layout Download (${(layoutProgress * 100).toInt()}%)", fontSize = 11.5.sp)
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { modelManager.startLayoutModelDownload() },
+                                        modifier = Modifier.weight(1f),
+                                        border = BorderStroke(1.dp, CaramelAccent),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CaramelAccent)
+                                    ) {
+                                        Text(
+                                            text = if (layoutModelFile == null) "Download (~77 MB)" else "Re-download",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            layoutPickerLauncher.launch(arrayOf("*/*", "application/octet-stream"))
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        border = BorderStroke(1.dp, GlassBorderSpecular),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = WarmOffWhite)
+                                    ) {
+                                        Text("Import .onnx", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
 // Blank line
                     Row( // Place Custom URL toggle on bottom-left and Close button on bottom-right
                         modifier = Modifier.fillMaxWidth(), // Span full dialog width

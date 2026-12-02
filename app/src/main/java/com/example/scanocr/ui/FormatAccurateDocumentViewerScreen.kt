@@ -26,6 +26,8 @@ import androidx.compose.ui.graphics.asImageBitmap // Wrap Android Bitmap as a Co
 import androidx.compose.ui.layout.ContentScale // Fit scanned page aspect ratio cleanly inside viewer card
 import androidx.compose.ui.platform.LocalContext // Retrieve current Android Context inside Compose
 import androidx.compose.ui.res.painterResource // Load vector drawable icons from app resources
+import androidx.compose.ui.semantics.contentDescription // Provide TalkBack labels for glyph-only stepper buttons
+import androidx.compose.ui.semantics.semantics // Attach semantics to icon buttons
 import androidx.compose.ui.text.font.FontWeight // Configure Bold, ExtraBold, SemiBold, Medium, and Normal font weights
 import androidx.compose.ui.text.style.TextAlign // Align reconstructed headings and paragraphs (Start, Center, End, Justify)
 import androidx.compose.ui.unit.Dp // Represent pre-computed vertical spacing gaps in density-independent pixels
@@ -95,6 +97,15 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
     var currentPageIndex by remember { mutableIntStateOf(0) } // Track 0-based index of currently displayed page
     val validPageIndex = if (pages.isEmpty()) 0 else currentPageIndex.coerceIn(0, pages.size - 1) // Clamp page index safely within bounds
     val currentPage = pages.getOrNull(validPageIndex) // Retrieve active ScannedPageData or null if list is empty
+    val viewerBitmap by produceState<Bitmap?>(initialValue = currentPage?.bitmap, currentPage?.bitmap, currentPage?.imagePath) { // Lazily decode disk-streamed (> 12-page PDF) pages
+        val inMemory = currentPage?.bitmap
+        val path = currentPage?.imagePath
+        value = when {
+            inMemory != null -> inMemory
+            !path.isNullOrBlank() -> withContext(Dispatchers.IO) { try { android.graphics.BitmapFactory.decodeFile(path) } catch (_: Throwable) { null } }
+            else -> null
+        }
+    }
 
     var isAiRefining by remember { mutableStateOf(false) } // Track whether on-device AI refinement is running
     var aiRefinedText by remember(validPageIndex) { mutableStateOf<String?>(null) } // Store AI-refined text scoped per page index
@@ -366,21 +377,31 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
                         horizontalArrangement = Arrangement.spacedBy(6.dp), // Space engine badge and language text 6dp apart
                         verticalAlignment = Alignment.CenterVertically // Vertically align badge and language text
                     ) { // Begin left metadata group Row
-                        val isAiActive = currentPage?.detectedLanguage?.contains("AI", ignoreCase = true) == true || // Check if page metadata recorded AI engine
-                            engineMode == ProcessingEngine.AI // Or check if global engine toggle is currently set to AI
-                        Surface( // Render pill badge naming active AI model or ML Kit
-                            shape = RoundedCornerShape(6.dp), // Round engine badge corners to 6dp
-                            color = if (isAiActive) CaramelAccent.copy(alpha = 0.2f) else DarkBrown800, // Highlight caramel tint when AI is active
-                            border = BorderStroke(0.5.dp, if (isAiActive) CaramelAccent else GlassBorder) // Outline with caramel or glass border
-                        ) { // Begin engine badge Surface
-                            Text( // Display active OCR engine name
-                                text = if (isAiActive) "${aiModelManager.selectedModelType.value.displayName} AI" else "ML Kit", // Show selected AI model or ML Kit
-                                color = if (isAiActive) CaramelAccent else WarmMutedWhite, // Tint text caramel for AI or muted white for ML Kit
-                                fontSize = 11.sp, // Set 11sp badge font size
-                                fontWeight = FontWeight.Bold, // Render engine name in bold
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp) // Apply compact badge padding
-                            ) // End of engine badge Text
-                        } // End of engine badge Surface
+                        val isAiActive = currentPage?.detectedLanguage?.contains("AI", ignoreCase = true) == true ||
+                            engineMode == ProcessingEngine.AI
+                        val isTessActive = !isAiActive && engineMode == ProcessingEngine.TESSERACT
+                        val badgeTint = when {
+                            isAiActive -> CaramelAccent
+                            isTessActive -> Color(0xFF4DD0E1)
+                            else -> WarmMutedWhite
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isAiActive || isTessActive) badgeTint.copy(alpha = 0.2f) else DarkBrown800,
+                            border = BorderStroke(0.5.dp, if (isAiActive || isTessActive) badgeTint else GlassBorder)
+                        ) {
+                            Text(
+                                text = when {
+                                    isAiActive -> "${aiModelManager.selectedModelType.value.displayName} AI"
+                                    isTessActive -> "Tesseract + YOLO"
+                                    else -> "ML Kit + Tesseract"
+                                },
+                                color = badgeTint,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
 
                         val langLabel = remember(currentPage?.detectedLanguage) { // Memoize stripped language label using pre-compiled regex
                             currentPage?.detectedLanguage?.replace(LANG_PAREN_REGEX, "") ?: "Auto" // Strip parenthetical engine tag or default to Auto
@@ -399,7 +420,7 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
                             IconButton( // Render previous page button ("<")
                                 onClick = { if (validPageIndex > 0) currentPageIndex = validPageIndex - 1 }, // Decrement page index safely
                                 enabled = validPageIndex > 0, // Disable on first page
-                                modifier = Modifier.size(28.dp) // Keep stepper touch target compact at 28dp
+                                modifier = Modifier.size(40.dp).semantics { contentDescription = "Previous page" } // 40dp touch target + TalkBack label
                             ) { // Begin previous page IconButton content
                                 Text("<", color = if (validPageIndex > 0) CaramelAccent else WarmSubtle, fontSize = 14.sp) // Show "<" chevron
                             } // End of previous page IconButton
@@ -413,7 +434,7 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
                             IconButton( // Render next page button (">")
                                 onClick = { if (validPageIndex < pages.size - 1) currentPageIndex = validPageIndex + 1 }, // Increment page index safely
                                 enabled = validPageIndex < pages.size - 1, // Disable on final page
-                                modifier = Modifier.size(28.dp) // Keep stepper touch target compact at 28dp
+                                modifier = Modifier.size(40.dp).semantics { contentDescription = "Next page" } // 40dp touch target + TalkBack label
                             ) { // Begin next page IconButton content
                                 Text(">", color = if (validPageIndex < pages.size - 1) CaramelAccent else WarmSubtle, fontSize = 14.sp) // Show ">" chevron
                             } // End of next page IconButton
@@ -496,7 +517,7 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
 
                     DocumentViewMode.SCANNED_IMAGE -> { // Display full-height enhanced scanned photograph
                         ScannedImageSheet( // Render framed bitmap preview card
-                            bitmap = currentPage?.bitmap, // Pass enhanced bitmap of current page
+                            bitmap = viewerBitmap, // Pass enhanced bitmap of current page (disk-streamed pages decoded lazily)
                             pageNumber = validPageIndex + 1, // Pass 1-based page number for content description
                             modifier = Modifier.fillMaxSize() // Expand image card across entire viewer box
                         ) // End of ScannedImageSheet call
@@ -513,7 +534,7 @@ fun FormatAccurateDocumentViewerScreen( // Define post-save format-accurate docu
                                     .weight(0.48f) // Take 48% vertical weight
                             ) { // Begin upper split Box
                                 ScannedImageSheet( // Render scanned page image in upper pane
-                                    bitmap = currentPage?.bitmap, // Pass active page bitmap
+                                    bitmap = viewerBitmap, // Pass active page bitmap (disk-streamed pages decoded lazily)
                                     pageNumber = validPageIndex + 1, // Pass 1-based page number
                                     modifier = Modifier.fillMaxSize() // Fill upper split pane
                                 ) // End of upper ScannedImageSheet
@@ -578,8 +599,30 @@ fun FormatAccurateDocumentSheet( // Render scrollable warm-paper digital sheet r
     modifier: Modifier = Modifier // External sizing modifier
 ) { // Begin FormatAccurateDocumentSheet composable body
     val blocks = pageData?.ocrBlocks // Extract spatial OCR block list from current page
-    val imageWidth = pageData?.bitmap?.width ?: 1 // Read page bitmap width in pixels (fallback 1 to prevent division by zero)
-    val imageHeight = pageData?.bitmap?.height ?: 1 // Read page bitmap height in pixels (fallback 1 to prevent division by zero)
+    // Page pixel dimensions: in-memory bitmap, else cached layout IR, else a cheap bounds-only decode of the disk-streamed JPEG (> 12-page PDFs)
+    val pageDims by produceState( // Resolve coordinate-space dimensions without decoding full pixels
+        initialValue = pageData?.bitmap?.let { it.width to it.height }
+            ?: pageData?.precomputedLayout?.let { it.pageWidthPx to it.pageHeightPx },
+        pageData?.bitmap, pageData?.imagePath, pageData?.precomputedLayout
+    ) {
+        val inMemory = pageData?.bitmap
+        val layout = pageData?.precomputedLayout
+        val path = pageData?.imagePath
+        value = when {
+            inMemory != null -> inMemory.width to inMemory.height
+            layout != null -> layout.pageWidthPx to layout.pageHeightPx
+            !path.isNullOrBlank() -> withContext(Dispatchers.IO) {
+                try {
+                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(path, opts)
+                    if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+                } catch (_: Throwable) { null }
+            }
+            else -> null
+        }
+    }
+    val imageWidth = pageDims?.first ?: 1 // Page width in pixels (fallback 1 to prevent division by zero)
+    val imageHeight = pageDims?.second ?: 1 // Page height in pixels (fallback 1 to prevent division by zero)
 
     val segmentedItems = remember(blocks, imageWidth, imageHeight) { // Memoize sorted and de-duplicated single/two-column layout rows
         if (blocks.isNullOrEmpty()) { // Skip segmentation when page has no spatial OCR blocks
@@ -701,7 +744,7 @@ fun FormatAccurateDocumentSheet( // Render scrollable warm-paper digital sheet r
                     } // End of SegmentedLayoutItem when block
                 } // End of segmentedItems loop
             } else if (!pageData?.ocrText.isNullOrBlank()) { // Fall back to plain OCR text paragraphs when spatial blocks are absent
-                val fallbackText = pageData?.ocrText.orEmpty() // Safely read non-null plain OCR string
+                val fallbackText = pageData.ocrText.orEmpty() // Safely read plain OCR string (pageData smart-cast non-null)
                 val rawParagraphs = remember(fallbackText) { // Memoize fallback paragraph splitting
                     fallbackText.split("\n\n").filter { it.isNotBlank() } // Split raw text by double newline
                 } // End of rawParagraphs remember block

@@ -351,4 +351,75 @@ class DocxFormattingAndTranslationUnitTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun testTrimsEmptyOuterSliverColumnsAndEmitsDistinctCellParagraphs() {
+        val grid = RuledTableGrid(
+            left = 0,
+            top = 100,
+            right = 1000,
+            bottom = 320,
+            horizontalYs = listOf(100, 210, 320),
+            verticalXs = listOf(0, 45, 520, 960, 1000),
+            hasVisibleBorders = true
+        )
+        val lines = listOf(
+            TextLineBox("Sl. No", 60, 130, 180, 165),
+            TextLineBox("Item", 540, 130, 720, 165),
+            TextLineBox("1", 60, 230, 90, 260),
+            TextLineBox("KANISH RAJNISH GUPTA", 540, 225, 880, 252),
+            TextLineBox("PAN: AABPG2211L", 540, 265, 820, 292)
+        )
+
+        val aligned = DocxLayoutGeometry.assignLinesToRuledGrid(lines, grid)
+        assertEquals("Empty <6% outer margin slivers must be trimmed", 2, aligned.columns.size)
+        assertEquals(2, aligned.rows[1][1].size)
+
+        // End-to-end table rendering must emit separate <w:p> paragraphs (not <w:br/>) per visual line in cell
+        val page = ScannedPageData(
+            bitmap = null,
+            imagePath = null,
+            ocrText = "Sl. No",
+            ocrBlocks = listOf(
+                OcrBlockData(
+                    lines = lines.map {
+                        OcrLineData(
+                            it.text,
+                            android.graphics.Rect().apply { left = it.left; top = it.top; right = it.right; bottom = it.bottom },
+                            isOrthographicallyPolished = true
+                        )
+                    },
+                    boundingBox = android.graphics.Rect().apply { left = 50; top = 110; right = 950; bottom = 310 },
+                    fontSizePt = 11
+                )
+            ),
+            precomputedLayout = com.example.scanocr.conversion.PageLayoutModel(
+                pageWidthPx = 1000,
+                pageHeightPx = 1000,
+                layoutBoxes = listOf(
+                    com.example.scanocr.conversion.LayoutBoundingBox(40, 100, 960, 320, com.example.scanocr.conversion.LayoutCategory.TABLE, 0.95f)
+                ),
+                ruledGrids = listOf(grid),
+                figureBoxes = emptyList(),
+                tableBoxes = listOf(
+                    com.example.scanocr.conversion.LayoutBoundingBox(40, 100, 960, 320, com.example.scanocr.conversion.LayoutCategory.TABLE, 0.95f)
+                )
+            ),
+            detectedLanguage = "English"
+        )
+        val outFile = File.createTempFile("test_cell_paras_", ".docx")
+        try {
+            assertTrue(PdfLayoutReconstructor().reconstructToDocx(listOf(page), outFile))
+            XWPFDocument(FileInputStream(outFile)).use { doc ->
+                val tbl = doc.tables.firstOrNull()
+                assertNotNull(tbl)
+                val multiLineCell = tbl!!.getRow(1).getCell(1)
+                assertEquals("Multi-line cell must use 2 distinct <w:p> paragraphs", 2, multiLineCell.paragraphs.size)
+                assertEquals("KANISH RAJNISH GUPTA", multiLineCell.paragraphs[0].text.trim())
+                assertEquals("PAN: AABPG2211L", multiLineCell.paragraphs[1].text.trim())
+            }
+        } finally {
+            outFile.delete()
+        }
+    }
 }

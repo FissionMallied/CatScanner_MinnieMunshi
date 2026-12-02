@@ -2,5 +2,5 @@
 <!-- Declare string resources used by AndroidManifest.xml -->
 <resources>
     <!-- User-visible application launcher title -->
-    <string name="app_name">Cat Scanner(MinnieMunshi)v2</string>
+    <string name="app_name">CatScanner(MinnieMunshi)</string>
 </resources>

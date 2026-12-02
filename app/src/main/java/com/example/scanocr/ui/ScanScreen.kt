@@ -315,9 +315,13 @@ fun CameraScreenContent( // Assemble live camera stream, edge tracking overlays,
                 if (newMode == ProcessingEngine.AI && !aiManager.isModelReady) { // Open AI Hub if selected AI model needs setup
                     showAiSetupDialog = true // Show AI Model Hub dialog
                 } else { // Confirm newly active engine via Toast
-                    val activeModel = aiManager.selectedModelType.value.displayName // Read selected AI model display name
-                    val msg = if (newMode == ProcessingEngine.AI) "Switched to AI ($activeModel)" else "Switched to ML Kit" // Format confirmation
-                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() // Show brief Toast
+                    val activeModel = aiManager.selectedModelType.value.displayName
+                    val msg = when (newMode) {
+                        ProcessingEngine.AI -> "Switched to AI ($activeModel)"
+                        ProcessingEngine.TESSERACT -> "Switched to Tesseract + Leptonica + YOLO"
+                        ProcessingEngine.ML_KIT -> "Switched to Hybrid ML Kit + Tesseract"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 } // End of AI readiness check
             }, // End of onToggleEngine callback
             onOpenModelSettings = { showAiSetupDialog = true } // Open AI Model Hub dialog on long-press
@@ -1225,7 +1229,7 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
     val lastAnalysisTimestamp = remember { AtomicLong(0L) } // Thread-safe atomic timestamp avoiding off-thread Compose Snapshot writes
     val lastLanguageCheckTimestamp = remember { AtomicLong(0L) } // Thread-safe atomic timestamp throttling live preview language recognition
     val isAnalyzingFrame = remember { AtomicBoolean(false) } // Thread-safe atomic re-entrancy guard avoiding unnecessary recompositions
-    val previewOcrService = remember { OcrService() } // Dedicated OcrService instance for live camera preview script detection
+    val previewOcrService = remember(context) { OcrService.getInstance(context) } // Shared app-scoped OcrService singleton for live preview script detection
 
     val resolutionSelector = remember { // Build modern non-deprecated 4:3 ResolutionSelector shared across all 3 CameraX use cases
         ResolutionSelector.Builder() // Initialize ResolutionSelector builder
@@ -1314,11 +1318,9 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
 
                             override fun onError(exception: ImageCaptureException) { // Handle rare hardware capture failures gracefully
                                 exception.printStackTrace() // Log capture exception details
-                                val fallbackBitmap = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888) // Provide safe fallback bitmap
-                                val capturedCorners = latestDetectedCorners.get() // Read latest atomic corners
-                                ContextCompat.getMainExecutor(context).execute { // Deliver fallback on main executor
-                                    onImageCaptured(fallbackBitmap, capturedCorners) // Prevent capture state from hanging
-                                } // End of main-thread error fallback delivery
+                                ContextCompat.getMainExecutor(context).execute { // Notify on main executor — never inject a blank 1280x720 page into the user's document
+                                    Toast.makeText(context, "Capture failed. Please try again.", Toast.LENGTH_SHORT).show() // Tell the user so they can retake the shot
+                                } // End of main-thread error notification
                             } // End of onError callback
                         } // End of OnImageCapturedCallback anonymous object
                     ) // End of imageCapture.takePicture call

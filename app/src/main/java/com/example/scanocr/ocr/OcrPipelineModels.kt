@@ -80,19 +80,33 @@ data class OcrLineCandidate( // Immutable line record for VLM escalation plannin
 ) // Close OcrLineCandidate
 
 /**
- * Per-page diagnostic trace recording how ML Kit and Stage 2 on-device Vision contributed to the page.
+ * Per-page diagnostic trace recording how the ML Kit OCR Architecture (multi-pass variants,
+ * bilingual fusion, 2x crop re-OCR, deskew) and optional Stage 2 Vision contributed to the page.
  */
 data class OcrPipelineTrace( // Structured telemetry for debugging and CER benchmarking
-    val mlKitLineCount: Int = 0, // Number of lines originally detected by ML Kit
+    val mlKitLineCount: Int = 0, // Number of lines originally detected by primary OCR engine
     val vlmRegionsAttempted: Int = 0, // Low-confidence strip crops sent to on-device Vision VLM
     val vlmRegionsAccepted: Int = 0, // Strip crops where Vision VLM output passed validation
-    val meanConfidence: Float = 1.0f // Final mean line confidence across page
+    val meanConfidence: Float = 1.0f, // Final mean line confidence across page
+    val deskewDegreesApplied: Float = 0f, // Line.angle / Leptonica / projection deskew angle applied
+    val mlKitVariantsRun: Int = 1, // Total full-page recognition passes executed (1..5)
+    val mlKitLinesUpgradedByVoting: Int = 0, // Lines improved via multi-variant voting
+    val mlKitLinesUpgradedByCropReOcr: Int = 0, // Low-confidence lines improved via 2x crop re-OCR
+    val mlKitBilingualLinesFused: Int = 0, // ASCII/Latin lines upgraded via Latin fusion on Indic pages
+    val tesseractCropsAttempted: Int = 0, // Targeted crops/cells sent to Tesseract 5 LSTM
+    val tesseractLinesUpgraded: Int = 0 // Lines/tokens/cells upgraded or extracted by Tesseract 5 LSTM
 ) // Close OcrPipelineTrace
 
 /**
  * Canonical provenance labels attached to each recognized OCR line.
  */
 object OcrEngineSource { // Engine attribution constants
-    const val ML_KIT = "ML_KIT" // Google ML Kit on-device recognizer (Latin & Devanagari)
-    const val VLM_VISION = "VLM_VISION" // On-device <2 GB LiteRT-LM multimodal Vision-Language Model
+    const val ML_KIT = "ML_KIT" // Google ML Kit on-device recognizer (Pass 1 Latin & Devanagari)
+    const val ML_KIT_MULTI_PASS = "ML_KIT_MULTI_PASS" // Google ML Kit on OpenCV-conditioned variant (blue-ink/Sauvola/rule-removed)
+    const val ML_KIT_CROP = "ML_KIT_CROP" // Google ML Kit 2x upscaled & line-deskewed low-confidence crop re-OCR
+    const val ML_KIT_BILINGUAL = "ML_KIT_BILINGUAL" // Google ML Kit Latin-script fusion inside an Indic-dominant page
+    const val TESSERACT_VERIFY = "TESSERACT_VERIFY" // Option 4: Tesseract 5 LSTM targeted verification/crop upgrade
+    const val TESSERACT_FULL_PAGE = "TESSERACT_FULL_PAGE" // Option 1: Pure Tesseract 5 + Leptonica + DocLayout-YOLO page OCR
+    const val TESSERACT_TABLE_CELL = "TESSERACT_TABLE_CELL" // Option 2: Layout-first per-table-cell Tesseract 5 OCR
+    const val VLM_VISION = "VLM_VISION" // Optional on-device <2 GB LiteRT-LM multimodal Vision-Language Model
 } // Close OcrEngineSource

@@ -2,15 +2,18 @@ package com.example.scanocr // Define root package for core ScanOCR document gen
 
 import android.content.Context // Import Android Context for storage access, AI manager, and MediaScanner indexing
 import android.graphics.Bitmap // Import Bitmap for encoding scanned page images into JPEG byte streams
+import android.graphics.BitmapFactory // On-demand disk-backed bitmap decoding for streamed 100+ page PDFs
 import android.media.MediaScannerConnection // Import MediaScannerConnection to index newly saved or deleted documents in Android MediaStore
 import android.os.Environment // Import Environment to locate the device's public Documents directory
-import com.example.scanocr.ai.AiModelManager // Import AiModelManager to check on-device AI engine mode and readiness
-import com.example.scanocr.ai.ProcessingEngine // Import ProcessingEngine enum distinguishing AI mode from ML Kit mode
+import com.example.scanocr.ai.AiModelManager // Import AiModelManager to obtain shared Phase 3 DocLayout-YOLO ONNX engine
 import com.example.scanocr.data.OcrBlockData // Import OcrBlockData representing spatial paragraph bounding boxes and typography
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData holding page bitmaps, OCR blocks, and detected language metadata
 import com.example.scanocr.data.TextAlignmentType // Import TextAlignmentType enum for left, center, right, and justified alignment
+import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass ML Kit + AI + DocLayout-YOLO coordinator
+import com.itextpdf.io.font.PdfEncodings // Identity-H Unicode encoding for Devanagari searchable PDF text layer
 import com.itextpdf.io.font.constants.StandardFonts // Import StandardFonts for embedding the invisible searchable PDF text layer
 import com.itextpdf.io.image.ImageDataFactory // Import ImageDataFactory to wrap compressed JPEG byte arrays for iText PDF embedding
+import com.itextpdf.kernel.font.PdfFont // PDF font handle for Latin & Devanagari invisible text selection
 import com.itextpdf.kernel.font.PdfFontFactory // Import PdfFontFactory to instantiate PDF fonts for the invisible OCR text layer
 import com.itextpdf.kernel.geom.PageSize // Import PageSize to configure A4 and US Legal PDF page dimensions
 import com.itextpdf.kernel.pdf.PdfDocument // Import PdfDocument representing the low-level iText PDF document structure and info metadata
@@ -24,18 +27,10 @@ import kotlinx.coroutines.Dispatchers // Import Dispatchers to offload heavy OCR
 import kotlinx.coroutines.async // Import async to execute PDF and DOCX file generation concurrently
 import kotlinx.coroutines.coroutineScope // Import coroutineScope to coordinate structured parallel PDF and DOCX export tasks
 import kotlinx.coroutines.withContext // Import withContext to switch suspend functions safely onto Dispatchers.IO
-import org.apache.poi.util.Units // Import Apache POI Units utility to convert inches into English Metric Units (EMUs)
-import org.apache.poi.xwpf.usermodel.BreakType // Import BreakType to insert explicit page breaks in multi-page Word documents
-import org.apache.poi.xwpf.usermodel.ParagraphAlignment // Import ParagraphAlignment to align Word paragraphs to left, center, right, or both
-import org.apache.poi.xwpf.usermodel.XWPFDocument // Import XWPFDocument to build and write structured .docx Word documents
-import org.apache.poi.xwpf.usermodel.XWPFParagraph // Import XWPFParagraph to configure paragraph spacing, indentation, and text runs
-import org.apache.poi.xwpf.usermodel.XWPFTable // Import XWPFTable to build borderless two-column layout tables in Word documents
 import java.io.BufferedOutputStream // Import BufferedOutputStream to batch disk writes into 64 KB chunks for fast file output
-import java.io.ByteArrayInputStream // Import ByteArrayInputStream to feed pre-compressed JPEG bytes into Apache POI picture runs
 import java.io.ByteArrayOutputStream // Import ByteArrayOutputStream to hold compressed JPEG bytes in pre-sized memory buffers
 import java.io.File // Import File for filesystem path manipulation, canonical containment checks, and file deletion
 import java.io.FileOutputStream // Import FileOutputStream to open writable file handles for target PDF and DOCX files
-import java.math.BigInteger // Import BigInteger to set OpenXML page size and margin dimensions in twips
 import java.text.Normalizer // Import Normalizer to apply canonical Unicode NFC normalization for Indic script matras
 import java.text.SimpleDateFormat // Import SimpleDateFormat to format timestamps for default filenames and gallery display dates
 import java.util.Date // Import Date to wrap epoch millisecond timestamps for date formatting
@@ -190,12 +185,9 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
         ) : PageLayoutItem() // Inherit from PageLayoutItem sealed class
     } // End PageLayoutItem sealed class
 
-    private var ocrInitialized = false // Track whether the lazy OcrService has been instantiated to avoid unnecessary init on close()
-
-    private val ocrService by lazy { // Lazily create OcrService only when pages require OCR processing before export
-        ocrInitialized = true // Record that OcrService was initialized so close() releases its native recognizers
-        OcrService(context.applicationContext) // Instantiate on-device Google ML Kit OcrService
-    } // End lazy ocrService delegate
+    private val ocrCoordinator by lazy { // Unified OCR + layout coordinator sharing app-scoped OcrService singleton
+        DocumentOcrCoordinator(context.applicationContext)
+    } // End lazy ocrCoordinator delegate
 
     /**
      * Get the dedicated ScanOCR directory inside the phone's public Documents folder.
@@ -253,37 +245,43 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
      * current edited, filtered bitmap before saving. This guarantees that OCR leverages
      * the image enhancements (Magic Color, B&W, clarity filters) applied during review.
      */
-    suspend fun ensureOcrProcessed( // Populate missing OCR text, blocks, and language labels across all scanned pages
+    suspend fun ensureOcrProcessed( // Populate missing OCR text, blocks, layout IR, and language labels across all scanned pages
         pages: List<ScannedPageData>, // List of scanned pages whose filtered bitmaps should be OCR-processed if needed
         onProgress: ((Int, Int) -> Unit)? = null // Optional callback receiving (currentPageOneBased, totalPages) progress updates
     ): Unit = withContext(Dispatchers.IO) { // Run OCR and optional AI refinement off the main thread on Dispatchers.IO
-        val aiManager = AiModelManager.getInstance(context) // Obtain singleton AiModelManager to inspect current processing engine state
-        val isAiMode = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady // Check whether user selected the on-device AI engine mode and it is ready
-        val activeModelDisplayName = aiManager.selectedModelType.value.displayName // Snapshot active AI model label once
-
+        var rollingContext = "" // Upgrade #6: Cross-page sliding context
         for ((index, page) in pages.withIndex()) { // Iterate over every page along with its zero-based page index
-            val bmp = page.bitmap ?: continue // Skip pages that do not carry a valid rendered bitmap
             if (!page.ocrBlocks.isNullOrEmpty() && !page.ocrText.isNullOrBlank()) { // Check if page already has valid OCR blocks and text
+                rollingContext = DocumentOcrCoordinator.computeTrailingContext(
+                    OcrResult(page.ocrText, page.ocrBlocks.orEmpty()),
+                    page.precomputedLayout
+                ).ifBlank { rollingContext }
                 continue // Skip redundant OCR pass when current bitmap has already been recognized
             } // End existing OCR check
+            val tempDiskBmp = if (page.bitmap == null && !page.imagePath.isNullOrBlank()) {
+                try { BitmapFactory.decodeFile(page.imagePath) } catch (_: Throwable) { null }
+            } else null
+            val bmp = page.bitmap ?: tempDiskBmp ?: continue // Skip pages with neither in-memory nor disk-cached bitmap
 
             onProgress?.invoke(index + 1, pages.size) // Report 1-based page OCR progress to optional UI listener
             try { // Guard individual page OCR so a failure on one page does not abort the entire document
-                // Two-Stage Hybrid Pipeline (Industry-Standard Solution):
-                // Stage 1: Google ML Kit (Devanagari + Latin) high-accuracy text recognition
-                // Stage 2: IndicDocLayout 133 MB layout segmentation & reading order
-                val (rawMlResult, lang) = ocrService.recognizeTextDetailedAuto(bmp) // Run Google ML Kit OCR on page
-                val finalResult = if (isAiMode) { // Check if AI mode is active for Stage 2 layout structuring
-                    aiManager.inferenceService?.processTwoStageHybridOcr(bmp, rawMlResult, lang, index + 1) ?: rawMlResult // Execute Two-Stage Hybrid Pipeline
-                } else { // Standalone ML Kit mode
-                    rawMlResult // Retain raw ML Kit output
-                } // End isAiMode branch
+                val (finalResult, lang, layoutModel) = ocrCoordinator.recognizeInPlace(
+                    bitmap = bmp,
+                    pageWidthPt = page.pageWidthPt,
+                    pageNumber = index + 1,
+                    previousPageContext = rollingContext
+                )
                 page.ocrText = finalResult.fullText?.let { text: String -> Normalizer.normalize(text, Normalizer.Form.NFC) } // Normalize NFC text
                 page.ocrBlocks = finalResult.blocks // Store spatial layout blocks
+                page.precomputedLayout = layoutModel // Cache single-pass layout IR for instant DOCX export
                 page.detectedLanguage = lang.displayName // Clean script language name without AI badges
+                val nextCtx = DocumentOcrCoordinator.computeTrailingContext(finalResult, layoutModel)
+                if (nextCtx.isNotBlank()) rollingContext = nextCtx
             } catch (e: Exception) { // Catch any unexpected exception during page OCR recognition
                 e.printStackTrace() // Print stack trace and continue processing remaining pages
-            } // End per-page OCR try-catch
+            } finally {
+                if (tempDiskBmp != null && !tempDiskBmp.isRecycled) tempDiskBmp.recycle()
+            } // End per-page OCR try-catch-finally
         } // End loop over scanned pages
     } // End ensureOcrProcessed method
 
@@ -307,8 +305,16 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
 
         val precompressedJpegs = mutableMapOf<Int, ByteArray>() // Map page index to pre-encoded JPEG bytes so each bitmap is compressed only ONCE
         for ((index, page) in pages.withIndex()) { // Iterate through all pages prior to launching concurrent writers
-            val bmp = page.bitmap ?: continue // Skip any page lacking an in-memory bitmap
-            precompressedJpegs[index] = compressBitmapToJpeg(bmp) // Encode page bitmap once into a pre-sized 256 KB JPEG buffer
+            val bmp = page.bitmap
+            if (bmp != null) {
+                precompressedJpegs[index] = compressBitmapToJpeg(bmp) // Encode page bitmap once into a pre-sized 256 KB JPEG buffer
+            } else {
+                // Disk-streamed pages (> 12-page PDFs) are already stored as JPEG on disk: reuse the bytes verbatim (no decode + re-encode, shared by PDF & DOCX)
+                val path = page.imagePath
+                if (!path.isNullOrBlank()) {
+                    try { File(path).takeIf { it.isFile }?.readBytes()?.let { precompressedJpegs[index] = it } } catch (_: Throwable) { }
+                }
+            }
         } // End single-pass JPEG pre-compression loop
 
         val (pdfSuccess, docxSuccess) = coroutineScope { // Create coroutineScope to run PDF and DOCX generation concurrently
@@ -477,131 +483,92 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
         pageSize: PageSize, // Target PDF page geometry used for aspect-preserving fit and centering
         precompressedJpeg: ByteArray? = null // Optional pre-compressed JPEG bytes avoiding duplicate bitmap compression
     ) { // Return Unit after populating current PDF page
-        val bitmap = pageData.bitmap ?: return // Exit immediately if page has no bitmap to render
-        val jpegBytes = precompressedJpeg ?: compressBitmapToJpeg(bitmap) // Reuse pre-encoded JPEG bytes if supplied or encode into 256 KB buffer
-        val imageData = ImageDataFactory.create(jpegBytes) // Parse JPEG header and image payload into iText ImageData
-        val pdfImage = Image(imageData) // Wrap ImageData in a positionable iText layout Image element
+        val tempDiskBitmap = if (pageData.bitmap == null && !pageData.imagePath.isNullOrBlank()) {
+            try { BitmapFactory.decodeFile(pageData.imagePath) } catch (_: Throwable) { null }
+        } else null
+        val bitmap = pageData.bitmap ?: tempDiskBitmap ?: return // Support disk-streamed pages seamlessly!
+        try {
+            val jpegBytes = precompressedJpeg ?: compressBitmapToJpeg(bitmap) // Reuse pre-encoded JPEG bytes if supplied or encode into 256 KB buffer
+            val imageData = ImageDataFactory.create(jpegBytes) // Parse JPEG header and image payload into iText ImageData
+            val pdfImage = Image(imageData) // Wrap ImageData in a positionable iText layout Image element
 
-        val pageWidth = pageSize.width // Read PDF page width in typographic points
-        val pageHeight = pageSize.height // Read PDF page height in typographic points
-        pdfImage.scaleToFit(pageWidth, pageHeight) // Scale image uniformly to fit within page bounds while preserving aspect ratio
+            val pageWidth = pageSize.width // Read PDF page width in typographic points
+            val pageHeight = pageSize.height // Read PDF page height in typographic points
+            pdfImage.scaleToFit(pageWidth, pageHeight) // Scale image uniformly to fit within page bounds while preserving aspect ratio
 
-        val scaledWidth = pdfImage.imageScaledWidth // Retrieve resulting scaled image width in points
-        val scaledHeight = pdfImage.imageScaledHeight // Retrieve resulting scaled image height in points
-        val xOffset = (pageWidth - scaledWidth) / 2f // Compute horizontal margin offset to center image on the page
-        val yOffset = (pageHeight - scaledHeight) / 2f // Compute vertical margin offset to center image on the page
-        pdfImage.setFixedPosition(xOffset, yOffset) // Pin image at exact centered coordinates on the current page
+            val scaledWidth = pdfImage.imageScaledWidth // Retrieve resulting scaled image width in points
+            val scaledHeight = pdfImage.imageScaledHeight // Retrieve resulting scaled image height in points
+            val xOffset = (pageWidth - scaledWidth) / 2f // Compute horizontal margin offset to center image on the page
+            val yOffset = (pageHeight - scaledHeight) / 2f // Compute vertical margin offset to center image on the page
+            pdfImage.setFixedPosition(xOffset, yOffset) // Pin image at exact centered coordinates on the current page
 
-        document.add(pdfImage) // Commit visual scanned image onto the PDF page
+            document.add(pdfImage) // Commit visual scanned image onto the PDF page
 
-        val blocks = pageData.ocrBlocks // Read spatial OCR blocks for embedding searchable sandwich PDF text
-        if (!blocks.isNullOrEmpty()) { // Only create PDF text canvas when OCR blocks are present
-            try { // Guard invisible text layer drawing so visual PDF always succeeds even if font encoding fails
-                val pdfPage = document.pdfDocument.lastPage // Obtain reference to the current low-level PdfPage just populated
-                val canvas = PdfCanvas(pdfPage) // Open direct PdfCanvas on the page for coordinate-accurate invisible text placement
-                val font = PdfFontFactory.createFont(StandardFonts.HELVETICA) // Create lightweight built-in Helvetica font once per page
-                val bmpW = bitmap.width.toFloat().coerceAtLeast(1f) // Convert source bitmap pixel width to float (guarded against division by zero)
-                val bmpH = bitmap.height.toFloat().coerceAtLeast(1f) // Convert source bitmap pixel height to float (guarded against division by zero)
+            val blocks = pageData.ocrBlocks // Read spatial OCR blocks for embedding searchable sandwich PDF text
+            if (!blocks.isNullOrEmpty()) { // Only create PDF text canvas when OCR blocks are present
+                try { // Guard invisible text layer drawing so visual PDF always succeeds even if font encoding fails
+                    val pdfPage = document.pdfDocument.lastPage // Obtain reference to the current low-level PdfPage just populated
+                    val canvas = PdfCanvas(pdfPage) // Open direct PdfCanvas on the page for coordinate-accurate invisible text placement
+                    val font = PdfFontFactory.createFont(StandardFonts.HELVETICA) // Create lightweight built-in Helvetica font once per page
+                    val unicodeFont: PdfFont? = try {
+                        val systemFont = listOf(
+                            "/system/fonts/NotoSansDevanagari-Regular.ttf",
+                            "/system/fonts/NotoSerifDevanagari-Regular.ttf",
+                            "/system/fonts/Roboto-Regular.ttf"
+                        ).firstOrNull { File(it).exists() }
+                        if (systemFont != null) {
+                            PdfFontFactory.createFont(systemFont, PdfEncodings.IDENTITY_H, PdfFontFactory.EmbeddingStrategy.PREFER_EMBEDDED)
+                        } else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val bmpW = bitmap.width.toFloat().coerceAtLeast(1f) // Convert source bitmap pixel width to float (guarded against division by zero)
+                    val bmpH = bitmap.height.toFloat().coerceAtLeast(1f) // Convert source bitmap pixel height to float (guarded against division by zero)
 
-                for (block in blocks) { // Iterate through each spatial paragraph block on the page
-                    for (line in block.lines) { // Iterate through each recognized text line inside the block
-                        val lineText = line.text.trim() // Trim surrounding whitespace from the recognized line text
-                        if (lineText.isBlank()) continue // Skip blank OCR lines that carry no searchable characters
+                    for (block in blocks) { // Iterate through each spatial paragraph block on the page
+                        for (line in block.lines) { // Iterate through each recognized text line inside the block
+                            val lineText = line.text.trim() // Trim surrounding whitespace from the recognized line text
+                            if (lineText.isBlank()) continue // Skip blank OCR lines that carry no searchable characters
 
-                        val box = line.boundingBox // Read pixel bounding rectangle of the current OCR line
-                        val (pdfX, pdfY, fontSize) = if (box != null) { // Map pixel bounding box into bottom-left-origin PDF page coordinates
-                            val lineLeft = box.left / bmpW // Compute normalized left X ratio (0.0 to 1.0) across bitmap width
-                            val lineBottom = box.bottom / bmpH // Compute normalized bottom Y ratio (0.0 to 1.0) down bitmap height
-                            val lineHeight = (box.bottom - box.top) / bmpH // Compute normalized line height ratio relative to bitmap height
-                            val x = xOffset + lineLeft * scaledWidth // Project normalized left X onto centered PDF image coordinates
-                            val y = yOffset + (1f - lineBottom) * scaledHeight // Invert Y axis from top-left bitmap space to bottom-left PDF space
-                            val size = (lineHeight * scaledHeight * 0.85f).coerceIn(6f, 32f) // Scale font size proportionally to line height within [6pt, 32pt]
-                            Triple(x, y, size) // Bundle calculated PDF X, PDF Y, and font point size
-                        } else { // Fall back to block-level relative percentages when line bounding box is absent
-                            val x = xOffset + block.relativeLeftPercent * scaledWidth // Estimate PDF X position from block relative left percentage
-                            val y = yOffset + (1f - block.relativeTopPercent) * scaledHeight // Estimate PDF Y position from inverted block relative top percentage
-                            Triple(x, y, 10f) // Bundle fallback coordinates with default 10pt font size
-                        } // End coordinate projection
+                            val box = line.boundingBox // Read pixel bounding rectangle of the current OCR line
+                            val (pdfX, pdfY, fontSize) = if (box != null) { // Map pixel bounding box into bottom-left-origin PDF page coordinates
+                                val lineLeft = box.left / bmpW // Compute normalized left X ratio (0.0 to 1.0) across bitmap width
+                                val lineBottom = box.bottom / bmpH // Compute normalized bottom Y ratio (0.0 to 1.0) down bitmap height
+                                val lineHeight = (box.bottom - box.top) / bmpH // Compute normalized line height ratio relative to bitmap height
+                                val x = xOffset + lineLeft * scaledWidth // Project normalized left X onto centered PDF image coordinates
+                                val y = yOffset + (1f - lineBottom) * scaledHeight // Invert Y axis from top-left bitmap space to bottom-left PDF space
+                                val size = (lineHeight * scaledHeight * 0.85f).coerceIn(6f, 32f) // Scale font size proportionally to line height within [6pt, 32pt]
+                                Triple(x, y, size) // Bundle calculated PDF X, PDF Y, and font point size
+                            } else { // Fall back to block-level relative percentages when line bounding box is absent
+                                val x = xOffset + block.relativeLeftPercent * scaledWidth // Estimate PDF X position from block relative left percentage
+                                val y = yOffset + (1f - block.relativeTopPercent) * scaledHeight // Estimate PDF Y position from inverted block relative top percentage
+                                Triple(x, y, 10f) // Bundle fallback coordinates with default 10pt font size
+                            } // End coordinate projection
 
-                        val safeText = lineText.replace(CONTROL_CHARS_REGEX, " ") // Strip control characters using pre-compiled regex without inner-loop compilation
-                        if (safeText.isNotBlank()) { // Proceed only when printable characters remain after control-char stripping
-                            try { // Guard individual line glyph drawing against WinAnsi encoding limitations on non-Latin glyphs
-                                canvas.beginText() // Enter PDF text object drawing state (BT operator)
-                                canvas.setFontAndSize(font, fontSize) // Set Helvetica font and calculated point size (Tf operator)
-                                canvas.setTextRenderingMode(3) // Set PDF text rendering mode 3 (invisible searchable/selectable text)
-                                canvas.moveText(pdfX.toDouble(), pdfY.toDouble()) // Position text matrix at projected baseline coordinates (Td operator)
-                                canvas.showText(safeText) // Emit invisible searchable text string into PDF content stream (Tj operator)
-                                canvas.endText() // Exit PDF text object state cleanly (ET operator)
-                            } catch (_: Exception) { // Ignore glyph-level encoding exceptions while continuing remaining lines
-                            } // End per-line canvas text try-catch
-                        } // End non-blank safeText check
-                    } // End inner loop over OCR lines
-                } // End outer loop over OCR blocks
-            } catch (e: Exception) { // Catch any page-level canvas or font creation error
-                e.printStackTrace() // Log stack trace without failing the visual PDF export
-            } // End invisible OCR layer try-catch
-        } // End non-empty ocrBlocks check
+                            val safeText = lineText.replace(CONTROL_CHARS_REGEX, " ") // Strip control characters using pre-compiled regex without inner-loop compilation
+                            if (safeText.isNotBlank()) { // Proceed only when printable characters remain after control-char stripping
+                                val useUnicodeFont = unicodeFont != null && safeText.any { it.code > 0x00FF }
+                                val activeFont = if (useUnicodeFont) unicodeFont else font
+                                try { // Guard individual line glyph drawing against WinAnsi encoding limitations on non-Latin glyphs
+                                    canvas.beginText() // Enter PDF text object drawing state (BT operator)
+                                    canvas.setFontAndSize(activeFont, fontSize) // Set Latin or Devanagari Identity-H font and calculated point size
+                                    canvas.setTextRenderingMode(3) // Set PDF text rendering mode 3 (invisible searchable/selectable text)
+                                    canvas.moveText(pdfX.toDouble(), pdfY.toDouble()) // Position text matrix at projected baseline coordinates (Td operator)
+                                    canvas.showText(safeText) // Emit invisible searchable text string into PDF content stream (Tj operator)
+                                    canvas.endText() // Exit PDF text object state cleanly (ET operator)
+                                } catch (_: Exception) { // Ignore glyph-level encoding exceptions while continuing remaining lines
+                                } // End per-line canvas text try-catch
+                            } // End non-blank safeText check
+                        } // End inner loop over OCR lines
+                    } // End outer loop over OCR blocks
+                } catch (e: Exception) { // Catch any page-level canvas or font creation error
+                    e.printStackTrace() // Log stack trace without failing the visual PDF export
+                } // End invisible OCR layer try-catch
+            } // End non-empty ocrBlocks check
+        } finally {
+            if (tempDiskBitmap != null && !tempDiskBitmap.isRecycled) tempDiskBitmap.recycle()
+        }
     } // End addScannedPageToPdf helper
-
-    /**
-     * Remove all visible outer and inner cell borders from a Word layout table.
-     */
-    private fun removeTableBorders(table: XWPFTable) { // Strip borders from a two-column XWPFTable so columns appear seamlessly aligned
-        try { // Attempt modern Apache POI single-call border removal first
-            table.removeBorders() // Remove all table borders cleanly
-        } catch (_: Exception) { // Fall back to explicit side-by-side border clearing on older POI implementations
-            try { // Guard explicit border setters against POI schema differences
-                table.setTopBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear top outer table border
-                table.setBottomBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear bottom outer table border
-                table.setLeftBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear left outer table border
-                table.setRightBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear right outer table border
-                table.setInsideHBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear internal horizontal row borders
-                table.setInsideVBorder(XWPFTable.XWPFBorderType.NONE, 0, 0, null) // Clear internal vertical column divider border
-            } catch (_: Exception) { // Safely ignore any remaining POI XML bean exceptions
-            } // End fallback border clearing try-catch
-        } // End primary removeBorders try-catch
-    } // End removeTableBorders helper
-
-    /**
-     * Render a structured OcrBlockData into an Apache POI XWPFParagraph preserving alignment,
-     * left indentation, line breaks, heading emphasis, and Indian script font families.
-     */
-    private fun renderBlockToParagraph( // Populate a Word paragraph with styled runs matching the scanned OCR block
-        paragraph: XWPFParagraph, // Target POI paragraph in either main document body or a table cell
-        block: OcrBlockData, // Spatial OCR block holding lines, alignment, heading flag, and font size
-        spacingBeforeTwips: Int = 100 // Vertical spacing before paragraph measured in twips (1/20th of a point)
-    ) { // Return Unit after configuring paragraph formatting and text runs
-        paragraph.spacingBefore = spacingBeforeTwips // Apply proportional top spacing based on vertical pixel gap on the scan
-        paragraph.spacingAfter = 60 // Apply subtle 3pt bottom spacing after paragraph
-        paragraph.alignment = when (block.alignment) { // Map detected OCR block alignment to Word ParagraphAlignment
-            TextAlignmentType.CENTER -> ParagraphAlignment.CENTER // Center-align titles and centered blocks
-            TextAlignmentType.RIGHT -> ParagraphAlignment.RIGHT // Right-align dates, signatures, and right-justified blocks
-            TextAlignmentType.JUSTIFY -> ParagraphAlignment.BOTH // Justify full-width prose blocks across both margins
-            TextAlignmentType.LEFT -> ParagraphAlignment.LEFT // Left-align standard body paragraphs
-        } // End paragraph alignment mapping
-
-        if (block.alignment == TextAlignmentType.LEFT && block.relativeLeftPercent > 0.12f) { // Apply left indentation when left-aligned block starts noticeably right of margin
-            val indentTwips = ((block.relativeLeftPercent - 0.06f) * 8500).toInt().coerceIn(0, 2400) // Convert relative horizontal offset to bounded twips
-            paragraph.indentationLeft = indentTwips // Set left paragraph indentation in Word
-        } // End left indentation check
-
-        val lines = block.lines // Retrieve ordered lines belonging to this OCR block
-        for ((lIndex, line) in lines.withIndex()) { // Create a styled text run for each recognized line
-            val run = paragraph.createRun() // Append a new XWPFRun inside the Word paragraph
-            val normalized = Normalizer.normalize(line.text, Normalizer.Form.NFC) // Normalize Indic Unicode characters to canonical NFC composition
-            run.setText(normalized) // Set normalized line text on the Word run
-            com.example.scanocr.conversion.OoxmlStyleHelper.applyRunTypography(
-                run = run,
-                text = normalized,
-                fontSizePt = block.fontSizePt.coerceIn(8, 24).toDouble(),
-                isBold = block.isHeading,
-                colorHex = if (block.isHeading) "0D47A1" else null
-            ) // Apply real OOXML complex-script Devanagari & Latin typography (w:cs, w:szCs, w:lang)
-            if (lIndex < lines.size - 1) { // Insert a line break after every line except the final line in the block
-                run.addBreak() // Preserve original intra-paragraph line wrapping inside the block
-            } // End intra-block line break check
-        } // End loop over block lines
-    } // End renderBlockToParagraph helper
 
     /**
      * Segment OCR blocks on a page into top-to-bottom single blocks and two-column rows.
@@ -616,23 +583,22 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
 
     /**
      * Generate highly accurate DOCX file matching the scanned image layout:
-     * - Preserves appropriate line breaks, paragraphing, alignments, and vertical spacing.
-     * - Accounts for multi-column layouts using borderless alignment tables.
-     * - Reconstructs document structure using spatial OCR bounding box metadata.
-     * - Renders Hindi / Devanagari with Nirmala UI / Mangal and English with Calibri / Arial.
-     * - Embeds the visual scanned image alongside editable structured text.
+     * - Reuses single-pass precomputed layout IR (Phase 3 DocLayout-YOLO ONNX / OpenCV 4-signal).
+     * - Preserves line breaks, paragraphing, alignments, vertical spacing, tables, maps & stamps.
+     * - Renders Hindi / Devanagari with Nirmala UI and English with Calibri.
      */
     @JvmOverloads // Expose both 3-argument and 4-argument JVM overloads for full backward compatibility
-    fun generateDocxToFile( // Build and write a multi-page structured Word .docx file using IndicDocLayout and Apache POI
+    fun generateDocxToFile( // Build and write a multi-page structured Word .docx file using DocLayout-YOLO + Apache POI
         pages: List<ScannedPageData>, // Ordered list of scanned pages to serialize into the DOCX
         targetFile: File, // Destination .docx File on disk
         format: DocumentFormat, // Selected paper format (A4 or USLEGAL)
-        precompressedJpegs: Map<Int, ByteArray>? = null // Optional pre-compressed JPEG bytes per page index to skip re-encoding
+        @Suppress("UNUSED_PARAMETER")
+        precompressedJpegs: Map<Int, ByteArray>? = null // Retained for backward-compatible method signature
     ): Boolean { // Return true when DOCX is generated and flushed successfully, false on error
         return try { // Guard DOCX reconstruction against unexpected exceptions
-            val layoutEngine = AiModelManager.getInstance(context).getIndicDocLayoutEngine() // Acquire IndicDocLayout engine instance
-            val blockOcrEngine = AiModelManager.getInstance(context).getIndicBlockOcrEngine() // Acquire IndicBlockOCR engine instance
-            val reconstructor = com.example.scanocr.conversion.PdfLayoutReconstructor(context, layoutEngine, blockOcrEngine) // Initialize two-stage hybrid layout reconstructor
+            // Acquire shared cached DocLayout-YOLO ONNX engine (active in BOTH ML Kit & AI modes; never close!)
+            val layoutEngine = AiModelManager.getInstance(context).getIndicDocLayoutEngine()
+            val reconstructor = com.example.scanocr.conversion.PdfLayoutReconstructor(context, layoutEngine)
             reconstructor.reconstructToDocx(pages, targetFile, format) // Reconstruct format-accurate DOCX
         } catch (e: Exception) { // Catch any unexpected error during DOCX reconstruction
             e.printStackTrace() // Log exception stack trace
@@ -694,15 +660,8 @@ class PdfGenerationService(private val context: Context) { // Construct PdfGener
     } // End deleteSavedDocument method
 
     /**
-     * Release lazily initialized OCR resources when this service is no longer needed.
+     * Retained for API compatibility; shared app-scoped OcrService & DocLayout-YOLO engines persist across exports.
      */
-    fun close() { // Cleanly dispose native ML Kit OCR clients only if ocrService was actually initialized
-        if (ocrInitialized) { // Avoid triggering lazy OcrService instantiation during shutdown if unused
-            try { // Guard recognizer disposal against unexpected runtime exceptions
-                ocrService.close() // Close underlying ML Kit Latin and Devanagari text recognizers
-            } catch (e: Exception) { // Catch any exception raised while closing recognizers
-                e.printStackTrace() // Log close exception safely
-            } // End try-catch around ocrService.close()
-        } // End ocrInitialized check
+    fun close() { // Safe no-op: shared app-scoped engines are managed centrally
     } // End close method
 } // End PdfGenerationService class

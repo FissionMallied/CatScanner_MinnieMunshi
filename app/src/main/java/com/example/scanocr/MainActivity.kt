@@ -15,6 +15,7 @@ import androidx.lifecycle.lifecycleScope // Import lifecycleScope to run corouti
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData model representing each captured page
 import com.example.scanocr.ui.ScanScreen // Import ScanScreen root coordinator composable
 import com.example.scanocr.ui.theme.ScanOCRTheme // Import ScanOCRTheme Dark Brown & Glass Material3 theme
+import kotlinx.coroutines.Dispatchers // Import Dispatchers to run cache housekeeping off the main thread
 import kotlinx.coroutines.launch // Import launch builder for asynchronous PDF/DOCX export coroutines
 import org.opencv.android.OpenCVLoader // Import OpenCVLoader to initialize native C++ computer vision libraries
 
@@ -46,6 +47,8 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
         })[CameraViewModel::class.java] // Retrieve lifecycle-retained CameraViewModel instance
 
         pdfGenerationService = PdfGenerationService(safeAppContext) // Initialize PDF & DOCX generation service with applicationContext
+
+        lifecycleScope.launch(Dispatchers.IO) { pruneStaleCacheFiles(safeAppContext.cacheDir) } // Reclaim disk from orphaned page JPEGs / import copies of earlier sessions
 
         setContent { // Mount Jetpack Compose UI hierarchy into the Activity window
             ScanOCRTheme { // Apply custom Dark Brown, Caramel Gold, and Frosted Glass Material3 theme
@@ -169,4 +172,21 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
         } // Close initialization check
         super.onDestroy() // Execute ComponentActivity superclass teardown
     } // Close onDestroy lifecycle method
+
+    /**
+     * Deletes temporary page JPEGs / import copies older than 24 h that earlier sessions left in
+     * `cacheDir` (`scanned_page_*`, `pdf_p_*`, `imported_img_*`, `docx_text_page_*`, `import_*`,
+     * `trans_*`). Newer files are kept so an in-flight background OCR / translation job is never disturbed.
+     */
+    private fun pruneStaleCacheFiles(cacheDir: java.io.File) {
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        val prefixes = listOf("scanned_page_", "pdf_p_", "imported_img_", "docx_text_page_", "import_", "trans_")
+        try {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() < cutoff && prefixes.any { f.name.startsWith(it) }) {
+                    f.delete()
+                }
+            }
+        } catch (_: Throwable) { /* best-effort housekeeping only */ }
+    } // Close pruneStaleCacheFiles
 } // Close MainActivity class

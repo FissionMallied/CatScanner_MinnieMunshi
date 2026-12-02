@@ -128,18 +128,23 @@ class DevanagariHybridOcrUnitTest {
             OcrLineCandidate("फदह करियाद", 0.48f, BoxBounds(120, 280, 720, 325), OcrEngineSource.ML_KIT),
             OcrLineCandidate("विणण मी", 0.41f, BoxBounds(120, 340, 680, 385), OcrEngineSource.ML_KIT),
             OcrLineCandidate("अपर Tजला TETकTरT", 0.87f, BoxBounds(120, 700, 650, 745), OcrEngineSource.ML_KIT),
+            OcrLineCandidate("अपर जिला धिकारी", 0.72f, BoxBounds(120, 1100, 650, 1145), OcrEngineSource.ML_KIT),
             OcrLineCandidate("?", 0.25f, BoxBounds(1500, 100, 1572, 175), OcrEngineSource.ML_KIT)
         )
 
         val strips = CropEscalationPlanner.planStrips(lines, pageWidth = 1866, pageHeight = 2800)
-        assertEquals("Should produce 2 strips (3-line handwriting cluster + 1 corrupt printed line)", 2, strips.size)
+        assertEquals("Should produce 3 strips (handwriting cluster + corrupt print + moderate Devanagari line)", 3, strips.size)
         assertEquals(listOf(1, 2, 3), strips[0].lineIndices)
         assertTrue(strips[0].isLikelyHandwriting)
         assertNull("Very noisy ML Kit handwriting draft should be omitted so VLM trusts pixels", strips[0].draftHint)
 
         assertEquals(listOf(4), strips[1].lineIndices)
         assertFalse(strips[1].isLikelyHandwriting)
-        assertNotNull("Moderate-confidence degraded print strip keeps draft hint", strips[1].draftHint)
+        assertNull("Corrupt Latin-contaminated Devanagari draft should be omitted so VLM trusts pixels", strips[1].draftHint)
+
+        assertEquals(listOf(5), strips[2].lineIndices)
+        assertFalse(strips[2].isLikelyHandwriting)
+        assertNotNull("Legible moderate-confidence Devanagari print strip keeps draft hint", strips[2].draftHint)
     }
 
     @Test

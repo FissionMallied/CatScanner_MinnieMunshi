@@ -212,24 +212,118 @@ class QuadSmoother( // Stateful smoother for per-frame corner detections
 } // End QuadSmoother
 
 /**
- * Converts ML Kit line geometry into DOCX point sizes that stay proportional to the original page.
+ * Printable content frame derived from the 5th-percentile left and 95th-percentile right edges of
+ * OCR lines across a page, isolating real text margins from uneven photo/scan borders.
  */
-object TypographyEstimator { // Stateless font size estimation helpers
+data class PrintableFrame( // Calibrated text-frame geometry in page pixel space
+    val contentLeft: Float, // 5th-percentile left text boundary
+    val contentRight: Float, // 95th-percentile right text boundary
+    val frameCenter: Float, // True horizontal midpoint of printable text column
+    val frameWidth: Float // Usable horizontal text span in pixels
+) // Close PrintableFrame
+
+/**
+ * Converts ML Kit line geometry into DOCX point sizes that stay proportional to the original page,
+ * immune to axis-aligned bounding-box bloat on slightly tilted scans and calibrated to real PDF
+ * page dimensions (A4, Legal/Foolscap, or Landscape).
+ */
+object TypographyEstimator { // Stateless font size estimation & printable-frame helpers
 
     /**
-     * Estimates the body font size from the median OCR line height. The page image is assumed to span the
-     * A4 width (595 pt), so one pixel equals 595 / pageWidthPx points. Devanagari glyph boxes include the
-     * shirorekha and lower matras, so their box height is divided by a larger em factor.
+     * Computes tilt-immune perpendicular glyph height in pixels from ML Kit's 4 oriented
+     * [cornerPoints] (top-left, top-right, bottom-right, bottom-left).
+     * Even a 3-degree tilt inflates an axis-aligned 1800px line Rect by +94px; Euclidean edge
+     * length between corners measures the true font height regardless of scan skew.
      */
-    fun estimateBodyPt(medianLineHeightPx: Float, pageWidthPx: Int, devanagariShare: Float): Float { // Return calibrated body size in points
+    fun orientedHeightFromCorners( // Pure-math perpendicular height from 4 corner coordinates
+        x0: Int, y0: Int,
+        x1: Int, y1: Int,
+        x2: Int, y2: Int,
+        x3: Int, y3: Int
+    ): Float {
+        val leftEdge = kotlin.math.hypot((x3 - x0).toDouble(), (y3 - y0).toDouble()).toFloat()
+        val rightEdge = kotlin.math.hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
+        return (leftEdge + rightEdge) * 0.5f
+    } // End orientedHeightFromCorners
+
+    /**
+     * Computes tilt-immune perpendicular glyph height from ML Kit's `line.cornerPoints` array,
+     * falling back to median word-element height or raw bounding-box height if corners are absent.
+     */
+    fun orientedLineHeightPx( // Extract tilt-immune line height from Android Points or element heights
+        cornerPoints: Array<android.graphics.Point>?,
+        elementHeights: List<Int> = emptyList(),
+        fallbackBoxHeight: Int = 0
+    ): Float {
+        if (cornerPoints != null && cornerPoints.size == 4) {
+            val h = orientedHeightFromCorners(
+                cornerPoints[0].x, cornerPoints[0].y,
+                cornerPoints[1].x, cornerPoints[1].y,
+                cornerPoints[2].x, cornerPoints[2].y,
+                cornerPoints[3].x, cornerPoints[3].y
+            )
+            if (h > 4f) return h
+        }
+        if (elementHeights.isNotEmpty()) {
+            val sorted = elementHeights.filter { it > 3 }.sorted()
+            if (sorted.isNotEmpty()) return sorted[sorted.size / 2].toFloat()
+        }
+        return fallbackBoxHeight.coerceAtLeast(1).toFloat()
+    } // End orientedLineHeightPx
+
+    /**
+     * Computes the page's real printable text frame using robust 5th/95th percentiles of line
+     * bounds so centered titles and right-aligned dates classify accurately even when a scan has
+     * asymmetric left/right photo margins.
+     */
+    fun computePrintableFrame( // Calibrate printable horizontal frame from line bounds
+        lineLefts: List<Int>,
+        lineRights: List<Int>,
+        pageWidthPx: Int
+    ): PrintableFrame {
+        val safeW = pageWidthPx.coerceAtLeast(1).toFloat()
+        if (lineLefts.size < 3 || lineRights.size < 3) {
+            val left = safeW * 0.08f
+            val right = safeW * 0.92f
+            return PrintableFrame(left, right, safeW * 0.5f, (right - left).coerceAtLeast(1f))
+        }
+        val sortedL = lineLefts.sorted()
+        val sortedR = lineRights.sorted()
+        val p05Idx = ((sortedL.size - 1) * 0.05f).toInt().coerceIn(0, sortedL.lastIndex)
+        val p95Idx = ((sortedR.size - 1) * 0.95f).toInt().coerceIn(0, sortedR.lastIndex)
+        val rawLeft = sortedL[p05Idx].toFloat().coerceIn(0f, safeW * 0.45f)
+        val rawRight = sortedR[p95Idx].toFloat().coerceIn(safeW * 0.55f, safeW)
+        val frameW = (rawRight - rawLeft).coerceAtLeast(safeW * 0.30f)
+        return PrintableFrame(
+            contentLeft = rawLeft,
+            contentRight = rawLeft + frameW,
+            frameCenter = rawLeft + frameW * 0.5f,
+            frameWidth = frameW
+        )
+    } // End computePrintableFrame
+
+    /**
+     * Estimates the body font size from the median tilt-immune OCR glyph height.
+     * Uses the actual physical [pageWidthPt] (defaulting to 595pt A4 Portrait; e.g., 612pt Legal or
+     * 842pt A4 Landscape when supplied). Devanagari glyph boxes include the shirorekha and lower
+     * matras, so their box height is divided by a larger em factor.
+     */
+    fun estimateBodyPt(
+        medianLineHeightPx: Float,
+        pageWidthPx: Int,
+        devanagariShare: Float,
+        pageWidthPt: Float = 595f
+    ): Float { // Return calibrated body size in points
         if (medianLineHeightPx <= 0f || pageWidthPx <= 0) return 11f // Default when geometry is unavailable
-        val ptPerPx = 595f / pageWidthPx.toFloat() // Points represented by one pixel
+        val effectivePagePt = pageWidthPt.coerceIn(280f, 1400f)
+        val ptPerPx = effectivePagePt / pageWidthPx.toFloat() // Points represented by one pixel
         val emFactor = if (devanagariShare > 0.3f) 1.3f else 1.0f // Glyph box height divided by em size
-        return (medianLineHeightPx * ptPerPx / emFactor).coerceIn(9f, 13f) // Keep body text in a sane printable range
+        val maxBodyPt = if (effectivePagePt > 650f) 16f else 13f // Preserve A4/Legal 9..13pt range; allow wider landscape scaling
+        return (medianLineHeightPx * ptPerPx / emFactor).coerceIn(9f, maxBodyPt) // Keep body text in a sane printable range
     } // End estimateBodyPt
 
     /**
-     * Scales a block's font size relative to the page body size using its mean line height.
+     * Scales a block's font size relative to the page body size using its mean tilt-immune line height.
      */
     fun blockPt(bodyPt: Float, blockAvgHeightPx: Float, medianLineHeightPx: Float): Int { // Return whole-point block font size
         if (medianLineHeightPx <= 0f || blockAvgHeightPx <= 0f) return bodyPt.toInt().coerceIn(8, 28) // Fall back to body size

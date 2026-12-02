@@ -15,12 +15,11 @@ import android.provider.OpenableColumns // Import OpenableColumns to query origi
 import android.text.Layout // Import Layout for paragraph alignment configuration inside StaticLayout
 import android.text.StaticLayout // Import StaticLayout for multi-line wrapped Unicode text rendering onto document bitmaps
 import android.text.TextPaint // Import TextPaint for anti-aliased typographic styling of rendered document pages
-import com.example.scanocr.ai.AiModelManager // Import AiModelManager to access on-device AI inference engine
-import com.example.scanocr.ai.ProcessingEngine // Import ProcessingEngine enum for AI vs ML Kit engine checks
 import com.example.scanocr.data.OcrBlockData // Import OcrBlockData representing spatial paragraph structure and font metadata
 import com.example.scanocr.data.OcrLineData // Import OcrLineData representing individual recognized or extracted text lines
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData representing an imported or scanned document page
 import com.example.scanocr.data.TextAlignmentType // Import TextAlignmentType enum for paragraph horizontal alignment
+import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass ML Kit + AI + DocLayout-YOLO coordinator
 import kotlinx.coroutines.Dispatchers // Import Dispatchers to execute heavy file I/O, bitmap decoding, and OCR on IO threads
 import kotlinx.coroutines.withContext // Import withContext to switch suspend execution safely onto Dispatchers.IO
 import org.apache.poi.xwpf.usermodel.XWPFDocument // Import XWPFDocument to parse embedded pictures, paragraphs, and tables from .docx files
@@ -45,14 +44,12 @@ class DocumentImportService(private val context: Context) { // Construct Documen
         private const val IO_BUFFER_SIZE = 65536 // Use 64 KB buffer size for BufferedInputStream and BufferedOutputStream operations
         private const val CACHE_JPEG_QUALITY = 95 // Compress cached page bitmaps as 95%-quality JPEGs (25x faster than PNG DEFLATE)
         private const val MAX_IMPORT_IMAGE_DIMENSION = 2560 // Cap decoded image dimension at 2560px to prevent OutOfMemoryError
+        const val STREAMING_PAGE_THRESHOLD = 12 // Disk-backed streaming for large PDFs (>12 pages) keeps RAM flat!
     } // End companion object
 
-    private var ocrInitialized = false // Track whether lazy OcrService has been instantiated so close() avoids unnecessary allocation
-
-    private val ocrService by lazy { // Lazily create OcrService only when an import workflow actually runs OCR
-        ocrInitialized = true // Flag OcrService as initialized so close() releases native ML Kit recognizers
-        OcrService(context.applicationContext) // Instantiate on-device Google ML Kit OcrService
-    } // End lazy ocrService delegate
+    private val ocrCoordinator by lazy { // Lazily create unified OCR & single-pass layout coordinator sharing app-scoped OcrService
+        DocumentOcrCoordinator(context.applicationContext)
+    } // End lazy ocrCoordinator delegate
 
     /**
      * Copies a content Uri into a cache file for direct file access using 64 KB buffered streams.
@@ -114,34 +111,30 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                         bitmap // Reuse decoded bitmap reference safely
                     } // End defensive originalBitmap copy
 
-                    val (ocrResult, detectedLang) = try { // Run concurrent Devanagari + Latin OCR with auto language identification
-                        ocrService.recognizeTextDetailedAuto(bitmap) // Extract spatial OCR blocks and detected script language
-                    } catch (_: Exception) { // Fall back to empty OCR result if ML Kit throws on this image
-                        Pair(OcrResult(null, emptyList()), DetectedLanguage.UNKNOWN) // Provide safe empty OCR fallback pair
-                    } // End OCR recognition try-catch
+                    val (finalOcrResult, detectedLang, layoutModel) = try {
+                        ocrCoordinator.recognizeInPlace(
+                            bitmap = bitmap,
+                            pageNumber = startingPageNumber + pages.size
+                        )
+                    } catch (_: Exception) {
+                        Triple(OcrResult(null, emptyList()), DetectedLanguage.UNKNOWN, null)
+                    }
 
-                    val aiManager = AiModelManager.getInstance(context) // Fetch singleton AiModelManager
-                    val useAiMode = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady // Check if AI model is active and ready
-                    val finalOcrResult = if (useAiMode) { // Execute Two-Stage Hybrid Pipeline in AI mode
-                        aiManager.inferenceService?.processTwoStageHybridOcr(bitmap, ocrResult, detectedLang, startingPageNumber + pages.size) ?: ocrResult // Run Two-Stage Hybrid Pipeline
-                    } else { // Standard ML Kit mode
-                        ocrResult // Retain raw ML Kit output
-                    } // End final OCR resolution
+                    val langTag = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null
 
-                    val langTag = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Clean detected language name without AI badges
-
-                    pages.add( // Append constructed ScannedPageData to imported page list
-                        ScannedPageData( // Build page data record for review and PDF/DOCX export
-                            bitmap = bitmap, // Store active upright page bitmap
-                            originalBitmap = rawBitmap, // Store unfiltered reference bitmap
-                            imagePath = savedPath, // Store cached .jpg file path on disk
-                            pageNumber = startingPageNumber + pages.size, // Assign sequential 1-based page number
-                            ocrText = finalOcrResult.fullText, // Store extracted format-accurate full text string
-                            ocrBlocks = finalOcrResult.blocks, // Store spatial paragraph and line bounding boxes
-                            appliedFilter = ImageProcessor.EnhancementFilter.COLOR, // Mark imported photos with natural COLOR filter
-                            detectedLanguage = langTag // Populate detected language badge
-                        ) // End ScannedPageData construction
-                    ) // End pages.add call
+                    pages.add(
+                        ScannedPageData(
+                            bitmap = bitmap,
+                            originalBitmap = rawBitmap,
+                            imagePath = savedPath,
+                            pageNumber = startingPageNumber + pages.size,
+                            ocrText = finalOcrResult.fullText,
+                            ocrBlocks = finalOcrResult.blocks,
+                            appliedFilter = ImageProcessor.EnhancementFilter.COLOR,
+                            detectedLanguage = langTag,
+                            precomputedLayout = layoutModel
+                        )
+                    )
                 } // End non-null bitmap check
             } catch (e: Exception) { // Catch unexpected URI permission or I/O errors
                 e.printStackTrace() // Log error stack trace and continue importing remaining images
@@ -226,15 +219,22 @@ class DocumentImportService(private val context: Context) { // Construct Documen
         val pages = mutableListOf<ScannedPageData>() // Collect ScannedPageData objects for all rendered PDF pages
         var pfd: ParcelFileDescriptor? = null // Hold ParcelFileDescriptor reference for guaranteed cleanup in finally
         var renderer: PdfRenderer? = null // Hold PdfRenderer reference for guaranteed cleanup in finally
+        var graphicsSession: com.example.scanocr.conversion.PdfNativeGraphicsExtractor.PdfGraphicsSession? = null
         try { // Guard PDF descriptor opening and page iteration against corrupt PDF exceptions
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) // Open local PDF file in read-only descriptor mode
             renderer = PdfRenderer(pfd) // Initialize Android native PdfRenderer over the file descriptor
             val total = renderer.pageCount // Query total number of pages in the PDF document
+            val useDiskStreaming = total > STREAMING_PAGE_THRESHOLD // Upgrade #8: Free per-page Bitmaps on 13+ page PDFs!
+            graphicsSession = com.example.scanocr.conversion.PdfNativeGraphicsExtractor.openSession(file)
+            var rollingPageContext = "" // Upgrade #6: Forward-ordered sliding context from Page i -> Page i+1
 
             for (i in 0 until total) { // Iterate sequentially across all PDF pages from 0 to total - 1
                 onProgress?.invoke(i + 1, total) // Notify UI observer of 1-based page import progress
                 val page = renderer.openPage(i) // Open PDF page at index i in native PdfRenderer
-                val bitmap = try { // Ensure PdfRenderer.Page is always closed even if bitmap creation or rendering throws
+                val pageMeta = graphicsSession?.extractPageMetadata(i + 1)
+                val pageWidthPt = pageMeta?.pageWidthPt ?: page.width.toFloat().coerceAtLeast(280f)
+                val pageHeightPt = pageMeta?.pageHeightPt ?: page.height.toFloat().coerceAtLeast(280f)
+                val rawRenderedBitmap = try { // Ensure PdfRenderer.Page is always closed even if bitmap creation or rendering throws
                     val (width, height) = com.example.scanocr.ocr.PdfRenderSizer.computeOcrRenderSize(page.width, page.height) // Compute ~300 DPI OCR-grade dimensions (prevents tiny 576x864 renders on phone-scanned PDFs)
                     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888) // Allocate ARGB_8888 bitmap for the rendered page
                     val canvas = Canvas(bmp) // Attach Canvas to pre-fill opaque white paper background
@@ -245,40 +245,65 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                     page.close() // Release native PdfRenderer.Page handle
                 } // End try-finally around single PDF page render
 
-                val savedPath = saveBitmapToCache(bitmap, "pdf_p_${i + 1}") // Save rendered page bitmap to cacheDir as fast 95%-quality JPEG
-                val rawBitmap = try { // Duplicate original bitmap buffer for non-destructive filter switching during review
-                    bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap // Copy ARGB_8888 bitmap or reuse rendered bitmap if null
-                } catch (_: Exception) { // Gracefully handle low-memory condition during secondary copy
-                    bitmap // Fall back to rendered bitmap reference
-                } // End rawBitmap copy try-catch
+                // Unified single-pass ML Kit OCR Architecture + deskewed native figures + DocLayout-YOLO/OpenCV layout IR + cross-page context
+                val coordRes = ocrCoordinator.recognizePageAligned(
+                    rawBitmap = rawRenderedBitmap,
+                    pageWidthPt = pageWidthPt,
+                    pdfPageMeta = pageMeta,
+                    pageNumber = startingPageNumber + i,
+                    previousPageContext = rollingPageContext
+                )
+                val bitmap = coordRes.alignedBitmap
+                if (bitmap !== rawRenderedBitmap && !rawRenderedBitmap.isRecycled) {
+                    rawRenderedBitmap.recycle()
+                }
+                if (coordRes.trailingContext.isNotBlank()) {
+                    rollingPageContext = coordRes.trailingContext
+                }
+                val finalOcrResult = coordRes.ocrResult
+                val detectedLang = coordRes.detectedLanguage
+                val nativeFigs = coordRes.nativeFigureRects.ifEmpty { null }
 
-                val (ocrResult, detectedLang) = ocrService.recognizeTextDetailedAuto(bitmap) // Run dual-script OCR and language identification on rendered page
-                val aiManager = AiModelManager.getInstance(context) // Fetch singleton AiModelManager
-                val isAiActive = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady // Check if AI model is active and ready
-                val finalOcrResult = if (isAiActive) { // Run Two-Stage Hybrid Pipeline in AI mode
-                    aiManager.inferenceService?.processTwoStageHybridOcr(bitmap, ocrResult, detectedLang, startingPageNumber + i) ?: ocrResult // Execute Two-Stage Hybrid Pipeline
-                } else { // Standard ML Kit mode
-                    ocrResult // Retain raw ML Kit output
-                } // End format-accurate PDF processing
+                val savedPath = saveBitmapToCache(bitmap, "pdf_p_${i + 1}") // Persist aligned page bitmap to cacheDir as fast 95%-quality JPEG
+                val keptDisplayBmp: Bitmap?
+                val keptOriginalBmp: Bitmap?
+                if (useDiskStreaming && !savedPath.isNullOrBlank()) {
+                    // Disk-backed streaming: recycle full-page bitmap immediately; UI & DOCX/PDF writers decode imagePath on demand!
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    keptDisplayBmp = null
+                    keptOriginalBmp = null
+                } else {
+                    keptDisplayBmp = bitmap
+                    keptOriginalBmp = try {
+                        bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+                    } catch (_: Exception) {
+                        bitmap
+                    }
+                }
 
                 val langBadge = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Clean detected language name without AI badges
 
                 pages.add( // Append populated ScannedPageData for this PDF page
                     ScannedPageData( // Construct page model with rendered visuals and extracted spatial OCR blocks
-                        bitmap = bitmap, // Store rendered 2x page bitmap
-                        originalBitmap = rawBitmap, // Store baseline unfiltered copy
-                        imagePath = savedPath, // Store cached .jpg file path
+                        bitmap = keptDisplayBmp, // In-memory bitmap (<=12 pages) or null when disk-streamed (>12 pages)
+                        originalBitmap = keptOriginalBmp, // Baseline unfiltered copy (<=12 pages) or null when disk-streamed
+                        imagePath = savedPath, // Cached .jpg file path on disk used for lazy UI & figure decode
                         pageNumber = startingPageNumber + i, // Assign 1-based sequential page number
                         ocrText = finalOcrResult.fullText, // Store recognized format-accurate page text
                         ocrBlocks = finalOcrResult.blocks, // Store spatial paragraph and line layout metadata
                         appliedFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Default imported PDF pages to MAGIC_COLOR label
-                        detectedLanguage = langBadge // Attach detected language badge
+                        detectedLanguage = langBadge, // Attach detected language badge
+                        pageWidthPt = pageWidthPt, // Preserve physical PDF page width in points
+                        pageHeightPt = pageHeightPt, // Preserve physical PDF page height in points
+                        embeddedFigureRects = nativeFigs, // Attach deskewed native PDF image/vector figure bounds
+                        precomputedLayout = coordRes.layoutModel // Reuse single-pass layout IR on Word export!
                     ) // End ScannedPageData construction
                 ) // End pages.add call
             } // End loop over PDF pages
         } catch (e: Exception) { // Catch any IOException, SecurityException, or malformed PDF exception
             e.printStackTrace() // Log error stack trace safely
-        } finally { // Guarantee native PdfRenderer and OS file descriptor are always closed
+        } finally { // Guarantee native PdfRenderer, iText graphics session, and OS file descriptor are always closed
+            try { graphicsSession?.close() } catch (_: Throwable) {}
             try { // Close PdfRenderer independently first
                 renderer?.close() // Release native PdfRenderer memory
             } catch (e: Exception) { // Catch any close exception
@@ -321,14 +346,10 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                                 } catch (_: Exception) { // Handle low-memory condition gracefully
                                     bmp // Reuse decoded bitmap reference
                                 } // End safe bitmap copy
-                                val (ocrResult, detectedLang) = ocrService.recognizeTextDetailedAuto(bmp) // Run dual-script Google ML Kit OCR preserving native paragraph layout
-                                val aiManager = AiModelManager.getInstance(context)
-                                val useAiMode = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady
-                                val finalDocxImgOcr = if (useAiMode) {
-                                    aiManager.inferenceService?.processTwoStageHybridOcr(bmp, ocrResult, detectedLang, startingPageNumber + pages.size) ?: ocrResult
-                                } else {
-                                    ocrResult
-                                }
+                                val (finalDocxImgOcr, detectedLang, layoutModel) = ocrCoordinator.recognizeInPlace(
+                                    bitmap = bmp,
+                                    pageNumber = startingPageNumber + pages.size
+                                )
                                 pages.add( // Append extracted image page to results
                                     ScannedPageData( // Construct ScannedPageData for embedded DOCX image
                                         bitmap = bmp, // Store decoded picture bitmap
@@ -338,7 +359,8 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                                         ocrText = finalDocxImgOcr.fullText, // Store recognized picture OCR text
                                         ocrBlocks = finalDocxImgOcr.blocks, // Store recognized spatial OCR blocks
                                         appliedFilter = ImageProcessor.EnhancementFilter.MAGIC_COLOR, // Default embedded scan filter badge to MAGIC_COLOR
-                                        detectedLanguage = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null // Store detected language name
+                                        detectedLanguage = if (detectedLang != DetectedLanguage.UNKNOWN) detectedLang.displayName else null, // Store detected language name
+                                        precomputedLayout = layoutModel // Preserve single-pass layout IR
                                     ) // End ScannedPageData construction
                                 ) // End pages.add call
                             } // End non-null decoded bitmap check
@@ -491,15 +513,8 @@ class DocumentImportService(private val context: Context) { // Construct Documen
     } // End saveBitmapToCache helper
 
     /**
-     * Releases lazily initialized OCR recognizer resources only if OcrService was used.
+     * Retained for API compatibility; shared app-scoped OcrService singleton persists across screens.
      */
-    fun close() { // Dispose native ML Kit text recognizers without forcing lazy initialization if unused
-        if (ocrInitialized) { // Check that lazy ocrService was actually instantiated during this session
-            try { // Guard recognizer cleanup against unexpected runtime exceptions
-                ocrService.close() // Close underlying ML Kit Latin and Devanagari recognizers
-            } catch (e: Exception) { // Catch any exception thrown during recognizer disposal
-                e.printStackTrace() // Log stack trace safely
-            } // End try-catch block
-        } // End ocrInitialized check
+    fun close() { // Safe no-op since DocumentOcrCoordinator uses shared app-scoped OcrService singleton
     } // End close method
 } // End DocumentImportService class

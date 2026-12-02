@@ -5,9 +5,8 @@ import android.graphics.Bitmap // Import Android Bitmap for camera capture and p
 import android.graphics.PointF // Import PointF for normalized 4-corner document quadrilateral coordinates
 import androidx.lifecycle.ViewModel // Import Jetpack ViewModel to survive screen rotation and configuration changes
 import androidx.lifecycle.viewModelScope // Import viewModelScope coroutine scope bound to ViewModel lifecycle
-import com.example.scanocr.ai.AiModelManager // Import AiModelManager to coordinate on-device AI OCR refinement
-import com.example.scanocr.ai.ProcessingEngine // Import ProcessingEngine enum distinguishing AI vs ML_KIT modes
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData holding per-page bitmaps, filters, and OCR blocks
+import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass ML Kit + AI + DocLayout-YOLO coordinator
 import kotlinx.coroutines.Dispatchers // Import Dispatchers for offloading CPU vision and IO disk tasks off Main thread
 import kotlinx.coroutines.flow.MutableStateFlow // Import MutableStateFlow for reactive state emission
 import kotlinx.coroutines.flow.StateFlow // Import StateFlow for read-only public state observation
@@ -38,7 +37,8 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     val ocrMode: StateFlow<OcrMode> = _ocrMode.asStateFlow() // Public read-only StateFlow of active OCR mode
 
     private val imageProcessor = ImageProcessor() // Instantiate native OpenCV-backed image enhancement and perspective engine
-    private val ocrService = OcrService(appContext) // Instantiate on-device Google ML Kit OCR service
+    private val ocrService = OcrService.getInstance(appContext) // Shared app-scoped on-device Google ML Kit OCR singleton
+    private val ocrCoordinator = DocumentOcrCoordinator(appContext) // Unified single-pass OCR & layout IR coordinator
 
     companion object { // Hold static constants and default fallback crop bounds
         const val CAMERA_ID = "camera" // Identifier tag used for camera pipeline tracing
@@ -164,40 +164,41 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     } // Close processImage method
 
     /**
-     * Executes the Two-Stage Hybrid Pipeline on the final edited/filtered pages at save time:
-     * - Stage 1 (Text & Block Recognition): Google ML Kit (Devanagari + Latin) extracts high-accuracy characters and lines.
-     * - Stage 2 (Layout Segmentation & Structure): IndicDocLayout (133 MB ONNX model) segments 37 structural classes, reading order, and table boundaries.
+     * Executes unified single-pass OCR + Phase 3 DocLayout-YOLO ONNX / OpenCV layout IR across all
+     * final edited/filtered pages at save time via [DocumentOcrCoordinator].
      * Translation is handled exclusively by Google ML Kit.
      */
-    suspend fun performOcrOnEditedPages( // Run clarity-enhanced OCR across a batch of edited pages
+    suspend fun performOcrOnEditedPages( // Run clarity-enhanced OCR + single-pass layout across a batch of edited pages
         pages: List<ScannedPageData>, // Ordered list of user-edited scanned pages
         onProgress: ((Int, Int) -> Unit)? = null // Optional callback receiving (currentPage1Based, totalPages)
     ) = withContext(Dispatchers.IO) { // Run multi-page OCR batch off the UI thread
-        val aiManager = AiModelManager.getInstance(appContext) // Fetch singleton AI Model Manager
-        val useAiMode = aiManager.engineMode.value == ProcessingEngine.AI && aiManager.isModelReady // Check O(1) AI readiness once
-        val activeModelDisplayName = aiManager.selectedModelType.value.displayName // Snapshot active AI model label once
-
+        var rollingContext = "" // Upgrade #6: Cross-page sliding context
         for ((index, page) in pages.withIndex()) { // Process each page sequentially in document order
-            val targetBmp = page.bitmap ?: continue // Skip page safely if its Bitmap reference is null
+            val tempDiskBmp = if (page.bitmap == null && !page.imagePath.isNullOrBlank()) { // Disk-streamed pages (> 12-page PDFs) keep only imagePath
+                try { android.graphics.BitmapFactory.decodeFile(page.imagePath) } catch (_: Throwable) { null }
+            } else null
+            val targetBmp = page.bitmap ?: tempDiskBmp ?: continue // Skip page safely if neither an in-memory nor disk bitmap exists
             onProgress?.invoke(index + 1, pages.size) // Report 1-based page progress to caller
             try { // Isolate per-page OCR exceptions so one bad page never aborts the whole document
-                // Two-Stage Hybrid Pipeline (Industry-Standard Solution):
-                // Stage 1: Google ML Kit (Devanagari + Latin) high-accuracy text recognition
-                // Stage 2: IndicDocLayout 133 MB layout segmentation & reading order
-                val (mlKitResult, lang) = ocrService.recognizeTextDetailedAuto(targetBmp) // Stage 1 multi-script OCR recognition
-                val finalResult = if (useAiMode) { // Check if AI mode is active for Stage 2 layout structuring
-                    aiManager.inferenceService?.processTwoStageHybridOcr(targetBmp, mlKitResult, lang, index + 1) ?: mlKitResult // Execute Two-Stage Hybrid Pipeline
-                } else { // Standalone ML Kit mode
-                    mlKitResult // Use raw ML Kit output
-                } // End useAiMode check
+                val (finalResult, lang, layoutModel) = ocrCoordinator.recognizeInPlace(
+                    bitmap = targetBmp,
+                    pageWidthPt = page.pageWidthPt,
+                    pageNumber = index + 1,
+                    previousPageContext = rollingContext
+                )
                 page.ocrText = finalResult.fullText // Assign clean normalized OCR text
                 page.ocrBlocks = finalResult.blocks // Assign spatial layout blocks
+                page.precomputedLayout = layoutModel // Cache single-pass layout IR for instant DOCX export
                 page.detectedLanguage = lang.displayName // Clean detected language name without AI badges
+                val nextCtx = DocumentOcrCoordinator.computeTrailingContext(finalResult, layoutModel)
+                if (nextCtx.isNotBlank()) rollingContext = nextCtx
                 if (lang != DetectedLanguage.UNKNOWN) { // Check if script was identified
                     _detectedLanguage.value = lang // Publish detected language to StateFlow
                 } // End language update
             } catch (e: Exception) { // Catch per-page recognition failure safely
                 e.printStackTrace() // Log per-page error and continue with remaining pages
+            } finally {
+                if (tempDiskBmp != null && !tempDiskBmp.isRecycled) tempDiskBmp.recycle() // Release temporary disk-decoded page bitmap
             } // End per-page try-catch
         } // Close pages loop
     } // Close performOcrOnEditedPages suspend function
@@ -222,10 +223,10 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     } // Close saveToStorage helper
 
     /**
-     * Releases native ML Kit recognizer handles when the ViewModel is permanently destroyed.
+     * Releases lifecycle references when the ViewModel is permanently destroyed.
      */
     override fun onCleared() { // Execute lifecycle cleanup when Activity finishes permanently
         super.onCleared() // Invoke ViewModel superclass cleanup
-        ocrService.close() // Close Latin, Devanagari, and LanguageDetector native clients
+        ocrService.close() // Safe no-op on app-scoped shared singleton
     } // Close onCleared method
 } // Close CameraViewModel class

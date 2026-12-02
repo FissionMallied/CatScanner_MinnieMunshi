@@ -556,22 +556,17 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
         assertTrue(intern1b.preferCpuVisionBackend)
     } // Close testCompactVlmFormatsAndAliases test
 
-    @Test // Mark test verifying IndicBlockOcrEngine ligature refinement and lifecycle
-    fun testIndicBlockOcrEngineTranscriptionAndLigatures() { // Verify Devanagari NFC ligature synthesis and engine cleanup
-        val engine = com.example.scanocr.conversion.IndicBlockOcrEngine(null) // Instantiate engine in fallback mode
-        assertFalse(engine.isModelReady) // Confirm heuristic mode when file is null
-
+    @Test // Mark test verifying IndicOrthographicCorrector ligature refinement
+    fun testIndicOrthographicRefinementAndLigatures() { // Verify Devanagari NFC ligature synthesis and whitespace cleanup
         val rawDevanagari = "भारत  सरकार   राजपत्र" // Raw spaced text
-        val refined = engine.refineIndicText(rawDevanagari) // Apply ligature refinement
+        val refined = com.example.scanocr.conversion.IndicOrthographicCorrector.correctText(rawDevanagari) // Apply ligature & NFC refinement
         assertTrue(refined.contains("भारत")) // Verify Hindi root word preserved
         assertTrue(refined.contains("सरकार")) // Verify Hindi root word preserved
-
-        engine.close() // Close engine cleanly
-        assertFalse(engine.isModelReady) // Confirm closed state
-    } // Close testIndicBlockOcrEngineTranscriptionAndLigatures test
+        assertFalse(refined.contains("  ")) // Verify collapsed whitespace
+    } // Close testIndicOrthographicRefinementAndLigatures test
 
     @Test // Mark test verifying Two-Stage Hybrid Pipeline coordination
-    fun testTwoStageHybridPipelineCoordination() { // Verify IndicDocLayout bounding box ordering paired with IndicBlockOCR
+    fun testTwoStageHybridPipelineCoordination() { // Verify DocLayout-YOLO/IndicDocLayout reading order paired with orthographic refinement
         val titleBox = com.example.scanocr.conversion.LayoutBoundingBox( // Create title layout box
             left = 100, top = 50, right = 900, bottom = 120, // Title bounding coordinates
             category = com.example.scanocr.conversion.LayoutCategory.TITLE, // Title category
@@ -589,13 +584,11 @@ class ExampleUnitTest { // Define host unit test suite for ScanOCR core logic
         assertEquals(com.example.scanocr.conversion.LayoutCategory.TITLE, orderedBoxes[0].category) // Title ordered first
         assertEquals(com.example.scanocr.conversion.LayoutCategory.PARAGRAPH, orderedBoxes[1].category) // Paragraph ordered second
 
-        val blockEngine = com.example.scanocr.conversion.IndicBlockOcrEngine(null) // Instantiate block transcription engine
         val sampleText = "अखिल भारतीय आयुर्विज्ञान संस्थान" // Sample Devanagari text
-        val refinedSample = blockEngine.refineIndicText(sampleText) // Refine Devanagari text
+        val refinedSample = com.example.scanocr.conversion.IndicOrthographicCorrector.correctText(sampleText) // Refine Devanagari text
         assertEquals(sampleText, refinedSample) // Verify fidelity
 
         layoutEngine.close() // Close layout engine
-        blockEngine.close() // Close block engine
     } // Close testTwoStageHybridPipelineCoordination test
 
     @Test // Mark test verifying prompt echo rejection and output sanitization

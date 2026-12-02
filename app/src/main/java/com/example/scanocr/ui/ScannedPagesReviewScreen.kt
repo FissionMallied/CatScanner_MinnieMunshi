@@ -8,6 +8,14 @@ import androidx.compose.foundation.BorderStroke // Draw glass and caramel border
 import androidx.compose.foundation.Canvas // Render 120Hz interactive quadrilateral crop overlay and handles
 import androidx.compose.foundation.Image // Display memoized page preview and raw crop ImageBitmaps
 import androidx.compose.foundation.background // Fill dark brown screen backgrounds
+import androidx.compose.foundation.border // Outline page strip chips with glass borders
+import androidx.compose.foundation.lazy.LazyRow // Horizontally virtualized quick-jump page strip
+import androidx.compose.foundation.lazy.itemsIndexed // Bind page chips by index
+import androidx.compose.foundation.lazy.rememberLazyListState // Persist page strip scroll offset
+import androidx.compose.ui.semantics.Role // Mark page chips as buttons for accessibility
+import androidx.compose.ui.semantics.contentDescription // Provide TalkBack labels for glyph-only controls
+import androidx.compose.ui.semantics.role // Expose semantic role
+import androidx.compose.ui.semantics.semantics // Attach semantics to custom clickable boxes
 import androidx.compose.foundation.clickable // Enable tap interactions on format selector cards
 import androidx.compose.foundation.horizontalScroll // Allow horizontal scrolling across Adobe Scan style filter chips
 import androidx.compose.foundation.layout.* // Provide Column, Row, Box, Spacer, weight, padding, and size modifiers
@@ -58,6 +66,20 @@ private data class RotatedPageAssets( // Bundle off-thread 90-degree rotated bit
 ) // End of RotatedPageAssets data class
 
 /**
+ * Resolves the best unenhanced base bitmap of a page for non-destructive editing.
+ * Disk-streamed pages (PDF imports with more than 12 pages) carry `bitmap == null` and only an
+ * `imagePath`, so this decodes the cached JPEG on `Dispatchers.IO` instead of silently disabling edits.
+ */
+private suspend fun resolvePageBaseBitmap(page: ScannedPageData): Bitmap? {
+    page.originalBitmap?.let { return it } // Prefer clean unenhanced cropped base
+    page.bitmap?.let { return it } // Otherwise use the in-memory display bitmap
+    val path = page.imagePath?.takeIf { it.isNotBlank() } ?: return null // Disk-streamed page: decode cached JPEG
+    return withContext(Dispatchers.IO) {
+        try { android.graphics.BitmapFactory.decodeFile(path) } catch (_: Throwable) { null }
+    }
+}
+
+/**
  * ScannedPagesReviewScreen provides an Adobe Scan style review interface
  * with rich Dark Brown and Glass Accent finish.
  *
@@ -91,8 +113,31 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
 
     val validIndex = if (pages.value.isEmpty()) 0 else currentPageIndex.coerceIn(0, pages.value.size - 1) // Clamp page index within valid range
     val currentPage = pages.value.getOrNull(validIndex) // Retrieve active ScannedPageData or null when empty
-    val displayBitmap = remember(currentPage?.bitmap) { // Memoize Compose ImageBitmap wrapper so slider/menu recompositions do not re-wrap
-        currentPage?.bitmap?.asImageBitmap() // Convert active Android Bitmap to Compose ImageBitmap
+    val lazyDiskBitmap by produceState<Bitmap?>(initialValue = null, key1 = currentPage?.bitmap, key2 = currentPage?.imagePath) {
+        val path = currentPage?.imagePath
+        value = if (currentPage?.bitmap == null && !path.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                try { android.graphics.BitmapFactory.decodeFile(path) } catch (_: Throwable) { null }
+            }
+        } else {
+            null
+        }
+    }
+    val cropSourceBitmap by produceState<Bitmap?>(initialValue = null, showCropDialog, currentPage?.bitmap, currentPage?.imagePath) { // Resolve crop source (decodes disk-streamed pages on IO)
+        val page = currentPage
+        value = if (showCropDialog && page != null) {
+            val resolved = page.rawOriginalBitmap ?: resolvePageBaseBitmap(page)
+            if (resolved == null) showCropDialog = false // Could not load source image: close instead of leaving the Crop button dead
+            resolved
+        } else {
+            null
+        }
+    }
+    val activePageBitmap = currentPage?.bitmap ?: lazyDiskBitmap
+    val canEditCurrentPage = currentPage != null && (currentPage.bitmap != null || !currentPage.imagePath.isNullOrBlank()) // Disk-streamed pages are editable too
+    val isPageImageLoading = currentPage != null && activePageBitmap == null && !currentPage.imagePath.isNullOrBlank() // Show a spinner while the disk page decodes
+    val displayBitmap = remember(activePageBitmap) { // Memoize Compose ImageBitmap wrapper (supports disk-streamed >12 page PDFs!)
+        activePageBitmap?.asImageBitmap() // Convert active Android Bitmap to Compose ImageBitmap
     } // End of displayBitmap remember block
 
     var currentFilterIntensity by remember(validIndex, currentPage?.filterIntensity) { // Sync slider state with active page intensity
@@ -107,7 +152,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
         coroutineScope.launch { // Launch filter processing off the main UI thread
             isApplyingFilter = true // Display "Applying..." spinner in filter card header
             try { // Guard background OpenCV/ColorMatrix processing
-                val baseBitmap = page.originalBitmap ?: page.bitmap // Always filter from unenhanced cropped base bitmap
+                val baseBitmap = resolvePageBaseBitmap(page) // Always filter from unenhanced cropped base bitmap (decodes imagePath for disk-streamed > 12-page PDFs)
                 if (baseBitmap != null) { // Proceed only when source bitmap is available
                     val enhanced = withContext(Dispatchers.Default) { // Process filter on CPU background thread pool
                         imageProcessor.process(baseBitmap, newFilter, currentFilterIntensity) // Apply filter at current intensity
@@ -144,7 +189,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
         intensityDebounceJob = coroutineScope.launch { // Start debounced background blend coroutine
             delay(40) // Wait 40ms for rapid finger movement to settle
             val page = pages.value.getOrNull(targetIndex) ?: return@launch // Read latest page data at targetIndex
-            val baseBitmap = page.originalBitmap ?: page.bitmap ?: return@launch // Require valid base bitmap
+            val baseBitmap = resolvePageBaseBitmap(page) ?: return@launch // Require valid base bitmap (supports disk-streamed pages)
             val enhanced = withContext(Dispatchers.Default) { // Perform OpenCV addWeighted blend on CPU thread pool
                 imageProcessor.process(baseBitmap, page.appliedFilter, newIntensity) // Re-blend filter at newIntensity
             } // End of background blend block
@@ -171,12 +216,13 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
 
     fun rotateCurrentPage() { // Rotate active page bitmaps and crop corners 90 degrees clockwise off the UI thread
         val page = currentPage ?: return // Abort if there is no active page
-        val oldBitmap = page.bitmap ?: return // Abort if active page has no display bitmap
+        if (page.bitmap == null && page.imagePath.isNullOrBlank()) return // Abort if active page has neither a display bitmap nor a disk image
         if (isApplyingFilter) return // Ignore duplicate taps while another image transform is running
         val targetIndex = validIndex // Capture active page index before suspending
         coroutineScope.launch { // Launch coroutine so rotating three 12MP bitmaps never freezes the main thread
             isApplyingFilter = true // Display processing indicator during background rotation
             try { // Guard 12MP bitmap allocations and matrix transforms
+                val oldBitmap = page.bitmap ?: resolvePageBaseBitmap(page) ?: return@launch // Decode disk-streamed page on demand
                 val rotatedAssets = withContext(Dispatchers.Default) { // Offload pixel rotation and corner math to Default CPU pool
                     val matrix = Matrix().apply { postRotate(90f) } // Create 90-degree clockwise rotation Matrix
                     val rotatedBitmap = Bitmap.createBitmap(oldBitmap, 0, 0, oldBitmap.width, oldBitmap.height, matrix, true) // Rotate display bitmap
@@ -259,11 +305,11 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
      */
     fun cropCurrentPageWithCorners(corners: List<PointF>) { // Warp perspective from raw camera image using adjusted 4 corners
         val page = currentPage ?: return // Abort if no active page exists
-        val rawSrc = page.rawOriginalBitmap ?: page.originalBitmap ?: page.bitmap ?: return // Select highest-fidelity uncropped source
         val targetIndex = validIndex // Capture target page index before suspending
         coroutineScope.launch { // Launch perspective warp and re-filtering off the main thread
             isApplyingFilter = true // Show processing indicator while warping and enhancing
             try { // Guard OpenCV warpPerspective and filter enhancement
+                val rawSrc = page.rawOriginalBitmap ?: resolvePageBaseBitmap(page) ?: return@launch // Select highest-fidelity uncropped source (decodes disk-streamed pages)
                 val (unenhancedCropped, enhanced) = withContext(Dispatchers.Default) { // Execute perspective warp and filter on CPU pool
                     val croppedBitmap = imageProcessor.cropAndWarpPerspective(rawSrc, corners) // Rectify quadrilateral into rectangular page
                     val cleanCopy = try { // Duplicate unenhanced warped bitmap so future filter switches remain non-destructive
@@ -335,9 +381,13 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             if (newMode == ProcessingEngine.AI && !aiModelManager.isModelReady) { // Open AI Hub if model is not yet installed
                                 showAiSetupDialog = true // Show AI Model Hub setup dialog
                             } else { // Confirm engine switch via Toast
-                                val activeModel = aiModelManager.selectedModelType.value.displayName // Read active AI model name
-                                val msg = if (newMode == ProcessingEngine.AI) "Switched to AI ($activeModel)" else "Switched to ML Kit" // Format message
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() // Show brief Toast
+                                val activeModel = aiModelManager.selectedModelType.value.displayName
+                                val msg = when (newMode) {
+                                    ProcessingEngine.AI -> "Switched to AI ($activeModel)"
+                                    ProcessingEngine.TESSERACT -> "Switched to Tesseract + Leptonica + YOLO"
+                                    ProcessingEngine.ML_KIT -> "Switched to Hybrid ML Kit + Tesseract"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             } // End of model readiness check
                         }, // End of onToggle callback
                         onOpenModelSettings = { showAiSetupDialog = true }, // Open AI Model Hub on long-press
@@ -370,7 +420,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                         ) { // Begin edit tools Row
                             Button( // Render off-thread 90-degree clockwise Rotate button
                                 onClick = { rotateCurrentPage() }, // Trigger asynchronous bitmap & corner rotation
-                                enabled = !isApplyingFilter && currentPage?.bitmap != null, // Disable while another transform is running
+                                enabled = !isApplyingFilter && canEditCurrentPage, // Disable while another transform is running
                                 colors = ButtonDefaults.buttonColors( // Style button in DarkBrown800 with warm off-white text
                                     containerColor = DarkBrown800, // Set dark brown button surface
                                     contentColor = WarmOffWhite // Set warm off-white label color
@@ -389,8 +439,8 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             } // End of Rotate Button
 
                             Button( // Render 4-corner Perspective Crop button
-                                onClick = { if (currentPage?.bitmap != null) showCropDialog = true }, // Open PerspectiveCropDialog on tap
-                                enabled = !isApplyingFilter && currentPage?.bitmap != null, // Enable when page bitmap is ready
+                                onClick = { if (canEditCurrentPage) showCropDialog = true }, // Open PerspectiveCropDialog on tap
+                                enabled = !isApplyingFilter && canEditCurrentPage, // Enable when page image is available
                                 colors = ButtonDefaults.buttonColors( // Style button in DarkBrown800 with warm off-white text
                                     containerColor = DarkBrown800, // Set dark brown button surface
                                     contentColor = WarmOffWhite // Set warm off-white label color
@@ -421,6 +471,40 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             } // End of Delete OutlinedButton
                         } // End of edit tools Row
 
+                        // Row 2a: Quick-jump page strip (essential for 13+ page PDFs); auto-scrolls to the active page
+                        if (pages.value.size > 1) { // Only multi-page documents need a jump strip
+                            val pageStripState = rememberLazyListState() // Persist strip scroll position
+                            LaunchedEffect(validIndex) { pageStripState.animateScrollToItem(validIndex) } // Keep active chip visible
+                            LazyRow( // Horizontally scrollable numbered page chips
+                                state = pageStripState, // Bind scroll state
+                                modifier = Modifier.fillMaxWidth(), // Span width
+                                contentPadding = PaddingValues(horizontal = 16.dp), // Inset first/last chip
+                                horizontalArrangement = Arrangement.spacedBy(6.dp), // Space chips 6dp apart
+                                verticalAlignment = Alignment.CenterVertically // Center chips vertically
+                            ) { // Begin page strip content
+                                itemsIndexed(pages.value, key = { index, _ -> index }) { index, _ -> // One chip per page
+                                    val selected = index == validIndex // Active page flag
+                                    Box( // Numbered circular chip
+                                        modifier = Modifier
+                                            .size(36.dp) // 36dp touch target
+                                            .clip(RoundedCornerShape(10.dp)) // Round corners
+                                            .background(if (selected) CaramelAccent else DarkBrown800) // Caramel when active
+                                            .border(BorderStroke(1.dp, if (selected) CaramelAccent else GlassBorder), RoundedCornerShape(10.dp)) // Glass border
+                                            .clickable(enabled = !isApplyingFilter) { currentPageIndex = index } // Jump to page
+                                            .semantics { contentDescription = "Go to page ${index + 1}"; role = Role.Button }, // Accessibility label
+                                        contentAlignment = Alignment.Center // Center the number
+                                    ) { // Begin chip content
+                                        Text( // Page number
+                                            text = "${index + 1}", // 1-based page number
+                                            color = if (selected) DarkBrown900 else WarmMutedWhite, // Contrast ink
+                                            fontSize = 12.sp, // Compact number
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium // Bold when active
+                                        ) // End number Text
+                                    } // End chip Box
+                                } // End itemsIndexed
+                            } // End page strip LazyRow
+                        } // End multi-page strip conditional
+
                         // Row 2: Multi-page navigation stepper (< Page X of N >)
                         Row( // Place previous arrow, page indicator, and next arrow across bar
                             modifier = Modifier // Span width with 16dp horizontal padding
@@ -432,7 +516,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             IconButton( // Render previous page button ("<")
                                 onClick = { if (validIndex > 0) currentPageIndex = validIndex - 1 }, // Step to previous page
                                 enabled = validIndex > 0, // Disable on page 1
-                                modifier = Modifier.size(42.dp) // Provide 42dp touch target
+                                modifier = Modifier.size(42.dp).semantics { contentDescription = "Previous page" } // Provide 42dp touch target + TalkBack label
                             ) { // Begin previous IconButton content
                                 Text("<", style = MaterialTheme.typography.titleLarge, color = if (validIndex > 0) CaramelAccent else WarmSubtle) // Render "<" chevron
                             } // End of previous IconButton
@@ -447,7 +531,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             IconButton( // Render next page button (">")
                                 onClick = { if (validIndex < pages.value.size - 1) currentPageIndex = validIndex + 1 }, // Step to next page
                                 enabled = validIndex < pages.value.size - 1, // Disable on last page
-                                modifier = Modifier.size(42.dp) // Provide 42dp touch target
+                                modifier = Modifier.size(42.dp).semantics { contentDescription = "Next page" } // Provide 42dp touch target + TalkBack label
                             ) { // Begin next IconButton content
                                 Text(">", style = MaterialTheme.typography.titleLarge, color = if (validIndex < pages.value.size - 1) CaramelAccent else WarmSubtle) // Render ">" chevron
                             } // End of next IconButton
@@ -680,6 +764,18 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             contentScale = ContentScale.Fit // Fit entire page aspect ratio without cropping edges
                         ) // End of preview Image
                     } // End of preview Card
+                } else if (isPageImageLoading) { // Disk-streamed page (> 12-page PDF) is decoding in the background
+                    Column( // Center loading spinner and caption
+                        horizontalAlignment = Alignment.CenterHorizontally, // Center horizontally
+                        verticalArrangement = Arrangement.spacedBy(12.dp) // Space spinner and caption
+                    ) { // Begin loading Column
+                        CircularProgressIndicator(color = CaramelAccent, strokeWidth = 3.dp) // Caramel progress ring
+                        Text( // Loading caption
+                            text = "Loading page ${validIndex + 1}...", // Page-specific loading text
+                            color = WarmMutedWhite, // Muted warm white
+                            style = MaterialTheme.typography.bodyMedium // Body typography
+                        ) // End loading caption
+                    } // End loading Column
                 } else { // Render empty fallback state with button returning to camera
                     Column( // Center empty message and Open Camera button
                         modifier = Modifier // Fill preview box with 32dp padding
@@ -779,9 +875,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
 
             // 4-Corner Perspective Crop Dialog operating on the full uncropped raw camera image
             if (showCropDialog && currentPage != null) { // Open crop editor when requested for a valid page
-                val rawImageToCrop = currentPage.rawOriginalBitmap // Prefer full uncropped raw camera frame
-                    ?: currentPage.originalBitmap // Fall back to unenhanced base bitmap
-                    ?: currentPage.bitmap // Final fallback to display bitmap
+                val rawImageToCrop = cropSourceBitmap // Prefer full uncropped raw camera frame (decoded on demand for disk-streamed pages)
 
                 if (rawImageToCrop != null) { // Launch PerspectiveCropDialog when source bitmap is non-null
                     PerspectiveCropDialog( // Render full-screen interactive 4-corner perspective cropper

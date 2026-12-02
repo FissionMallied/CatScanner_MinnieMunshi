@@ -327,11 +327,11 @@ class ImageProcessor { // Declare core computer-vision and document-enhancement 
         } finally { // Always release native Mats and temporary bitmaps
             grayMat?.release() // Release native grayscale Mat
             srcMat?.release() // Release native RGBA Mat
-            if (scaledBitmap != null && scaledBitmap !== source && scaledBitmap !== softBitmap && !scaledBitmap!!.isRecycled) { // Verify scaledBitmap is a distinct temporary allocation
-                scaledBitmap!!.recycle() // Recycle temporary downscaled bitmap immediately
+            if (scaledBitmap != null && scaledBitmap !== source && scaledBitmap !== softBitmap && !scaledBitmap.isRecycled) { // Verify scaledBitmap is a distinct temporary allocation
+                scaledBitmap.recycle() // Recycle temporary downscaled bitmap immediately
             } // Close scaledBitmap cleanup guard
-            if (softBitmap != null && softBitmap !== source && !softBitmap!!.isRecycled) { // Verify softBitmap is a distinct temporary copy
-                softBitmap!!.recycle() // Recycle temporary software ARGB copy immediately
+            if (softBitmap != null && softBitmap !== source && !softBitmap.isRecycled) { // Verify softBitmap is a distinct temporary copy
+                softBitmap.recycle() // Recycle temporary software ARGB copy immediately
             } // Close softBitmap cleanup guard
         } // Close try-finally block
     } // Close detectDocumentCorners method
@@ -412,23 +412,23 @@ class ImageProcessor { // Declare core computer-vision and document-enhancement 
                 grayMat.put(0, 0, subsampledBytes) // Bulk-upload sampled luminance
             } // End fast versus strided branch
 
-            val workMat = grayMat ?: return null // Guard against an unexpected null working Mat
+            val workMat = grayMat // Non-null grayscale luminance Mat ready for optional rotation
             val normalizedRotation = ((rotationDegrees % 360) + 360) % 360 // Normalize rotation into {0, 90, 180, 270}
             val targetMat = when (normalizedRotation) { // Rotate into upright display orientation if needed
                 90 -> { // Standard portrait back camera
                     rotatedMat = Mat() // Destination for rotated Mat
                     Core.rotate(workMat, rotatedMat, Core.ROTATE_90_CLOCKWISE) // Rotate natively
-                    rotatedMat!! // Use rotated Mat
+                    rotatedMat // Use rotated Mat
                 } // End 90 branch
                 180 -> { // Upside-down landscape
                     rotatedMat = Mat() // Destination for rotated Mat
                     Core.rotate(workMat, rotatedMat, Core.ROTATE_180) // Rotate natively
-                    rotatedMat!! // Use rotated Mat
+                    rotatedMat // Use rotated Mat
                 } // End 180 branch
                 270 -> { // Reverse landscape or front camera
                     rotatedMat = Mat() // Destination for rotated Mat
                     Core.rotate(workMat, rotatedMat, Core.ROTATE_90_COUNTERCLOCKWISE) // Rotate natively
-                    rotatedMat!! // Use rotated Mat
+                    rotatedMat // Use rotated Mat
                 } // End 270 branch
                 else -> workMat // Already upright
             } // End rotation when
@@ -741,13 +741,13 @@ class ImageProcessor { // Declare core computer-vision and document-enhancement 
     } // Close prepareForOcr method
 
     /**
-     * Prepares a cropped low-confidence line/strip region for multimodal Gemma 4 / Gemma 3n Vision:
+     * Prepares a cropped low-confidence line/strip region for compact (<2 GB) LiteRT-LM Vision VLMs:
      * - Applies local Lab illumination flattening so faint ink/pencil strokes stand out cleanly.
      * - Upscales small strips so Devanagari matras are legible to the vision encoder (min height 128px,
      *   capped at 768px max side to keep vision token count and mobile latency compact).
      * - Adds a clean 12px white quiet-zone border so edge characters/matras are never clipped.
      */
-    fun prepareCropForVlm(crop: Bitmap): Bitmap { // Enhance and frame a low-confidence crop for Gemma Vision
+    fun prepareCropForVlm(crop: Bitmap): Bitmap { // Enhance and frame a low-confidence crop for <2 GB Vision VLM
         val flattened = if (isOpenCvInitialized) {
             try {
                 flattenShadowsForOcrOpenCv(crop, claheClip = 1.8)

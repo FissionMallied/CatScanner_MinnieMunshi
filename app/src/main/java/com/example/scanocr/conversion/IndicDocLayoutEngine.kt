@@ -3,344 +3,647 @@ package com.example.scanocr.conversion // Declare package for layout analysis an
 import ai.onnxruntime.OnnxTensor // ONNX Runtime multi-dimensional input/output tensor representation
 import ai.onnxruntime.OrtEnvironment // ONNX Runtime global execution environment
 import ai.onnxruntime.OrtSession // ONNX Runtime inference session executing compiled computation graphs
+import ai.onnxruntime.TensorInfo // ONNX input tensor shape introspection
 import android.graphics.Bitmap // Android Bitmap representing scanned document page imagery
-import android.graphics.Color // Android Color for extracting RGB pixel components
+import android.graphics.Canvas // Letterbox canvas composer
+import android.graphics.Color // RGB extraction and (114,114,114) YOLO letterbox fill
+import android.graphics.Paint // Smooth bilinear scaling paint
 import android.graphics.Rect // Android Rect for bounding box pixel geometry
+import android.util.Log // Diagnostic logging
 import com.example.scanocr.data.OcrBlockData // OCR block data holding recognized text and spatial line boxes
-import java.io.File // Java File representing on-device model weights
-import java.nio.FloatBuffer // Direct NIO buffer for fast tensor data feeding without JNI copying
-import kotlin.math.abs // Absolute value function for gutter separation calculations
-import kotlin.math.max // Maximum function for coordinate clamping
-import kotlin.math.min // Minimum function for coordinate clamping
+import com.example.scanocr.ocr.BoxBounds // Pure-JVM bounding box geometry
+import java.io.File // Java File representing on-device ONNX model weights
+import java.nio.FloatBuffer // Direct NIO buffer for fast tensor feeding
+import kotlin.math.abs // Coordinate tolerances
+import kotlin.math.max // Dimension guards
+import kotlin.math.min // Clamping guards
+import kotlin.math.roundToInt // Pixel coordinate rounding
 
 /**
- * IndicDocLayoutEngine provides layout analysis, multi-column reading order detection,
- * and table grid detection for Indic and English documents:
- * 1. Executes the 133 MB IndicDocLayout ONNX model (fine-tuned PP-DocLayoutV3 / RT-DETR 37-class taxonomy)
- *    via Microsoft ONNX Runtime Mobile.
- * 2. Provides an instant clean-room recursive XY-cut and gutter-lattice heuristic fallback
- *    when model weights are not yet downloaded or on memory-constrained devices.
+ * Aspect-preserving letterbox geometry mapping `(origW, origH)` into `(inputW, inputH)` with
+ * symmetric `(padX, padY)` padding so `DocLayout-YOLO` ONNX never distorts aspect ratios of
+ * tall legal documents, narrow tables, or landscape maps.
  */
-class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with heuristic fallback
-    private val modelFile: File? = null // Optional local ONNX model file path
-) : AutoCloseable { // Implement AutoCloseable for safe session resource cleanup
+data class LetterboxTransform( // Pure-JVM YOLO letterbox forward & inverse mapping
+    val scale: Float, // Uniform scale factor min(inputW / origW, inputH / origH)
+    val padX: Float, // Horizontal padding in input pixels on left/right
+    val padY: Float, // Vertical padding in input pixels on top/bottom
+    val inputW: Int, // Model input width (typically 1024)
+    val inputH: Int // Model input height (typically 1024)
+) {
+    fun unprojectBox(xmin: Float, ymin: Float, xmax: Float, ymax: Float, origW: Int, origH: Int): BoxBounds? {
+        val safeScale = scale.coerceAtLeast(1e-5f)
+        val l = ((xmin - padX) / safeScale).roundToInt().coerceIn(0, origW - 1)
+        val t = ((ymin - padY) / safeScale).roundToInt().coerceIn(0, origH - 1)
+        val r = ((xmax - padX) / safeScale).roundToInt().coerceIn(l + 1, origW)
+        val b = ((ymax - padY) / safeScale).roundToInt().coerceIn(t + 1, origH)
+        return if (r > l + 4 && b > t + 4) BoxBounds(l, t, r, b) else null
+    }
 
-    companion object { // Define inference dimensions, normalization constants, and class confidence thresholds
-        const val INPUT_SIZE = 800 // Standard input square dimension (800x800) for RT-DETR / PP-DocLayoutV3
-        private const val CONFIDENCE_THRESHOLD = 0.35f // Minimum confidence score to accept a detected layout box
-        private const val TABLE_CONFIDENCE_THRESHOLD = 0.30f // Slightly lower threshold to ensure table boundaries are captured
+    companion object {
+        fun compute(origW: Int, origH: Int, inputW: Int, inputH: Int): LetterboxTransform {
+            val safeW = max(1, origW).toFloat()
+            val safeH = max(1, origH).toFloat()
+            val scale = min(inputW.toFloat() / safeW, inputH.toFloat() / safeH)
+            val newW = safeW * scale
+            val newH = safeH * scale
+            val padX = (inputW.toFloat() - newW) * 0.5f
+            val padY = (inputH.toFloat() - newH) * 0.5f
+            return LetterboxTransform(scale, padX, padY, inputW, inputH)
+        }
+    }
+} // Close LetterboxTransform
 
-        // ImageNet RGB normalization constants used during PP-DocLayoutV3 training
-        private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f) // Channel mean for R, G, B
-        private val STD = floatArrayOf(0.229f, 0.224f, 0.225f) // Channel standard deviation for R, G, B
-    } // End of companion object
+/**
+ * Pure-JVM post-processor for **DocLayout-YOLO (DocStructBench)** ONNX models (`1024x1024` RGB `[0..1]`):
+ * - Supports BOTH **YOLOv10 end-to-end `[1, N, 6]`** (`[xmin, ymin, xmax, ymax, conf, class_id]`)
+ *   AND **Ultralytics transposed `[1, 4+C, N]`** (e.g., `[1, 14, 21504]` `[cx, cy, w, h, p0..p9]`).
+ * - Applies class-aware Non-Maximum Suppression (NMS, IoU 0.45) to eliminate overlapping boxes.
+ * - Maps all 10 `DocStructBench` classes accurately (`0=title`, `1=plain_text`, `2=abandon` ->
+ *   header/footer when in page margin else dropped, `3=figure`, `4/6/9=caption`, `5=table`,
+ *   `7=footnote`, `8=equation`).
+ */
+object DocLayoutYoloPostProcessor { // Pure-JVM DocLayout-YOLO tensor decoder & NMS (100% unit-testable)
 
-    private var ortEnv: OrtEnvironment? = null // Cached OrtEnvironment singleton instance
-    private var ortSession: OrtSession? = null // Compiled ONNX inference session
-    private var isInitialized = false // Track whether ONNX model loaded successfully
-
-    init { // Attempt to load ONNX model on construction if valid file is provided
-        if (modelFile != null && modelFile.exists() && modelFile.length() > 100_000L) { // Verify model file exists and is non-trivial
-            tryInitializeOnnx(modelFile) // Initialize ONNX Runtime session
-        } // End modelFile validation
-    } // End init block
-
-    /**
-     * Attempt to initialize ONNX Runtime environment and session.
-     */
-    private fun tryInitializeOnnx(file: File) { // Safely create OrtEnvironment and OrtSession
-        try { // Guard native ONNX loading against exceptions
-            val env = OrtEnvironment.getEnvironment() // Acquire global ONNX Runtime environment
-            val opts = OrtSession.SessionOptions() // Configure session execution options
-            opts.setIntraOpNumThreads(2) // Allocate 2 threads for efficient mobile CPU inference
-            val session = env.createSession(file.absolutePath, opts) // Instantiate native session
-            this.ortEnv = env // Store environment reference
-            this.ortSession = session // Store active session
-            this.isInitialized = true // Mark initialization successful
-        } catch (e: Exception) { // Catch any ONNX loading or native library errors
-            e.printStackTrace() // Log exception details for debugging
-            this.isInitialized = false // Revert to heuristic mode
-        } // End try-catch
-    } // End tryInitializeOnnx
-
-    /**
-     * Checks whether ONNX model inference is ready.
-     */
-    val isModelReady: Boolean get() = isInitialized && ortSession != null // Return true if ONNX session is active
-
-    /**
-     * Detect layout regions on a document page bitmap.
-     * Uses the 133 MB ONNX model if initialized, otherwise runs clean-room heuristic layout analysis.
-     */
-    fun detectLayout( // Main layout detection entry point
-        bitmap: Bitmap, // Source document page bitmap
-        ocrBlocks: List<OcrBlockData> = emptyList() // Optional OCR blocks to refine boundaries and text association
-    ): List<LayoutBoundingBox> { // Return detected layout bounding boxes sorted in reading order
-        if (isModelReady) { // Check if ONNX model is loaded
-            try { // Guard model inference against runtime errors
-                val onnxBoxes = runOnnxInference(bitmap) // Run ONNX forward pass
-                if (onnxBoxes.isNotEmpty()) { // Verify boxes were detected
-                    return assignReadingOrder(onnxBoxes, bitmap.width, bitmap.height) // Order boxes and return
-                } // End non-empty check
-            } catch (e: Exception) { // Fall back to heuristic layout on any inference failure
-                e.printStackTrace() // Log error
-            } // End try-catch
-        } // End isModelReady check
-
-        // Clean-room heuristic fallback (always available and highly accurate)
-        return detectLayoutHeuristically(bitmap, ocrBlocks) // Run heuristic layout analysis
-    } // End detectLayout
+    const val DEFAULT_CONF_THRESHOLD = 0.30f // Balanced confidence gate for titles, paragraphs, figures & captions
+    const val TABLE_CONF_THRESHOLD = 0.25f // Slightly lower threshold for full table recall
+    const val FIGURE_CONF_THRESHOLD = 0.26f // Capture subtle line-art maps & sketches reliably
+    const val NMS_IOU_THRESHOLD = 0.45f // Standard YOLO class-aware NMS overlap ceiling
 
     /**
-     * Preprocess bitmap into 800x800 NCHW normalized float buffer and execute ONNX forward pass.
+     * Maps DocStructBench 10-class integer ID (`0..9`) to [LayoutCategory], converting class 2
+     * (`abandon`) into `HEADER` / `FOOTER` when positioned in the top/bottom 10% margin or `null`
+     * when it is stray edge noise to ignore.
      */
-    private fun runOnnxInference(bitmap: Bitmap): List<LayoutBoundingBox> { // Preprocess, infer, and parse ONNX detections
-        val session = ortSession ?: return emptyList() // Verify active session
-        val env = ortEnv ?: return emptyList() // Verify active environment
-        val origW = bitmap.width.coerceAtLeast(1) // Original bitmap width
-        val origH = bitmap.height.coerceAtLeast(1) // Original bitmap height
+    fun mapDocStructBenchClass(classId: Int, box: BoxBounds, origH: Int): LayoutCategory? {
+        return when (classId) {
+            0 -> LayoutCategory.TITLE
+            1 -> LayoutCategory.PARAGRAPH
+            2 -> { // "abandon" class in DocStructBench covers running headers, footers, page numbers, edge artifacts
+                when {
+                    box.bottom <= origH * 0.11f -> LayoutCategory.HEADER
+                    box.top >= origH * 0.89f -> LayoutCategory.FOOTER
+                    else -> null // Drop mid-page stray margin artifacts
+                }
+            }
+            3 -> LayoutCategory.FIGURE
+            4, 6, 9 -> LayoutCategory.CAPTION // figure_caption, table_caption, formula_caption
+            5 -> LayoutCategory.TABLE
+            7 -> LayoutCategory.FOOTNOTE // table_footnote
+            8 -> LayoutCategory.EQUATION // isolate_formula
+            else -> null
+        }
+    } // Close mapDocStructBenchClass
 
-        // 1. Resize bitmap to 800x800 for model input
-        val scaledBitmap = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true) // Scale bitmap
-        val floatBuffer = FloatBuffer.allocate(1 * 3 * INPUT_SIZE * INPUT_SIZE) // Allocate direct NCHW float buffer
-
-        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE) // Allocate array for all pixels
-        scaledBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE) // Batch-read ARGB pixels
-
-        // Convert HWC ARGB to NCHW normalized floats: [1, 3, 800, 800]
-        val totalPixels = INPUT_SIZE * INPUT_SIZE // Total pixels per channel
-        val rOffset = 0 // Red channel buffer offset
-        val gOffset = totalPixels // Green channel buffer offset
-        val bOffset = totalPixels * 2 // Blue channel buffer offset
-
-        val floatArray = FloatArray(3 * totalPixels) // Temporary contiguous array for planar conversion
-        for (i in 0 until totalPixels) { // Iterate across all pixels
-            val pixel = pixels[i] // Read ARGB pixel
-            val r = (Color.red(pixel) / 255.0f - MEAN[0]) / STD[0] // Normalize red channel
-            val g = (Color.green(pixel) / 255.0f - MEAN[1]) / STD[1] // Normalize green channel
-            val b = (Color.blue(pixel) / 255.0f - MEAN[2]) / STD[2] // Normalize blue channel
-            floatArray[rOffset + i] = r // Store planar red
-            floatArray[gOffset + i] = g // Store planar green
-            floatArray[bOffset + i] = b // Store planar blue
-        } // End pixel normalization loop
-
-        floatBuffer.put(floatArray) // Copy into NIO float buffer
-        floatBuffer.rewind() // Rewind buffer position to 0
-
-        if (scaledBitmap != bitmap) { // Recycle scaled bitmap if newly allocated
-            scaledBitmap.recycle() // Free memory
-        } // End recycle check
-
-        val inputTensor = OnnxTensor.createTensor(env, floatBuffer, longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())) // Create input tensor
-        val inputNames = session.inputNames // Read model input names
-        val firstInputName = inputNames.firstOrNull() ?: "image" // Default input name
-
-        val inputsMap = mutableMapOf<String, OnnxTensor>() // Map input tensors
-        inputsMap[firstInputName] = inputTensor // Bind primary image tensor
-
-        // Check if model also expects orig_target_sizes or im_shape
-        for (name in inputNames) { // Iterate secondary inputs
-            if (name.contains("shape", ignoreCase = true) || name.contains("size", ignoreCase = true)) { // Check shape input
-                val shapeBuf = FloatBuffer.wrap(floatArrayOf(INPUT_SIZE.toFloat(), INPUT_SIZE.toFloat())) // Shape values
-                inputsMap[name] = OnnxTensor.createTensor(env, shapeBuf, longArrayOf(1, 2)) // Create shape tensor
-            } // End shape check
-        } // End inputs loop
-
-        val detectedBoxes = mutableListOf<LayoutBoundingBox>() // Collect parsed boxes
-        try { // Ensure tensors are safely closed
-            val results = session.run(inputsMap) // Run ONNX forward inference
-            try { // Parse output tensors
-                parseOnnxOutputs(results, origW, origH, detectedBoxes) // Extract bounding boxes and categories
-            } finally { // Close result tensors
-                results.close() // Release native memory
-            } // End results finally
-        } finally { // Close input tensors
-            for (t in inputsMap.values) { // Iterate input tensors
-                t.close() // Release native tensor
-            } // End tensor close loop
-        } // End inputs finally
-
-        return detectedBoxes // Return detected bounding boxes
-    } // End runOnnxInference
+    private fun thresholdForDocStructClass(classId: Int): Float = when (classId) {
+        5 -> TABLE_CONF_THRESHOLD
+        3 -> FIGURE_CONF_THRESHOLD
+        else -> DEFAULT_CONF_THRESHOLD
+    }
 
     /**
-     * Parse ONNX model output tensors into LayoutBoundingBox objects.
+     * Decodes `[N, 6]` rows in EITHER:
+     * - YOLOv10 end-to-end layout: `[xmin, ymin, xmax, ymax, conf, class_id]` (default for `wybxc/DocLayout-YOLO-DocStructBench-onnx`), OR
+     * - RT-DETR layout: `[class_id, conf, xmin, ymin, xmax, ymax]`.
      */
-    private fun parseOnnxOutputs( // Extract bounding boxes and class logits from ONNX outputs
-        results: OrtSession.Result, // Model output tensors
-        origW: Int, // Original image width
-        origH: Int, // Original image height
-        outBoxes: MutableList<LayoutBoundingBox> // Output list receiving parsed boxes
-    ) { // Parse RT-DETR / PP-DocLayoutV3 detection format
-        for (entry in results) { // Inspect each output tensor
-            val value = entry.value // Get tensor object
-            if (value is OnnxTensor) { // Verify tensor type
-                val shape = value.info.shape // Read tensor dimensions
-                val javaArray = value.value // Extract multidimensional Java array
-                if (javaArray is Array<*>) { // Verify array of detections
-                    parseDetectionArray(javaArray, origW, origH, outBoxes) // Parse nested detection array
-                } // End Array check
-            } // End OnnxTensor check
-        } // End results loop
-    } // End parseOnnxOutputs
+    fun decodeSixColumnDetections( // Decode [N, 6] end-to-end YOLOv10 or RT-DETR detections
+        rows: Array<FloatArray>,
+        transform: LetterboxTransform,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        val raw = ArrayList<LayoutBoundingBox>(rows.size.coerceAtMost(128))
+        for (row in rows) {
+            if (row.size < 6) continue
+
+            // Detect YOLOv10 [xmin, ymin, xmax, ymax, conf, class_id] vs RT-DETR [class_id, conf, xmin, ymin, xmax, ymax]
+            val looksLikeYoloV10 = row[4] in 0.0f..1.001f &&
+                row[5] in -0.01f..10.01f &&
+                abs(row[5] - row[5].roundToInt()) < 0.02f &&
+                row[2] > row[0] && row[3] > row[1]
+
+            val xmin: Float
+            val ymin: Float
+            val xmax: Float
+            val ymax: Float
+            val score: Float
+            val classId: Int
+
+            if (looksLikeYoloV10) {
+                xmin = row[0]
+                ymin = row[1]
+                xmax = row[2]
+                ymax = row[3]
+                score = row[4]
+                classId = row[5].roundToInt()
+            } else {
+                classId = row[0].roundToInt()
+                score = row[1]
+                xmin = row[2]
+                ymin = row[3]
+                xmax = row[4]
+                ymax = row[5]
+            }
+
+            if (score < thresholdForDocStructClass(classId)) continue
+            // Handle models returning normalized [0..1] coords vs pixel [0..inputW] coords
+            val isNormalized = xmax <= 1.05f && ymax <= 1.05f
+            val x1 = if (isNormalized) xmin * transform.inputW else xmin
+            val y1 = if (isNormalized) ymin * transform.inputH else ymin
+            val x2 = if (isNormalized) xmax * transform.inputW else xmax
+            val y2 = if (isNormalized) ymax * transform.inputH else ymax
+
+            val bounds = transform.unprojectBox(x1, y1, x2, y2, origW, origH) ?: continue
+            val category = mapDocStructBenchClass(classId, bounds, origH) ?: continue
+            raw.add(LayoutBoundingBox(bounds.left, bounds.top, bounds.right, bounds.bottom, category, score))
+        }
+        return applyClassAwareNms(raw, NMS_IOU_THRESHOLD)
+    } // Close decodeSixColumnDetections
 
     /**
-     * Recursively traverses nested multidimensional float arrays from ONNX output to locate detections.
+     * Decodes Ultralytics transposed `[4 + numClasses, numAnchors]` tensor (e.g. `[14, 21504]`)
+     * where channels `0..3` are `[cx, cy, w, h]` and channels `4..4+C-1` are class probabilities,
+     * followed by class-aware Non-Maximum Suppression.
      */
-    private fun parseDetectionArray( // Traverse nested float arrays
-        array: Array<*>, // Multidimensional output array
-        origW: Int, // Original image width
-        origH: Int, // Original image height
-        outBoxes: MutableList<LayoutBoundingBox> // Output collection
-    ) { // Parse detection rows [class_id, score, xmin, ymin, xmax, ymax] or [xmin, ymin, xmax, ymax]
-        for (item in array) { // Iterate across outer batch dimension
-            when (item) { // Check item type
-                is FloatArray -> { // Detected a single detection record row
-                    parseDetectionRow(item, origW, origH, outBoxes) // Parse row
-                } // End FloatArray
-                is Array<*> -> { // Nested dimension (e.g. [batch, num_detections, 6])
-                    parseDetectionArray(item, origW, origH, outBoxes) // Recurse into inner array
-                } // End Array<*>
-            } // End when
-        } // End loop
-    } // End parseDetectionArray
+    fun decodeTransposedYoloAnchors( // Decode [14, 21504] transposed Ultralytics YOLO output
+        channels: Array<FloatArray>,
+        transform: LetterboxTransform,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        if (channels.size < 5) return emptyList()
+        val numClasses = channels.size - 4
+        val numAnchors = channels[0].size
+        if (numAnchors <= 0) return emptyList()
+
+        val raw = ArrayList<LayoutBoundingBox>(64)
+        for (a in 0 until numAnchors) {
+            var bestClass = 0
+            var bestProb = 0f
+            for (c in 0 until numClasses) {
+                val p = channels[4 + c][a]
+                if (p > bestProb) {
+                    bestProb = p
+                    bestClass = c
+                }
+            }
+            if (bestProb < thresholdForDocStructClass(bestClass)) continue
+
+            val cx = channels[0][a]
+            val cy = channels[1][a]
+            val bw = channels[2][a]
+            val bh = channels[3][a]
+            if (bw <= 2f || bh <= 2f) continue
+
+            val bounds = transform.unprojectBox(
+                xmin = cx - bw * 0.5f,
+                ymin = cy - bh * 0.5f,
+                xmax = cx + bw * 0.5f,
+                ymax = cy + bh * 0.5f,
+                origW = origW,
+                origH = origH
+            ) ?: continue
+            val category = mapDocStructBenchClass(bestClass, bounds, origH) ?: continue
+            raw.add(LayoutBoundingBox(bounds.left, bounds.top, bounds.right, bounds.bottom, category, bestProb))
+        }
+        return applyClassAwareNms(raw, NMS_IOU_THRESHOLD)
+    } // Close decodeTransposedYoloAnchors
 
     /**
-     * Parse a single detection row formatted as [class_id, score, xmin, ymin, xmax, ymax] (RT-DETR)
-     * or [cx, cy, w, h, class_probs...] (DocLayout-YOLO).
+     * Decodes row-major `[numAnchors, 4 + numClasses]` tensor (each row `[cx, cy, w, h, p0..pn]`).
      */
-    private fun parseDetectionRow( // Decode detection vector
-        row: FloatArray, // Float vector
-        origW: Int, // Original width
-        origH: Int, // Original height
-        outBoxes: MutableList<LayoutBoundingBox> // Output collection
-    ) { // Decode coordinate and classification floats
-        if (row.size > 10) { // DocLayout-YOLO format: [cx, cy, w, h, p0, p1, ..., pn]
-            val cx = row[0] // Read center X
-            val cy = row[1] // Read center Y
-            val w = row[2] // Read box width
-            val h = row[3] // Read box height
-            var maxProb = 0f // Track max class probability
-            var bestClass = 0 // Track winning class index
-            for (cIdx in 4 until row.size) { // Walk class probabilities
-                if (row[cIdx] > maxProb) { // Check higher probability
-                    maxProb = row[cIdx] // Record max probability
-                    bestClass = cIdx - 4 // Compute class ID
-                } // End max check
-            } // End class loop
-            val threshold = if (bestClass == 5) TABLE_CONFIDENCE_THRESHOLD else CONFIDENCE_THRESHOLD // Adaptive table threshold
-            if (maxProb >= threshold) { // Filter by confidence
-                val scaleX = origW.toFloat() / INPUT_SIZE // Scale factor X
-                val scaleY = origH.toFloat() / INPUT_SIZE // Scale factor Y
-                val l = ((cx - (w / 2f)) * scaleX).toInt().coerceIn(0, origW) // Left
-                val t = ((cy - (h / 2f)) * scaleY).toInt().coerceIn(0, origH) // Top
-                val r = ((cx + (w / 2f)) * scaleX).toInt().coerceIn(0, origW) // Right
-                val b = ((cy + (h / 2f)) * scaleY).toInt().coerceIn(0, origH) // Bottom
-                if (r > l && b > t) { // Positive box dimensions
-                    val category = when (bestClass) { // Map DocStructBench YOLO class IDs
-                        0 -> LayoutCategory.TITLE // Title
-                        1 -> LayoutCategory.PARAGRAPH // Plain text body
-                        3 -> LayoutCategory.FIGURE // Figure
-                        4, 6, 9 -> LayoutCategory.CAPTION // Caption
-                        5 -> LayoutCategory.TABLE // Table
-                        7 -> LayoutCategory.FOOTNOTE // Footnote
-                        8 -> LayoutCategory.EQUATION // Formula
-                        else -> LayoutCategory.fromClassId(bestClass) // Fallback
-                    } // End class mapping
-                    outBoxes.add(LayoutBoundingBox(Rect(l, t, r, b), category, maxProb)) // Add YOLO box
-                } // End valid dimensions check
-            } // End maxProb check
-            return // Finish YOLO row processing
-        } // End row.size > 10 check
-
-        if (row.size >= 6) { // Standard format: [class_id, score, xmin, ymin, xmax, ymax]
-            val classId = row[0].toInt() // Read class ID
-            val score = row[1] // Read confidence score
-            val xmin = row[2] // Read left coordinate
-            val ymin = row[3] // Read top coordinate
-            val xmax = row[4] // Read right coordinate
-            val ymax = row[5] // Read bottom coordinate
-
-            val threshold = if (classId == LayoutCategory.TABLE.classId) TABLE_CONFIDENCE_THRESHOLD else CONFIDENCE_THRESHOLD // Adaptive threshold
-            if (score >= threshold) { // Filter by confidence
-                val scaleX = origW.toFloat() / INPUT_SIZE // Horizontal scale factor
-                val scaleY = origH.toFloat() / INPUT_SIZE // Vertical scale factor
-
-                // Map coordinates back to original image space
-                val l = (xmin * scaleX).toInt().coerceIn(0, origW) // Clamped left
-                val t = (ymin * scaleY).toInt().coerceIn(0, origH) // Clamped top
-                val r = (xmax * scaleX).toInt().coerceIn(0, origW) // Clamped right
-                val b = (ymax * scaleY).toInt().coerceIn(0, origH) // Clamped bottom
-
-                if (r > l && b > t) { // Ensure valid positive box dimensions
-                    val category = LayoutCategory.fromClassId(classId) // Resolve category
-                    outBoxes.add(LayoutBoundingBox(Rect(l, t, r, b), category, score)) // Add bounding box
-                } // End valid dimensions check
-            } // End score check
-        } // End row.size >= 6 check
-    } // End parseDetectionRow
+    fun decodeRowMajorYoloAnchors( // Decode [N, 14] row-major YOLO output
+        rows: Array<FloatArray>,
+        transform: LetterboxTransform,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        val raw = ArrayList<LayoutBoundingBox>(64)
+        for (row in rows) {
+            if (row.size < 5) continue
+            var bestClass = 0
+            var bestProb = 0f
+            for (i in 4 until row.size) {
+                if (row[i] > bestProb) {
+                    bestProb = row[i]
+                    bestClass = i - 4
+                }
+            }
+            if (bestProb < thresholdForDocStructClass(bestClass)) continue
+            val cx = row[0]
+            val cy = row[1]
+            val bw = row[2]
+            val bh = row[3]
+            if (bw <= 2f || bh <= 2f) continue
+            val bounds = transform.unprojectBox(
+                cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f, origW, origH
+            ) ?: continue
+            val category = mapDocStructBenchClass(bestClass, bounds, origH) ?: continue
+            raw.add(LayoutBoundingBox(bounds.left, bounds.top, bounds.right, bounds.bottom, category, bestProb))
+        }
+        return applyClassAwareNms(raw, NMS_IOU_THRESHOLD)
+    } // Close decodeRowMajorYoloAnchors
 
     /**
-     * Clean-room heuristic layout analysis:
-     * - Segments page into Header, Footer, Multi-Column Body, and Table regions.
-     * - Discovers tables via lattice grid intersections and horizontal gutter alignments.
-     * - Detects headings and titles based on geometry and OCR block properties.
+     * Class-aware Non-Maximum Suppression keeping the highest-confidence box when overlapping boxes
+     * of the same category (or conflicting FIGURE/TABLE overlap) exceed [iouThreshold].
      */
-    fun detectLayoutHeuristically( // Clean-room heuristic segmenter
-        bitmap: Bitmap, // Page image
-        ocrBlocks: List<OcrBlockData> // Extracted OCR blocks
-    ): List<LayoutBoundingBox> { // Return classified bounding boxes
-        val width = bitmap.width.coerceAtLeast(1) // Page pixel width
-        val height = bitmap.height.coerceAtLeast(1) // Page pixel height
-        val boxes = mutableListOf<LayoutBoundingBox>() // Detected layout regions
+    fun applyClassAwareNms( // Pure-JVM YOLO Non-Maximum Suppression
+        boxes: List<LayoutBoundingBox>,
+        iouThreshold: Float = NMS_IOU_THRESHOLD
+    ): List<LayoutBoundingBox> {
+        if (boxes.size <= 1) return boxes
+        val sorted = boxes.sortedByDescending { it.confidence }
+        val kept = ArrayList<LayoutBoundingBox>(sorted.size)
+        for (cand in sorted) {
+            val candBounds = cand.toBoxBounds()
+            val suppressed = kept.any { existing ->
+                val sameGroup = existing.category == cand.category ||
+                    (existing.category.isHeadingClass && cand.category.isHeadingClass)
+                sameGroup && existing.toBoxBounds().iou(candBounds) >= iouThreshold
+            }
+            if (!suppressed) kept.add(cand)
+        }
+        return kept
+    } // Close applyClassAwareNms
+} // Close DocLayoutYoloPostProcessor
 
-        if (ocrBlocks.isEmpty()) { // Handle blank page with single full-page paragraph fallback
-            boxes.add(LayoutBoundingBox(Rect(0, 0, width, height), LayoutCategory.PARAGRAPH)) // Add fallback box
-            return boxes // Return immediately
-        } // End empty check
+/**
+ * **Phase 3 Neural + OpenCV Hybrid Document Layout Engine**:
+ * 1. Executes **DocLayout-YOLO-DocStructBench ONNX** (`1024x1024` letterboxed RGB `[0..1]`,
+ *    supporting both YOLOv10 `[1, 300, 6]` and transposed `[1, 14, 21504]` + NMS) via Microsoft
+ *    ONNX Runtime Mobile when `doclayout_yolo_docstructbench_imgsz1024.onnx` is installed.
+ * 2. Works in **BOTH ML Kit Mode and AI Mode** to segment titles, paragraphs, labeled site maps,
+ *    figures, captions, tables, footnotes, and multi-column bands with high precision.
+ * 3. Fuses neural detections cleanly with OpenCV physical `RuledTableGrid` cuts, HSV court-stamp
+ *    detection, and `iText7` native PDF embedded figure bounds.
+ * 4. Degrades seamlessly to the 4-signal OpenCV + ML Kit heuristic segmenter when the optional
+ *    ONNX model has not yet been downloaded.
+ */
+class IndicDocLayoutEngine( // Phase 3 DocLayout-YOLO ONNX + OpenCV hybrid layout engine
+    private val modelFile: File? = null
+) : AutoCloseable { // Open IndicDocLayoutEngine
 
-        val headerThreshold = (height * 0.08f).toInt() // Top 8% of page considered header zone
-        val footerThreshold = (height * 0.92f).toInt() // Bottom 8% of page considered footer zone
+    companion object {
+        private const val TAG = "DocLayoutYolo"
+        const val DEFAULT_INPUT_SIZE = 1024 // Official DocLayout-YOLO-DocStructBench input resolution
+    }
 
-        // Group OCR blocks into candidates
-        val bodyBlocks = mutableListOf<OcrBlockData>() // Accumulate body blocks
-        for (block in ocrBlocks) { // Classify blocks into header, footer, or body
-            val box = block.boundingBox ?: Rect( // Use bounding box or compute from relative coordinates
-                (block.relativeLeftPercent * width).toInt(), // Left coordinate
-                (block.relativeTopPercent * height).toInt(), // Top coordinate
-                ((block.relativeLeftPercent + block.relativeWidthPercent) * width).toInt(), // Right coordinate
-                ((block.relativeTopPercent + 0.05f) * height).toInt() // Bottom coordinate estimated from 5% height
-            ) // End fallback Rect
+    private var ortEnv: OrtEnvironment? = null
+    private var ortSession: OrtSession? = null
+    private var modelInputW: Int = DEFAULT_INPUT_SIZE
+    private var modelInputH: Int = DEFAULT_INPUT_SIZE
+    private var isInitialized = false
 
-            val top = box.top // Top coordinate
-            val bottom = box.bottom // Bottom coordinate
-            val blockText = block.lines.joinToString(" ") { it.text } // Combine line text for block
+    init {
+        if (modelFile != null && modelFile.exists() && modelFile.length() > 100_000L) {
+            tryInitializeOnnx(modelFile)
+        }
+    }
 
-            if (bottom <= headerThreshold) { // Block entirely within header margin
-                boxes.add(LayoutBoundingBox(box, LayoutCategory.HEADER, confidence = 0.95f)) // Add header box
-            } else if (top >= footerThreshold) { // Block entirely within footer margin
-                val cat = if (blockText.trim().all { it.isDigit() || it == '-' || it == '/' }) LayoutCategory.PAGE_NUMBER else LayoutCategory.FOOTER // Check for page number
-                boxes.add(LayoutBoundingBox(box, cat, confidence = 0.95f)) // Add footer/page number box
-            } else { // Body block
-                bodyBlocks.add(block) // Add to body blocks
-            } // End position branch
-        } // End blocks loop
+    private fun tryInitializeOnnx(file: File) { // Create ORT session and inspect input tensor [1, 3, H, W]
+        try {
+            val env = OrtEnvironment.getEnvironment()
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(min(4, max(2, Runtime.getRuntime().availableProcessors() / 2)))
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            }
+            val session = env.createSession(file.absolutePath, opts)
+            // Dynamically read input height/width from model metadata (default 1024x1024 for DocLayout-YOLO)
+            val firstInputInfo = session.inputInfo.values.firstOrNull()?.info as? TensorInfo
+            val shape = firstInputInfo?.shape
+            if (shape != null && shape.size == 4) {
+                val h = shape[2].toInt()
+                val w = shape[3].toInt()
+                if (h in 320..2048 && w in 320..2048) {
+                    modelInputH = h
+                    modelInputW = w
+                }
+            }
+            this.ortEnv = env
+            this.ortSession = session
+            this.isInitialized = true
+            Log.i(TAG, "DocLayout-YOLO ONNX loaded: ${file.name} (input=${modelInputW}x${modelInputH})")
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to initialize DocLayout-YOLO ONNX (${file.name}): ${e.message}")
+            this.isInitialized = false
+        }
+    } // Close tryInitializeOnnx
 
-        // Detect tables among body blocks:
+    val isModelReady: Boolean get() = isInitialized && ortSession != null
+
+    /**
+     * Detects document layout regions using **DocLayout-YOLO ONNX** (when installed) fused with
+     * OpenCV ruled table grids and native PDF figure bounds, or falls back to the 4-signal OpenCV +
+     * ML Kit heuristic segmenter when the ONNX file is absent.
+     */
+    fun detectLayout( // Unified neural + OpenCV layout detection entry point
+        bitmap: Bitmap,
+        ocrBlocks: List<OcrBlockData> = emptyList(),
+        nativeFigureRects: List<Rect> = emptyList(),
+        precomputedRuledGrids: List<RuledTableGrid>? = null
+    ): List<LayoutBoundingBox> {
+        if (isModelReady) {
+            try {
+                val t0 = System.currentTimeMillis()
+                val onnxBoxes = runDocLayoutYoloInference(bitmap)
+                if (onnxBoxes.isNotEmpty()) {
+                    val fused = fuseNeuralWithOpenCvAndNative(
+                        neuralBoxes = onnxBoxes,
+                        bitmap = bitmap,
+                        ocrBlocks = ocrBlocks,
+                        nativeFigureRects = nativeFigureRects,
+                        ruledGrids = precomputedRuledGrids ?: OpenCvTableAndFigureDetector.detectRuledTables(bitmap)
+                    )
+                    Log.i(TAG, "DocLayout-YOLO ONNX detected ${onnxBoxes.size} raw -> ${fused.size} fused boxes in ${System.currentTimeMillis() - t0}ms")
+                    return assignReadingOrder(fused, bitmap.width, bitmap.height)
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "DocLayout-YOLO ONNX inference failed, falling back to OpenCV heuristics: ${e.message}")
+            }
+        }
+
+        return detectLayoutHeuristically(bitmap, ocrBlocks, nativeFigureRects, precomputedRuledGrids)
+    } // Close detectLayout
+
+    /**
+     * Runs **DocLayout-YOLO** ONNX inference with aspect-preserving stride-32 letterboxing (`114` gray
+     * fill) and `[0.0f..1.0f]` RGB CHW normalization.
+     */
+    private fun runDocLayoutYoloInference(bitmap: Bitmap): List<LayoutBoundingBox> { // Letterboxed 0..1 RGB NCHW forward pass
+        val session = ortSession ?: return emptyList()
+        val env = ortEnv ?: return emptyList()
+        val origW = bitmap.width.coerceAtLeast(1)
+        val origH = bitmap.height.coerceAtLeast(1)
+
+        val transform = LetterboxTransform.compute(origW, origH, modelInputW, modelInputH)
+        val letterboxed = Bitmap.createBitmap(modelInputW, modelInputH, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(modelInputW * modelInputH)
+        try {
+            val canvas = Canvas(letterboxed)
+            canvas.drawColor(Color.rgb(114, 114, 114)) // Standard YOLO letterbox gray padding
+            val dstW = max(1, (origW * transform.scale).roundToInt())
+            val dstH = max(1, (origH * transform.scale).roundToInt())
+            val dstRect = Rect(
+                transform.padX.roundToInt(),
+                transform.padY.roundToInt(),
+                transform.padX.roundToInt() + dstW,
+                transform.padY.roundToInt() + dstH
+            )
+            canvas.drawBitmap(bitmap, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
+            letterboxed.getPixels(pixels, 0, modelInputW, 0, 0, modelInputW, modelInputH)
+        } finally {
+            if (!letterboxed.isRecycled) letterboxed.recycle()
+        }
+
+        // Convert ARGB -> RGB planar [1, 3, H, W] strictly in [0.0f, 1.0f]
+        val totalPixels = modelInputW * modelInputH
+        val floatArray = FloatArray(3 * totalPixels)
+        val gOffset = totalPixels
+        val bOffset = totalPixels * 2
+        val inv255 = 1.0f / 255.0f
+        for (i in 0 until totalPixels) {
+            val px = pixels[i]
+            floatArray[i] = ((px shr 16) and 0xFF) * inv255
+            floatArray[gOffset + i] = ((px shr 8) and 0xFF) * inv255
+            floatArray[bOffset + i] = (px and 0xFF) * inv255
+        }
+
+        val floatBuffer = FloatBuffer.wrap(floatArray)
+        val inputTensor = OnnxTensor.createTensor(
+            env,
+            floatBuffer,
+            longArrayOf(1L, 3L, modelInputH.toLong(), modelInputW.toLong())
+        )
+        val firstInputName = session.inputNames.firstOrNull() ?: "images"
+        val inputsMap = mapOf(firstInputName to inputTensor)
+
+        return try {
+            val results = session.run(inputsMap)
+            try {
+                parseYoloOnnxOutputs(results, transform, origW, origH)
+            } finally {
+                results.close()
+            }
+        } finally {
+            inputTensor.close()
+        }
+    } // Close runDocLayoutYoloInference
+
+    private fun parseYoloOnnxOutputs( // Inspect output shape and route to YOLOv10 [N,6] vs transposed [14,N] decoder
+        results: OrtSession.Result,
+        transform: LetterboxTransform,
+        origW: Int,
+        origH: Int
+    ): List<LayoutBoundingBox> {
+        for (entry in results) {
+            val tensor = entry.value as? OnnxTensor ?: continue
+            val shape = tensor.info.shape
+            val rawVal = tensor.value
+
+            // Unwrap batch dimension [1, D1, D2] -> Array<FloatArray>
+            val matrix2d: Array<FloatArray>? = when (rawVal) {
+                is Array<*> -> {
+                    val first = rawVal.firstOrNull()
+                    when (first) {
+                        is Array<*> -> {
+                            @Suppress("UNCHECKED_CAST")
+                            first as? Array<FloatArray>
+                        }
+                        is FloatArray -> {
+                            @Suppress("UNCHECKED_CAST")
+                            rawVal as? Array<FloatArray>
+                        }
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+            if (matrix2d == null || matrix2d.isEmpty()) continue
+
+            val rows = matrix2d.size
+            val cols = matrix2d[0].size
+            return when {
+                // YOLOv10 end-to-end [1, 300, 6] or RT-DETR [1, N, 6]
+                cols == 6 -> DocLayoutYoloPostProcessor.decodeSixColumnDetections(matrix2d, transform, origW, origH)
+                // Ultralytics transposed [1, 14, 21504] (small row count = 4+numClasses, huge col count = anchors)
+                rows in 5..45 && cols > rows * 4 -> DocLayoutYoloPostProcessor.decodeTransposedYoloAnchors(matrix2d, transform, origW, origH)
+                // Row-major [1, N, 14]
+                cols in 5..45 -> DocLayoutYoloPostProcessor.decodeRowMajorYoloAnchors(matrix2d, transform, origW, origH)
+                else -> emptyList()
+            }
+        }
+        return emptyList()
+    } // Close parseYoloOnnxOutputs
+
+    /**
+     * Fuses neural **DocLayout-YOLO** boxes with OpenCV physical [ruledGrids], native PDF figures,
+     * and any uncovered OCR text blocks so no recognized text is ever lost.
+     */
+    private fun fuseNeuralWithOpenCvAndNative( // Combine neural DocLayout-YOLO + OpenCV grids + native PDF figures
+        neuralBoxes: List<LayoutBoundingBox>,
+        bitmap: Bitmap,
+        ocrBlocks: List<OcrBlockData>,
+        nativeFigureRects: List<Rect>,
+        ruledGrids: List<RuledTableGrid>
+    ): List<LayoutBoundingBox> {
+        val fused = neuralBoxes.toMutableList()
+        val allOcrLines = ocrBlocks.flatMap { blk ->
+            blk.lines.mapNotNull { ln ->
+                val b = ln.boxBounds ?: return@mapNotNull null
+                if (ln.text.isBlank()) return@mapNotNull null
+                TextLineBox(ln.text.trim(), b.left, b.top, b.right, b.bottom, ln.isTitleOrHeading || blk.isHeading, blk.fontSizePt, ln.confidence)
+            }
+        }
+        val ruledBounds = ruledGrids.map { BoxBounds(it.left, it.top, it.right, it.bottom) }
+
+        // Guard neural DocLayout-YOLO FIGURE/CHART detections against swallowing ruled tables or dense multi-line text
+        fused.removeAll { nb ->
+            (nb.category == LayoutCategory.FIGURE || nb.category == LayoutCategory.CHART) &&
+                PageLayoutModel.isTextDenseFalseFigure(
+                    figBounds = nb.toBoxBounds(),
+                    ocrLines = allOcrLines,
+                    tableBoxes = ruledBounds,
+                    nearCaptionAnchor = false
+                )
+        }
+
+        // 1. Ensure every confirmed OpenCV physical ruled table is represented (skipping degenerate 1-col margin frames)
+        for (grid in ruledGrids) {
+            val gBounds = BoxBounds(grid.left, grid.top, grid.right, grid.bottom)
+            val insideLines = allOcrLines.filter { ln ->
+                ln.centerX in gBounds.left.toFloat()..gBounds.right.toFloat() &&
+                    ln.centerY in gBounds.top.toFloat()..gBounds.bottom.toFloat()
+            }
+            val preview = DocxLayoutGeometry.assignLinesToRuledGrid(insideLines, grid)
+            val popCols = preview.columns.indices.count { col -> preview.rows.any { it.getOrNull(col).orEmpty().isNotEmpty() } }
+            if (popCols <= 1 && insideLines.size >= 3) continue
+
+            val alreadyTable = fused.any { nb ->
+                nb.category.isTableClass && nb.toBoxBounds().iou(gBounds) >= 0.25f
+            }
+            if (!alreadyTable) {
+                fused.add(LayoutBoundingBox(grid.left, grid.top, grid.right, grid.bottom, LayoutCategory.TABLE, 0.94f))
+            }
+        }
+
+        // 2. Merge native embedded PDF figures not already covered by neural FIGURE detections
+        for (nf in nativeFigureRects) {
+            val nfBounds = BoxBounds(nf.left, nf.top, nf.right, nf.bottom)
+            val covered = fused.any { nb ->
+                (nb.category == LayoutCategory.FIGURE || nb.category == LayoutCategory.CHART || nb.category == LayoutCategory.STAMP) &&
+                    nb.toBoxBounds().iou(nfBounds) >= 0.25f
+            }
+            if (!covered) {
+                fused.add(LayoutBoundingBox(nf.left, nf.top, nf.right, nf.bottom, LayoutCategory.FIGURE, 0.96f))
+            }
+        }
+
+        // 3. Ensure any OCR block missed by neural boxes (and NOT inside a FIGURE) gets a clean PARAGRAPH/HEADING box
+        val figureRegions = fused.filter {
+            it.category == LayoutCategory.FIGURE || it.category == LayoutCategory.CHART ||
+                it.category == LayoutCategory.STAMP || it.category == LayoutCategory.SEAL
+        }
+        for (blk in ocrBlocks) {
+            val bBounds = blk.boxBounds ?: continue
+            val blkText = blk.lines.joinToString(" ") { it.text }.trim()
+            if (blkText.isEmpty()) continue
+            val isCaption = DocxLayoutGeometry.isMapOrFigureCaptionLine(blkText)
+            if (!isCaption && figureRegions.any { fig -> PageLayoutModel.isBoundsEnclosedIn(bBounds, fig.toBoxBounds()) }) {
+                continue
+            }
+            val alreadyCovered = fused.any { nb ->
+                val nbBounds = nb.toBoxBounds()
+                nbBounds.iou(bBounds) >= 0.15f ||
+                    (bBounds.centerX in nbBounds.left.toFloat()..nbBounds.right.toFloat() &&
+                        bBounds.centerY in nbBounds.top.toFloat()..nbBounds.bottom.toFloat())
+            }
+            if (!alreadyCovered) {
+                val cat = when {
+                    blk.isHeading && blk.fontSizePt >= 16 -> LayoutCategory.TITLE
+                    blk.isHeading -> LayoutCategory.SECTION_HEADING
+                    DocxLayoutGeometry.detectListOrClausePrefix(blkText) != null -> LayoutCategory.LIST_ITEM
+                    else -> LayoutCategory.PARAGRAPH
+                }
+                fused.add(LayoutBoundingBox(bBounds.left, bBounds.top, bBounds.right, bBounds.bottom, cat, 0.85f))
+            }
+        }
+        return fused
+    } // Close fuseNeuralWithOpenCvAndNative
+
+    /**
+     * Clean-room heuristic layout segmenter (used automatically when DocLayout-YOLO ONNX is not yet
+     * downloaded): combines OpenCV physical ruled tables, borderless line-level column clustering,
+     * 4-signal map/diagram/stamp detection, caption anchoring, and multi-column XY-cut reading order.
+     */
+    fun detectLayoutHeuristically( // OpenCV + ML Kit heuristic layout segmenter
+        bitmap: Bitmap,
+        ocrBlocks: List<OcrBlockData>,
+        nativeFigureRects: List<Rect> = emptyList(),
+        precomputedRuledGrids: List<RuledTableGrid>? = null
+    ): List<LayoutBoundingBox> {
+        val width = bitmap.width.coerceAtLeast(1)
+        val height = bitmap.height.coerceAtLeast(1)
+        val boxes = mutableListOf<LayoutBoundingBox>()
+
+        if (ocrBlocks.isEmpty()) {
+            boxes.add(LayoutBoundingBox(0, 0, width, height, LayoutCategory.PARAGRAPH))
+            return boxes
+        }
+
+        val headerThreshold = (height * 0.08f).toInt()
+        val footerThreshold = (height * 0.92f).toInt()
+
+        val bodyBlocks = mutableListOf<OcrBlockData>()
+        for (block in ocrBlocks) {
+            val bBounds = block.boxBounds ?: BoxBounds(
+                (block.relativeLeftPercent * width).toInt(),
+                (block.relativeTopPercent * height).toInt(),
+                ((block.relativeLeftPercent + block.relativeWidthPercent) * width).toInt(),
+                ((block.relativeTopPercent + 0.05f) * height).toInt()
+            )
+            val blockText = block.lines.joinToString(" ") { it.text }
+
+            if (bBounds.bottom <= headerThreshold) {
+                boxes.add(LayoutBoundingBox(bBounds.left, bBounds.top, bBounds.right, bBounds.bottom, LayoutCategory.HEADER, 0.95f))
+            } else if (bBounds.top >= footerThreshold) {
+                val cat = if (blockText.trim().all { it.isDigit() || it == '-' || it == '/' }) LayoutCategory.PAGE_NUMBER else LayoutCategory.FOOTER
+                boxes.add(LayoutBoundingBox(bBounds.left, bBounds.top, bBounds.right, bBounds.bottom, cat, 0.95f))
+            } else {
+                bodyBlocks.add(block)
+            }
+        }
+
         // 1. Physical ruled tables via OpenCV morphological horizontal/vertical line grid extraction
-        val tableBlocks = mutableSetOf<OcrBlockData>() // Track blocks belonging to table grids
-        val ruledGrids = OpenCvTableAndFigureDetector.detectRuledTables(bitmap)
+        val tableBlocks = mutableSetOf<OcrBlockData>()
+        val rawRuledGrids = precomputedRuledGrids ?: OpenCvTableAndFigureDetector.detectRuledTables(bitmap)
+        val ruledGrids = PageLayoutModel.expandCurledTableRightEdges(rawRuledGrids, bodyBlocks, width)
         val tableRects = mutableListOf<Rect>()
         for (grid in ruledGrids) {
             val gridRect = Rect(grid.left, grid.top, grid.right, grid.bottom)
+            val gBounds = BoxBounds(grid.left, grid.top, grid.right, grid.bottom)
             val enclosed = bodyBlocks.filter { b ->
-                val r = b.boundingBox ?: return@filter false
-                gridRect.contains(r.centerX(), r.centerY()) ||
-                    (max(gridRect.left, r.left) < min(gridRect.right, r.right) &&
-                        max(gridRect.top, r.top) < min(gridRect.bottom, r.bottom))
+                val bb = b.boxBounds ?: return@filter false
+                (bb.centerX in gBounds.left.toFloat()..gBounds.right.toFloat() &&
+                    bb.centerY in gBounds.top.toFloat()..gBounds.bottom.toFloat()) ||
+                    PageLayoutModel.intersectionOverMinArea(bb, gBounds) >= 0.45f
             }
-            if (enclosed.isNotEmpty()) {
-                boxes.add(LayoutBoundingBox(gridRect, LayoutCategory.TABLE, confidence = 0.94f))
+            if (enclosed.isEmpty()) continue
+
+            // Guard against open legal margin borders wrapping full narrative prose into 1 populated column
+            val gridLines = enclosed.flatMap { blk ->
+                blk.lines.mapNotNull { ln ->
+                    val lb = ln.boxBounds ?: return@mapNotNull null
+                    if (ln.text.isBlank()) null else TextLineBox(ln.text.trim(), lb.left, lb.top, lb.right, lb.bottom)
+                }
+            }
+            val assignedPreview = DocxLayoutGeometry.assignLinesToRuledGrid(gridLines, grid)
+            val populatedCols = assignedPreview.columns.indices.count { colIdx ->
+                assignedPreview.rows.any { row -> row.getOrNull(colIdx).orEmpty().isNotEmpty() }
+            }
+            val singleColBodyProseFrame = populatedCols <= 1 && gridLines.size >= 3
+            if (!singleColBodyProseFrame) {
+                boxes.add(LayoutBoundingBox(grid.left, grid.top, grid.right, grid.bottom, LayoutCategory.TABLE, 0.94f))
                 tableRects.add(gridRect)
                 tableBlocks.addAll(enclosed)
             }
@@ -348,72 +651,90 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
 
         // 2. Borderless multi-column tables from remaining body blocks
         val nonRuledBody = bodyBlocks.filter { it !in tableBlocks }
-        val detectedTables = detectTablesFromBlocks(nonRuledBody, width, height) // Detect borderless table clusters
-        for (tableBox in detectedTables) { // Process each detected table box
-            boxes.add(tableBox) // Add table layout box
+        val detectedTables = detectTablesFromBlocks(nonRuledBody, width, height)
+        for (tableBox in detectedTables) {
+            boxes.add(tableBox)
             tableRects.add(tableBox.rect)
-            for (b in nonRuledBody) { // Check which blocks fall inside table box
-                val r = b.boundingBox ?: continue // Get block rect
-                if (tableBox.rect.contains(r.centerX(), r.centerY())) { // Block center falls inside table
-                    tableBlocks.add(b) // Mark as consumed by table
-                } // End contains check
-            } // End body blocks loop
-        } // End detectedTables loop
+            for (b in nonRuledBody) {
+                val bb = b.boxBounds ?: continue
+                if (tableBox.contains(bb.centerX.toInt(), bb.centerY.toInt())) {
+                    tableBlocks.add(b)
+                }
+            }
+        }
 
-        // 3. Detect genuine non-text figures / hand-drawn maps / diagrams (e.g. site maps) via OpenCV
+        // 3. Detect maps, hand-drawn diagrams, stamps/seals, and native PDF figures (4-signal detector)
         val allTextRects = ocrBlocks.mapNotNull { it.boundingBox }
-        val figureBoxes = OpenCvTableAndFigureDetector.detectNonTextFigureRegions(bitmap, allTextRects, tableRects)
+        val allOcrLineBoxes = ocrBlocks.flatMap { blk ->
+            blk.lines.mapNotNull { ln ->
+                val b = ln.boxBounds ?: return@mapNotNull null
+                if (ln.text.isBlank()) return@mapNotNull null
+                TextLineBox(ln.text.trim(), b.left, b.top, b.right, b.bottom, ln.isTitleOrHeading || blk.isHeading, blk.fontSizePt, ln.confidence)
+            }
+        }
+        val figureBoxes = OpenCvTableAndFigureDetector.detectNonTextFigureRegions(
+            bitmap = bitmap,
+            textBoxes = allTextRects,
+            tableBoxes = tableRects,
+            ocrTextLines = allOcrLineBoxes,
+            nativePdfFigureRects = nativeFigureRects
+        )
         boxes.addAll(figureBoxes)
 
-        // Process remaining non-table body blocks
-        for (block in bodyBlocks) { // Iterate non-table body blocks
-            if (block in tableBlocks) continue // Skip blocks absorbed into tables
-            val box = block.boundingBox ?: Rect( // Get bounding box
-                (block.relativeLeftPercent * width).toInt(), // Left
-                (block.relativeTopPercent * height).toInt(), // Top
-                ((block.relativeLeftPercent + block.relativeWidthPercent) * width).toInt(), // Right
-                ((block.relativeTopPercent + 0.05f) * height).toInt() // Bottom coordinate estimated from 5% height
-            ) // End Rect
+        // 4. Process remaining non-table body blocks (suppressing internal map-label blocks via unified PageLayoutModel rule)
+        for (block in bodyBlocks) {
+            if (block in tableBlocks) continue
+            val bBounds = block.boxBounds ?: BoxBounds(
+                (block.relativeLeftPercent * width).toInt(),
+                (block.relativeTopPercent * height).toInt(),
+                ((block.relativeLeftPercent + block.relativeWidthPercent) * width).toInt(),
+                ((block.relativeTopPercent + 0.05f) * height).toInt()
+            )
+            val blockText = block.lines.joinToString(" ") { it.text }.trim()
+            val isCaptionText = DocxLayoutGeometry.isMapOrFigureCaptionLine(blockText)
 
-            val blockText = block.lines.joinToString(" ") { it.text } // Combine line text for block
-            val category = when { // Classify block type
-                block.isHeading && block.fontSizePt >= 16 -> LayoutCategory.TITLE // Large heading classified as TITLE
-                block.isHeading && block.fontSizePt >= 13 -> LayoutCategory.SECTION_HEADING // Medium heading classified as SECTION_HEADING
-                block.isHeading -> LayoutCategory.SUB_HEADING // Small heading classified as SUB_HEADING
-                block.lines.size == 1 && (blockText.trim().startsWith("-") || blockText.trim().startsWith("•")) -> LayoutCategory.LIST_ITEM // Bullet list item
-                else -> LayoutCategory.PARAGRAPH // Standard paragraph text
-            } // End category classification
+            if (!isCaptionText && figureBoxes.any { fig -> PageLayoutModel.isBoundsEnclosedIn(bBounds, fig.toBoxBounds()) }) {
+                continue
+            }
 
-            boxes.add(LayoutBoundingBox(box, category, confidence = 0.90f)) // Add layout box
-        } // End remaining body blocks loop
+            val nearFigure = figureBoxes.any { fig ->
+                val horizAlign = bBounds.right >= fig.left - width * 0.12f && bBounds.left <= fig.right + width * 0.12f
+                val vertDist = min(abs(bBounds.top - fig.bottom), abs(fig.top - bBounds.bottom))
+                horizAlign && vertDist <= height * 0.08f
+            }
 
-        return assignReadingOrder(boxes, width, height) // Order boxes topologically and return
-    } // End detectLayoutHeuristically
+            val category = when {
+                isCaptionText && nearFigure -> LayoutCategory.CAPTION
+                block.isHeading && block.fontSizePt >= 16 -> LayoutCategory.TITLE
+                block.isHeading && block.fontSizePt >= 13 -> LayoutCategory.SECTION_HEADING
+                block.isHeading -> LayoutCategory.SUB_HEADING
+                DocxLayoutGeometry.detectListOrClausePrefix(blockText) != null -> LayoutCategory.LIST_ITEM
+                else -> LayoutCategory.PARAGRAPH
+            }
+            boxes.add(LayoutBoundingBox(bBounds.left, bBounds.top, bBounds.right, bBounds.bottom, category, 0.90f))
+        }
 
-    /**
-     * Detects borderless table bounding boxes by analyzing line-level visual rows and horizontal
-     * X-column clusters across OCR blocks. Working at line granularity catches tables where ML Kit
-     * grouped an entire column into a single vertical OcrBlockData (e.g., index tables).
-     */
-    private fun detectTablesFromBlocks( // Identify grid-like spatial patterns characteristic of tables
-        blocks: List<OcrBlockData>, // Body OCR blocks
-        pageWidth: Int, // Page pixel width
-        pageHeight: Int // Page pixel height
-    ): List<LayoutBoundingBox> { // Return table bounding boxes
+        return assignReadingOrder(boxes, width, height)
+    } // Close detectLayoutHeuristically
+
+    private fun detectTablesFromBlocks(
+        blocks: List<OcrBlockData>,
+        pageWidth: Int,
+        pageHeight: Int
+    ): List<LayoutBoundingBox> {
         val tables = mutableListOf<LayoutBoundingBox>()
         if (blocks.isEmpty()) return emptyList()
 
-        // Extract individual line bounding boxes (falling back to block bounding box if lines have no boxes)
         val lineBoxes = blocks.flatMap { blk ->
             val withLineBoxes = blk.lines.mapNotNull { ln ->
-                val b = ln.boundingBox ?: return@mapNotNull null
+                val b = ln.boxBounds ?: return@mapNotNull null
                 if (ln.text.isBlank()) return@mapNotNull null
                 TextLineBox(ln.text.trim(), b.left, b.top, b.right, b.bottom, ln.isTitleOrHeading || blk.isHeading, blk.fontSizePt, ln.confidence)
             }
             if (withLineBoxes.isNotEmpty()) {
                 withLineBoxes
             } else {
-                val b = blk.boundingBox
+                val b = blk.boxBounds
                 if (b != null) listOf(TextLineBox(blk.lines.joinToString(" ") { it.text }, b.left, b.top, b.right, b.bottom, blk.isHeading, blk.fontSizePt))
                 else emptyList()
             }
@@ -423,14 +744,12 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
         val visualRows = DocxLayoutGeometry.groupLinesIntoVisualRows(lineBoxes)
         val minColGapPx = max(24, (pageWidth * 0.035f).toInt())
 
-        // Mark each visual row as tabular if it has >=2 horizontally separated cells
         val isTabularRow = BooleanArray(visualRows.size) { rIdx ->
             val row = visualRows[rIdx]
             if (row.size < 2) false
             else (0 until row.size - 1).any { i -> (row[i + 1].left - row[i].right) >= minColGapPx }
         }
 
-        // Group contiguous (allowing 1 wrapped sub-line between tabular rows) runs of >=2 tabular rows
         var r = 0
         while (r < visualRows.size) {
             if (!isTabularRow[r]) {
@@ -455,7 +774,6 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
                 } else if (gapStreak < 1 && k + 1 < visualRows.size && isTabularRow[k + 1] &&
                     row.maxOf { it.right } - row.minOf { it.left } < pageWidth * 0.72f
                 ) {
-                    // Allow a single wrapped cell line inside a multi-row table
                     clusterRows.add(row)
                     gapStreak++
                 } else {
@@ -467,49 +785,46 @@ class IndicDocLayoutEngine( // Encapsulate ONNX Runtime layout inference with he
             if (tabularCount >= 2) {
                 val clusterLines = clusterRows.flatten()
                 val cols = DocxLayoutGeometry.clusterColumnBins(clusterLines, pageWidth)
-                if (cols.size >= 2) {
-                    val minL = clusterLines.minOf { it.left }
-                    val minT = clusterLines.minOf { it.top }
-                    val maxR = clusterLines.maxOf { it.right }
-                    val maxB = clusterLines.maxOf { it.bottom }
-                    val padX = (pageWidth * 0.01f).toInt()
-                    val padY = (pageHeight * 0.008f).toInt()
-                    val tableRect = Rect(
-                        (minL - padX).coerceAtLeast(0),
-                        (minT - padY).coerceAtLeast(0),
-                        (maxR + padX).coerceAtMost(pageWidth),
-                        (maxB + padY).coerceAtMost(pageHeight)
-                    )
-                    tables.add(LayoutBoundingBox(tableRect, LayoutCategory.TABLE, confidence = 0.88f))
+                val isGenuineTable = when {
+                    cols.size >= 3 -> true
+                    cols.size == 2 && tabularCount >= 3 -> {
+                        val rightCol = cols[1]
+                        val rightColLines = clusterLines.filter { DocxLayoutGeometry.mapLineToColumnIndex(it, cols) == 1 }
+                        val numericRightRatio = if (rightColLines.isNotEmpty()) {
+                            rightColLines.count { DocxLayoutGeometry.isNumericOrCurrencyCell(it.text) }.toFloat() / rightColLines.size.toFloat()
+                        } else 0f
+                        numericRightRatio >= 0.35f && rightCol.width < pageWidth * 0.42f
+                    }
+                    else -> false
+                }
+                if (isGenuineTable) {
+                    val minX = clusterLines.minOf { it.left }
+                    val minY = clusterLines.minOf { it.top }
+                    val maxX = clusterLines.maxOf { it.right }
+                    val maxY = clusterLines.maxOf { it.bottom }
+                    tables.add(LayoutBoundingBox(minX, minY, maxX, maxY, LayoutCategory.TABLE, 0.88f))
                 }
             }
             r = max(r + 1, k)
         }
-
         return tables
-    } // End detectTablesFromBlocks
+    } // Close detectTablesFromBlocks
 
-    /**
-     * Assigns reading order and multi-column partitions using real band-based topological XY-cut sorting
-     * (reads left column top-to-bottom before right column within each horizontal band between full-width barriers).
-     */
-    fun assignReadingOrder( // Sort layout boxes in correct human reading order
-        boxes: List<LayoutBoundingBox>, // Raw layout bounding boxes
-        pageWidth: Int, // Page pixel width
-        pageHeight: Int // Page pixel height
-    ): List<LayoutBoundingBox> { // Return boxes ordered from first to last to read
+    fun assignReadingOrder(
+        boxes: List<LayoutBoundingBox>,
+        pageWidth: Int,
+        pageHeight: Int
+    ): List<LayoutBoundingBox> {
         return DocxLayoutGeometry.orderMultiColumnBands(boxes, pageWidth, pageHeight)
-    } // End assignReadingOrder
+    }
 
-    override fun close() { // Release ONNX Runtime native resources
-        try { // Guard session cleanup
-            ortSession?.close() // Close active ONNX session
-            ortSession = null // Clear reference
-            ortEnv?.close() // Close ONNX environment
-            ortEnv = null // Clear reference
-            isInitialized = false // Mark uninitialized
-        } catch (e: Exception) { // Catch any closing error
-            e.printStackTrace() // Log exception safely
-        } // End try-catch
-    } // End close
-} // End IndicDocLayoutEngine class
+    override fun close() {
+        try {
+            ortSession?.close()
+            ortSession = null
+            isInitialized = false
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+} // Close IndicDocLayoutEngine

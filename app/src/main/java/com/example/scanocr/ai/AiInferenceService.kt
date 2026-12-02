@@ -1,22 +1,23 @@
-@file:Suppress("DEPRECATION") // Suppress MediaPipe Tasks GenAI LlmInference deprecation notice for legacy .task fallback
-
 package com.example.scanocr.ai // Declare on-device AI inference engine package
 
 import android.app.ActivityManager // Inspect device RAM before allocating LiteRT-LM weights
-import android.content.Context // Android Context for initializing LiteRT-LM and MediaPipe runtime sessions
+import android.content.Context // Android Context for cache directory and LiteRT-LM delegates
 import android.graphics.Bitmap // Android Bitmap for cropping low-confidence regions for VLM Vision
 import android.graphics.Rect // Pixel-space bounding boxes of OCR blocks and lines
 import android.os.Build // Android Build properties to detect emulator vs physical GPU/NPU hardware
 import android.util.Log // Diagnostic logging for on-device multimodal OCR pipeline
 import com.example.scanocr.DetectedLanguage // Detected document language/script
-import com.example.scanocr.ImageProcessor // Local illumination flattening and framing for VLM crops
+import com.example.scanocr.ImageProcessor // Fallback illumination helper
 import com.example.scanocr.OcrResult // Structured OCR output with spatial layout blocks and pipeline trace
 import com.example.scanocr.conversion.IndicOrthographicCorrector // Confidence-gated Devanagari orthographic corrector
+import com.example.scanocr.conversion.PageLayoutModel // Shared single-pass layout IR (figure & table boundaries)
 import com.example.scanocr.data.OcrBlockData // Spatial paragraph block layout model
 import com.example.scanocr.data.OcrLineData // Line-level text, bounding box, confidence, and provenance model
 import com.example.scanocr.data.TextAlignmentType // Paragraph horizontal alignment enum
 import com.example.scanocr.ocr.BoxBounds // Platform-independent bounding box geometry
-import com.example.scanocr.ocr.CropEscalationPlanner // Low-confidence strip grouping & VLM output validator
+import com.example.scanocr.ocr.CropEscalationPlanner // Layout-aware strip planner & VLM output validator
+import com.example.scanocr.ocr.MlKitGeometryMath // Composite hypothesis quality scorer for VLM acceptance gating
+import com.example.scanocr.ocr.MlKitImageConditioner // Blue-ink VLM crop conditioner & missed-ink-zone detector
 import com.example.scanocr.ocr.OcrEngineSource // Canonical engine provenance constants
 import com.example.scanocr.ocr.OcrLineCandidate // Line descriptor mapped to parent ML Kit block & line indices
 import com.example.scanocr.ocr.OcrPipelineTrace // Per-page pipeline trace counters
@@ -28,38 +29,39 @@ import com.google.ai.edge.litertlm.Engine // LiteRT-LM on-device multimodal engi
 import com.google.ai.edge.litertlm.EngineConfig // LiteRT-LM engine configuration
 import com.google.ai.edge.litertlm.SamplerConfig // LiteRT-LM deterministic decoding sampler configuration
 import com.google.ai.edge.litertlm.ThinkingConfig // LiteRT-LM thinking toggle for models that expose thinking channels
-import com.google.mediapipe.tasks.genai.llminference.LlmInference // Legacy MediaPipe GenAI runtime for <2 GB .task bundles
 import kotlinx.coroutines.Dispatchers // Coroutine Dispatchers for background compute offloading
 import kotlinx.coroutines.sync.Mutex // Coroutine Mutex to serialize concurrent native inference calls
 import kotlinx.coroutines.sync.withLock // Exception-safe mutex acquisition
 import kotlinx.coroutines.withContext // Offload generation off the main UI thread
 import java.io.ByteArrayOutputStream // In-memory PNG encoder for LiteRT-LM Content.ImageBytes
-import java.io.File // Verified local model bundle file on disk
+import java.io.File // Verified local .litertlm model bundle file on disk
 import java.util.Locale // Locale-invariant string normalization
 import kotlin.math.max // Coordinate clamping
 import kotlin.math.roundToInt // Coordinate rescaling
 
 /**
  * AiInferenceService coordinates 100% on-device multimodal inference with compact (<2 GB)
- * Vision-Language Models (Qwen2-VL 2B, InternVL3.5 2B / 1B, Apple FastVLM 0.5B) via Google
- * LiteRT-LM (`.litertlm`) with legacy MediaPipe GenAI (`.task`) support.
+ * Vision-Language Models (Qwen2-VL 2B, InternVL3.5 2B / 1B, Apple FastVLM 0.5B) strictly via
+ * **Google LiteRT-LM (`.litertlm`)** — zero cloud, zero PaddleOCR, zero legacy MediaPipe bloat.
  *
- * Structure-Preserving On-Device Hybrid OCR Architecture (Zero Cloud, Zero PaddleOCR):
- * - Stage 1: Google ML Kit (Devanagari + Latin) preserving native spatial paragraph blocks,
- *   alignment, justification, and real per-line confidence scores.
- * - Stage 2: Compact (<2 GB) LiteRT-LM Vision escalation ONLY on low-confidence / malformed /
- *   handwritten line strips (grouped 1..5 lines per strip), patched IN-PLACE inside ML Kit's
- *   original paragraph blocks so Word document formatting stays completely intact.
- * - Stage 3: Confidence-gated IndicOrthographicCorrector + expanded Hindi/Marathi lexicon polish.
+ * Structure-Preserving On-Device Hybrid OCR Architecture:
+ * - Stage 1: Google ML Kit OCR Architecture preserving native `OcrBlockData` paragraphs, alignment,
+ *   calibrated font sizes, and real per-line confidence scores.
+ * - Stage 2: Layout-aware `<2 GB` Vision escalation on low-confidence / malformed / cursive strips
+ *   (strictly skipping map/figure interiors & respecting table column boundaries!), plus **Missed
+ *   Handwritten Ink Zone** recovery for cursive handwriting ML Kit failed to box at all.
+ * - Stage 3: Quality-gated in-place patching (NEVER blanking trailing ML Kit lines or overwriting
+ *   higher-quality ML Kit readings!) with single-pass orthographic polish.
  */
-class AiInferenceService( // AutoCloseable multimodal inference wrapper around local <2 GB VLM weights
-    private val context: Context, // Application context for cache directory and LiteRT-LM delegates
-    private val modelFile: File, // Validated local .litertlm or .task weights file on disk
-    val modelType: AiModelType = AiModelType.QWEN2_VL_2B // Active compact (<2 GB) VLM configuration
-) : AutoCloseable { // Implement AutoCloseable for deterministic native memory cleanup
+class AiInferenceService( // AutoCloseable multimodal LiteRT-LM inference wrapper
+    private val context: Context,
+    private val modelFile: File,
+    val modelType: AiModelType = AiModelType.QWEN2_VL_2B
+) : AutoCloseable { // Open AiInferenceService
 
-    companion object { // Process-wide hardware flags, prompt constants, and pure sanitization helpers
+    companion object {
         private const val TAG = "ScanOCR_Pipeline"
+        private const val HANDWRITING_TRUST_VLM_CUTOFF = 0.58f // Always trust validated VLM over <0.58 unreadable ML Kit handwriting
 
         private const val SYSTEM_OCR_INSTRUCTION =
             "You are a precise optical character recognition (OCR) engine for scanned Indian documents " +
@@ -68,7 +70,7 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 "Preserve all Devanagari matras, nuktas, half-consonants (conjuncts), numerals, and punctuation. " +
                 "Never translate, summarize, explain, or apologize. Output ONLY the exact transcribed text."
 
-        private val IS_EMULATOR: Boolean by lazy { // Evaluate emulator hardware fingerprint once per app process
+        private val IS_EMULATOR: Boolean by lazy {
             Build.HARDWARE.contains("goldfish") ||
                 Build.HARDWARE.contains("ranchu") ||
                 Build.MODEL.contains("google_sdk") ||
@@ -77,7 +79,6 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 Build.FINGERPRINT.startsWith("generic")
         }
 
-        /** Checks if a script is compatible with AI OCR (English and Devanagari Hindi, Marathi, Sanskrit). */
         fun isAiOcrCompatibleScript(detectedLang: String?): Boolean {
             if (detectedLang.isNullOrBlank()) return true
             val lower = detectedLang.lowercase(Locale.ROOT)
@@ -87,7 +88,6 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 lower.contains("en") || lower.contains("hi") || lower.contains("mr") || hasDevanagari
         }
 
-        /** Identifies non-compatible Indic scripts (Gujarati, Bangla, Kannada, Tamil, Telugu). */
         fun isNonCompatibleScript(detectedLang: String?): Boolean {
             if (detectedLang.isNullOrBlank()) return false
             val lower = detectedLang.lowercase(Locale.ROOT)
@@ -103,15 +103,10 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 lower.contains("ta") || lower.contains("te") || hasNonCompatibleScript
         }
 
-        /**
-         * Sanitizes raw output generated by local AI models:
-         * strips `<thought>` blocks, ChatML markers, prompt echoes, markdown fences, and label prefixes.
-         */
         fun sanitizeAiOutput(rawResponse: String?): String {
             if (rawResponse.isNullOrBlank()) return ""
             var text = rawResponse.trim()
 
-            // Strip thinking tags (<thought> or Qwen3/InternVL <think>) if any leaked into text output
             text = text.replace(Regex("<thought>[\\s\\S]*?</thought>", RegexOption.IGNORE_CASE), "").trim()
             text = text.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "").trim()
             text = text.replace(Regex("<\\|thought\\|>[\\s\\S]*?<\\|/thought\\|>", RegexOption.IGNORE_CASE), "").trim()
@@ -121,7 +116,6 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
             } else if (text.contains("<|assistant|>")) {
                 text = text.substringAfter("<|assistant|>").trim()
             }
-
             if (text.contains("<|im_end|>")) {
                 text = text.substringBefore("<|im_end|>").trim()
             }
@@ -139,24 +133,13 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
 
             if (isPromptEcho) return ""
 
-            if (text.startsWith("```")) {
-                text = text.substringAfter("\n", text.removePrefix("```")).trim()
-            }
-            if (text.endsWith("```")) {
-                text = text.removeSuffix("```").trim()
-            }
+            if (text.startsWith("```")) text = text.substringAfter("\n", text.removePrefix("```")).trim()
+            if (text.endsWith("```")) text = text.removeSuffix("```").trim()
 
             val prefixesToStrip = listOf(
-                "Reconciled Format-Accurate Output:",
-                "Reconciled Output:",
-                "Here is the transcription:",
-                "Here is the transcribed text:",
-                "Transcribed text:",
-                "Transcription:",
-                "OCR Output:",
-                "Text:",
-                "Output:",
-                "OCR:"
+                "Reconciled Format-Accurate Output:", "Reconciled Output:", "Here is the transcription:",
+                "Here is the transcribed text:", "Transcribed text:", "Transcription:",
+                "OCR Output:", "Text:", "Output:", "OCR:"
             )
             for (prefix in prefixesToStrip) {
                 if (text.startsWith(prefix, ignoreCase = true)) {
@@ -167,9 +150,70 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         }
 
         /**
+         * Pure-JVM quality-gated VLM line applier (100% unit-testable!):
+         * 1. **NEVER blanks out trailing ML Kit lines** (`text = ""`) when VLM emits fewer lines than
+         *    `slotIndices` — unmatched trailing ML Kit lines stay safely preserved!
+         * 2. **Quality-gates every line replacement**: accepts VLM text ONLY when ML Kit confidence was
+         *    very weak (`< 0.58f`, unreadable handwriting) OR VLM's composite akshara + lexicon score
+         *    beats ML Kit's score! Returns count of lines genuinely upgraded.
+         */
+        fun applyValidatedVlmLinesToStrip( // Quality-gated non-destructive VLM line merger
+            lines: MutableList<OcrLineCandidate>,
+            slotIndices: List<Int>,
+            vlmLines: List<String>
+        ): Int {
+            if (slotIndices.isEmpty() || vlmLines.isEmpty()) return 0
+            val vlmConf = 0.91f
+            var acceptedCount = 0
+
+            fun tryAcceptSlot(slotIdx: Int, rawVlmText: String) {
+                val orig = lines[slotIdx]
+                val polished = IndicOrthographicCorrector.correctText(rawVlmText.trim(), vlmConf)
+                if (polished.isBlank()) return
+                val origScore = MlKitGeometryMath.scoreLineHypothesis(orig.text, orig.confidence)
+                val vlmScore = MlKitGeometryMath.scoreLineHypothesis(polished, vlmConf)
+                val shouldAccept = orig.text.isBlank() ||
+                    orig.confidence < HANDWRITING_TRUST_VLM_CUTOFF ||
+                    vlmScore >= origScore - 0.01f
+                if (shouldAccept) {
+                    lines[slotIdx] = orig.copy(
+                        text = polished,
+                        confidence = max(orig.confidence, vlmConf),
+                        engineSource = OcrEngineSource.VLM_VISION
+                    )
+                    acceptedCount++
+                }
+            }
+
+            if (vlmLines.size == slotIndices.size) {
+                for (k in slotIndices.indices) {
+                    tryAcceptSlot(slotIndices[k], vlmLines[k])
+                }
+                return acceptedCount
+            }
+
+            if (vlmLines.size < slotIndices.size) {
+                // SAFE NON-DESTRUCTIVE FIX: Apply matched prefix lines only and KEEP remaining ML Kit lines intact!
+                // Never blank out (text = "") trailing slots!
+                for (k in vlmLines.indices) {
+                    tryAcceptSlot(slotIndices[k], vlmLines[k])
+                }
+                return acceptedCount
+            }
+
+            // More VLM lines than ML Kit slots: map 1-to-1 for prefix and join tail into last slot
+            for (k in 0 until slotIndices.size - 1) {
+                tryAcceptSlot(slotIndices[k], vlmLines[k])
+            }
+            val tailJoined = vlmLines.subList(slotIndices.size - 1, vlmLines.size).joinToString(" ")
+            tryAcceptSlot(slotIndices.last(), tailJoined)
+            return acceptedCount
+        } // Close applyValidatedVlmLinesToStrip
+
+        /**
          * Pure-JVM helper that patches VLM-upgraded line candidates IN-PLACE inside ML Kit's
-         * original [sourceBlocks] so paragraph boundaries, alignment, justification, headings,
-         * and calibrated font sizes stay 100% intact (eliminating text-box fragmentation).
+         * original [sourceBlocks] preserving paragraph boundaries, alignment, justification,
+         * headings, and calibrated font sizes (zero text-box fragmentation).
          */
         fun patchEscalatedLinesInPlace(
             sourceBlocks: List<OcrBlockData>,
@@ -190,9 +234,9 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 val patchedLines = ArrayList<OcrLineData>(block.lines.size)
                 for ((lIdx, origLine) in block.lines.withIndex()) {
                     val patch = linePatches[lIdx]
-                    if (patch == null) {
+                    if (patch == null || patch.text.isBlank()) {
                         patchedLines.add(origLine)
-                    } else if (patch.text.isNotBlank()) {
+                    } else {
                         val polished = IndicOrthographicCorrector.correctText(patch.text, patch.confidence)
                         val lastCh = if (polished.isNotEmpty()) polished[polished.length - 1] else '\u0000'
                         val endsPunc = lastCh == '.' || lastCh == '?' || lastCh == '!' ||
@@ -202,30 +246,29 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                                 text = polished,
                                 endsWithPunctuation = endsPunc,
                                 confidence = patch.confidence,
-                                engineSource = OcrEngineSource.VLM_VISION
+                                engineSource = OcrEngineSource.VLM_VISION,
+                                isOrthographicallyPolished = true
                             )
                         )
                     }
-                    // When patch.text is blank (VLM collapsed two fragmented sub-lines into one), drop the surplus empty slot cleanly
                 }
                 if (patchedLines.isEmpty()) block else block.copy(lines = patchedLines)
             }
         }
     } // Close companion object
 
-    private val imageProcessor = ImageProcessor() // Reusable helper for VLM crop shadow-flattening & padding
-    private var liteRtEngine: Engine? = null // Active Google LiteRT-LM multimodal engine (.litertlm)
-    private var llmInference: LlmInference? = null // Legacy MediaPipe GenAI session handle (<2 GB .task)
-    private var hasVisionCapability: Boolean = false // True when active backend accepts multimodal image crops
-    private val inferenceMutex = Mutex() // Serialize native engine access safely across coroutines
-    var activeBackend: String = "Initializing" // Human-readable hardware backend status string
+    private val imageProcessor = ImageProcessor()
+    private var liteRtEngine: Engine? = null
+    private var hasVisionCapability: Boolean = false
+    private val inferenceMutex = Mutex()
+    var activeBackend: String = "Initializing"
         private set
 
     init {
         initEngine()
     }
 
-    private fun initEngine() { // Inspect binary header once and initialize LiteRT-LM or legacy MediaPipe backend
+    private fun initEngine() { // Validate 'LITERTLM' magic header and initialize LiteRT-LM multimodal engine
         val fileLength = if (modelFile.exists()) modelFile.length() else 0L
         if (fileLength < 1000L) {
             activeBackend = "File Not Found or Incomplete"
@@ -245,119 +288,60 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
             header[4] == 'R'.code.toByte() && header[5] == 'T'.code.toByte() &&
             header[6] == 'L'.code.toByte() && header[7] == 'M'.code.toByte()
 
-        val isTaskZip = bytesRead >= 4 &&
-            header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
-            header[2] == 0x03.toByte() && header[3] == 0x04.toByte() &&
-            fileLength < 2_147_483_648L
-
-        if (!isLitertLm && !isTaskZip) {
-            activeBackend = "Unsupported Format (Requires .litertlm or <2 GB .task)"
+        if (!isLitertLm) {
+            activeBackend = "Unsupported Format (Requires .litertlm)"
             return
         }
 
-        if (isLitertLm) {
-            initLiteRtLmEngine()
-            return
-        }
-
-        initLegacyMediaPipeTaskEngine()
+        initLiteRtLmEngine()
     } // Close initEngine
 
-    private fun resolveLiteRtCacheDir(): String { // Guard against XNNPACK disk-cache ENOSPC SIGABRT on low-storage devices
-        val cacheDirFile = context.cacheDir
-        val requiredFreeBytes = max(modelFile.length() + 1_073_741_824L, 2_147_483_648L) // Model size + 1 GiB safety margin
-        val hasExistingCache = cacheDirFile.listFiles()?.any { file ->
-            file.name.startsWith(modelFile.name) && file.name.endsWith(".xnnpack_cache") && file.length() > 100_000_000L
-        } == true
-        val usableBytes = try {
-            cacheDirFile.usableSpace
+    private fun initLiteRtLmEngine() {
+        val totalRamGb = try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            memInfo.totalMem / (1024L * 1024L * 1024L)
         } catch (_: Exception) {
-            0L
+            6L
         }
-        return if (hasExistingCache || usableBytes >= requiredFreeBytes) {
-            cacheDirFile.absolutePath
-        } else {
-            // Reclaim any partial stale XNNPACK cache files and run in-memory without writing multi-GB cache to disk
-            cacheDirFile.listFiles()?.forEach { file ->
-                if (file.name.endsWith(".xnnpack_cache")) {
-                    file.delete()
-                }
+        val maxTokens = when {
+            totalRamGb <= 4L -> 768
+            totalRamGb <= 6L -> 1024
+            else -> 1536
+        }
+        val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val cacheDirFile = File(context.cacheDir, "litertlm_cache").apply { mkdirs() }
+        val cachePath = cacheDirFile.absolutePath
+
+        if (!IS_EMULATOR && !modelType.preferCpuVisionBackend) {
+            try {
+                val gpuConfig = EngineConfig(
+                    modelPath = modelFile.absolutePath,
+                    backend = Backend.GPU(),
+                    visionBackend = Backend.GPU(),
+                    maxNumTokens = maxTokens,
+                    maxNumImages = 1,
+                    cacheDir = cachePath
+                )
+                val engine = Engine(gpuConfig)
+                engine.initialize()
+                liteRtEngine = engine
+                hasVisionCapability = true
+                activeBackend = "${modelType.displayName} • LiteRT-LM GPU (Vision)"
+                Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "LiteRT-LM GPU+VisionGPU init failed, trying CPU vision backend: ${e.message}")
             }
-            Log.i(
-                TAG,
-                "LiteRT-LM low free storage (${usableBytes / (1024 * 1024)} MB free < " +
-                    "${requiredFreeBytes / (1024 * 1024)} MB required); using cacheDir=\":nocache\""
-            )
-            ":nocache"
-        }
-    } // Close resolveLiteRtCacheDir
-
-    private fun checkRamHeadroomForLiteRt(cachePath: String): String? { // Prevent Android lmkd SIGKILL on low-RAM devices
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
-        val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
-        val noDiskCache = cachePath == ":nocache"
-        // Compact (<2 GB) LiteRT-LM VLMs measured on Galaxy S26 / Pixel devices:
-        // e.g. Qwen2-VL 2B (1.78 GB) peaks at 0.77 GB GPU / 1.97 GB CPU; InternVL3.5 1B (820 MB) peaks ~1.2 GB.
-        val estimatedPeakRss = (modelFile.length() * if (noDiskCache) 1.55 else 1.20).toLong()
-        val requiredTotalRam = estimatedPeakRss + 1_932_735_283L // +1.8 GiB Android OS + lmkd reserve
-        val requiredAvailRam = estimatedPeakRss + 536_870_912L // +512 MiB live allocation margin
-        if (memInfo.totalMem < requiredTotalRam || memInfo.availMem < requiredAvailRam) {
-            val totalGb = String.format(Locale.US, "%.1f", memInfo.totalMem / 1_073_741_824.0)
-            val availGb = String.format(Locale.US, "%.1f", memInfo.availMem / 1_073_741_824.0)
-            val neededGb = String.format(Locale.US, "%.1f", requiredTotalRam / 1_073_741_824.0)
-            val hint = "try InternVL3.5 1B (782 MB) or close background apps"
-            Log.w(
-                TAG,
-                "Skipping ${modelType.displayName} LiteRT-LM init to avoid lmkd OOM: " +
-                    "total=${totalGb}GiB avail=${availGb}GiB need>=${neededGb}GiB (cachePath=$cachePath)"
-            )
-            return "Needs ≥${neededGb} GB RAM (${totalGb} GB device, ${availGb} GB free) — $hint"
-        }
-        return null
-    } // Close checkRamHeadroomForLiteRt
-
-    private fun initLiteRtLmEngine() { // Initialize official Google LiteRT-LM multimodal Engine (.litertlm)
-        val cachePath = resolveLiteRtCacheDir()
-        val ramError = checkRamHeadroomForLiteRt(cachePath)
-        if (ramError != null) {
-            liteRtEngine = null
-            hasVisionCapability = false
-            activeBackend = ramError
-            return
         }
 
-        val maxTokens = modelType.recommendedMaxTokens
-
-        if (!IS_EMULATOR) { // Try GPU acceleration first on physical ARM64 Android devices
-            // Models like InternVL3.5 have vision ops (BROADCAST_TO/GATHER_ND) that must run on CPU vision backend
-            if (!modelType.preferCpuVisionBackend) {
-                try {
-                    val gpuConfig = EngineConfig(
-                        modelPath = modelFile.absolutePath,
-                        backend = Backend.GPU(),
-                        visionBackend = Backend.GPU(),
-                        maxNumTokens = maxTokens,
-                        maxNumImages = 1,
-                        cacheDir = cachePath
-                    )
-                    val engine = Engine(gpuConfig)
-                    engine.initialize()
-                    liteRtEngine = engine
-                    hasVisionCapability = true
-                    activeBackend = "${modelType.displayName} • LiteRT-LM GPU (Vision)"
-                    Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
-                    return
-                } catch (e: Exception) {
-                    Log.w(TAG, "LiteRT-LM GPU vision init failed; retrying GPU text + CPU vision: ${e.message}")
-                }
-            }
-
+        if (!IS_EMULATOR) {
             try {
                 val mixedConfig = EngineConfig(
                     modelPath = modelFile.absolutePath,
                     backend = Backend.GPU(),
-                    visionBackend = Backend.CPU(),
+                    visionBackend = Backend.CPU(threadCount = cpuThreads),
                     maxNumTokens = maxTokens,
                     maxNumImages = 1,
                     cacheDir = cachePath
@@ -366,16 +350,15 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 engine.initialize()
                 liteRtEngine = engine
                 hasVisionCapability = true
-                activeBackend = "${modelType.displayName} • LiteRT-LM GPU/CPU (Vision)"
+                activeBackend = "${modelType.displayName} • LiteRT-LM GPU + CPU Vision"
                 Log.i(TAG, "Initialized $activeBackend from ${modelFile.name}")
                 return
-            } catch (e2: Exception) {
-                Log.w(TAG, "LiteRT-LM mixed backend failed; falling back to XNNPACK CPU: ${e2.message}")
+            } catch (e: Exception) {
+                Log.w(TAG, "LiteRT-LM mixed GPU/CPU init failed, falling back to CPU: ${e.message}")
             }
         }
 
-        try { // Universal XNNPACK CPU multimodal fallback (works on all ARM64 devices and x86_64 emulators)
-            val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        try {
             val cpuConfig = EngineConfig(
                 modelPath = modelFile.absolutePath,
                 backend = Backend.CPU(threadCount = cpuThreads),
@@ -399,113 +382,53 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         }
     } // Close initLiteRtLmEngine
 
-    private fun initLegacyMediaPipeTaskEngine() { // Fallback loader for <2 GB .task bundles
-        if (!IS_EMULATOR) {
-            try {
-                val gpuOptions = LlmInference.LlmInferenceOptions.builder()
-                    .setModelPath(modelFile.absolutePath)
-                    .setPreferredBackend(LlmInference.Backend.GPU)
-                    .setMaxTokens(2048)
-                    .build()
-                llmInference = LlmInference.createFromOptions(context, gpuOptions)
-                hasVisionCapability = false
-                activeBackend = "${modelType.displayName} • MediaPipe GPU (.task)"
-                return
-            } catch (e: Exception) {
-                Log.w(TAG, "MediaPipe GPU .task init failed: ${e.message}")
-            }
-        }
-
-        try {
-            val cpuOptions = LlmInference.LlmInferenceOptions.builder()
-                .setModelPath(modelFile.absolutePath)
-                .setPreferredBackend(LlmInference.Backend.CPU)
-                .setMaxTokens(2048)
-                .build()
-            llmInference = LlmInference.createFromOptions(context, cpuOptions)
-            hasVisionCapability = false
-            activeBackend = "${modelType.displayName} • MediaPipe CPU (.task)"
-        } catch (cpuException: Exception) {
-            cpuException.printStackTrace()
-            llmInference = null
-            hasVisionCapability = false
-            val cleanError = cpuException.localizedMessage
-                ?.replace("%s", "")
-                ?.replace("UNKNOWN:", "")
-                ?.lines()?.firstOrNull()
-                ?.trim() ?: "Engine initialization failed"
-            activeBackend = "Engine Error: $cleanError"
-        }
-    } // Close initLegacyMediaPipeTaskEngine
-
-    /** True when either the LiteRT-LM multimodal engine or legacy MediaPipe engine is actively loaded. */
     val isReady: Boolean
-        get() = liteRtEngine != null || llmInference != null
+        get() = liteRtEngine != null
 
-    /** True when the active on-device Gemma engine can directly inspect cropped document images. */
     val isVisionReady: Boolean
         get() = liteRtEngine != null && hasVisionCapability
 
-    /**
-     * Executes serialized on-device text generation (supports both LiteRT-LM and legacy MediaPipe).
-     */
     suspend fun generate(prompt: String): String = withContext(Dispatchers.Default) {
         inferenceMutex.withLock {
-            val rtEngine = liteRtEngine
-            if (rtEngine != null) {
-                return@withLock try {
-                    val convConfig = ConversationConfig(
-                        systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
-                        samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.0),
-                        maxOutputToken = 512,
-                        thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
-                    )
-                    rtEngine.createConversation(convConfig).use { conv ->
-                        val reply = conv.sendMessage(prompt)
-                        reply.contents.contents
-                            .filterIsInstance<Content.Text>()
-                            .joinToString("") { it.text }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "LiteRT-LM text generation failed: ${e.message}")
-                    ""
+            val rtEngine = liteRtEngine ?: return@withLock ""
+            try {
+                val convConfig = ConversationConfig(
+                    systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
+                    samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.0),
+                    maxOutputToken = 512,
+                    thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                )
+                rtEngine.createConversation(convConfig).use { conv ->
+                    val reply = conv.sendMessage(prompt)
+                    reply.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .joinToString("") { it.text }
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "LiteRT-LM text generation failed: ${e.message}")
+                ""
             }
-
-            val mpEngine = llmInference
-            if (mpEngine != null) {
-                return@withLock try {
-                    mpEngine.generateResponse(prompt)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    ""
-                }
-            }
-            ""
         }
     } // Close generate
 
     /**
-     * Executes genuine multimodal Vision-to-Text OCR on a cropped low-confidence line or multi-line
-     * strip using on-device Gemma 4 / Gemma 3n via Google LiteRT-LM.
-     *
-     * @param cropBitmap Tight cropped region from the high-resolution document image.
-     * @param ocrHint Optional moderate-confidence draft from fast OCR (null for messy handwriting).
-     * @param detectedLang Detected document language hint (Hindi / Marathi / English / Unknown).
-     * @param expectedLineCount Number of source text lines grouped inside this strip.
-     * @return Validated verbatim transcription, or `null` if vision is unavailable or output was rejected.
+     * Executes genuine multimodal Vision-to-Text OCR on a blue-ink-conditioned, slant-deskewed crop
+     * using the active compact (<2 GB) Google LiteRT-LM Vision model (`Qwen2-VL 2B`, `InternVL3.5 1B/2B`,
+     * or `Apple FastVLM 0.5B`).
      */
-    suspend fun transcribeImageCrop( // Real multimodal Gemma Vision OCR on a cropped strip
+    suspend fun transcribeImageCrop( // Multimodal <2 GB LiteRT-LM Vision crop OCR
         cropBitmap: Bitmap,
         ocrHint: String? = null,
         detectedLang: DetectedLanguage = DetectedLanguage.HINDI,
-        expectedLineCount: Int = 1
+        expectedLineCount: Int = 1,
+        lineAngleDegrees: Float = 0f,
+        previousPageContext: String = ""
     ): String? = withContext(Dispatchers.Default) {
         val rtEngine = liteRtEngine
         if (rtEngine == null || !hasVisionCapability || cropBitmap.isRecycled) return@withContext null
 
         val preparedCrop = try {
-            imageProcessor.prepareCropForVlm(cropBitmap) // Local shadow flatten + upscale tiny glyphs + 12px white border
+            MlKitImageConditioner.prepareCropForVlm(cropBitmap, lineAngleDegrees, imageProcessor)
         } catch (_: Exception) {
             cropBitmap
         }
@@ -516,7 +439,7 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 bos.toByteArray()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to PNG-encode crop for Gemma Vision: ${e.message}")
+            Log.w(TAG, "Failed to PNG-encode crop for ${modelType.displayName}: ${e.message}")
             return@withContext null
         } finally {
             if (preparedCrop !== cropBitmap && !preparedCrop.isRecycled) {
@@ -532,10 +455,18 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         }
 
         val prompt = buildString {
-            append("Transcribe all printed and handwritten text in this cropped document image verbatim, line by line, in ")
+            append("Transcribe all printed and handwritten text in this cropped document image verbatim in ")
             append(langLabel)
-            append(". Keep exact Devanagari matras, half-letters, numbers, and punctuation. ")
+            append(". ")
+            if (expectedLineCount >= 1) {
+                append("This crop contains approximately $expectedLineCount text line(s); preserve line breaks accurately (one line per newline). ")
+            }
+            append("Keep exact Devanagari matras, half-letters, numbers, and punctuation. ")
             append("Do NOT translate, explain, or add extra words. Output ONLY the exact transcribed text.")
+            if (previousPageContext.isNotBlank()) {
+                append("\nRead-only previous page context (for consistent party names/table headers; do NOT re-transcribe):\n")
+                append(previousPageContext.take(300))
+            }
             if (!ocrHint.isNullOrBlank()) {
                 append("\nRough OCR draft (trust the image pixels wherever the draft is wrong):\n")
                 append(ocrHint)
@@ -570,42 +501,92 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         }
     } // Close transcribeImageCrop
 
+    /**
+     * **Upgrade #1 (AI Mode)**: Ultra-concise 32-token zoomed numeric/date/citation verification
+     * query sent to the compact `<2 GB` LiteRT-LM VLM on a `96 px+` zoomed word crop.
+     */
+    suspend fun verifyZoomedNumericCrop( // 32-token VLM numeric/date/citation zoom verification
+        zoomCropBitmap: Bitmap,
+        suspectToken: String
+    ): String? = withContext(Dispatchers.Default) {
+        val rtEngine = liteRtEngine
+        if (rtEngine == null || !hasVisionCapability || zoomCropBitmap.isRecycled) return@withContext null
+
+        val pngBytes = try {
+            ByteArrayOutputStream(16_384).use { bos ->
+                zoomCropBitmap.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                bos.toByteArray()
+            }
+        } catch (_: Exception) {
+            return@withContext null
+        }
+
+        val prompt = "Read ONLY the exact digits, date, amount, or case number shown in this zoomed document crop. " +
+            "Initial OCR guessed: \"$suspectToken\". " +
+            "Output ONLY the exact characters visible in the crop (no explanation, no quotes, no markdown)."
+
+        inferenceMutex.withLock {
+            try {
+                val convConfig = ConversationConfig(
+                    systemInstruction = Contents.of(SYSTEM_OCR_INSTRUCTION),
+                    samplerConfig = SamplerConfig(topK = 10, topP = 0.9, temperature = 0.0),
+                    maxOutputToken = 32,
+                    thinkingConfig = if (modelType.supportsThinkingToggle) ThinkingConfig(enableThinking = false) else null
+                )
+                val rawReply = rtEngine.createConversation(convConfig).use { conv ->
+                    val multimodalContents = Contents.of(
+                        Content.ImageBytes(pngBytes),
+                        Content.Text(prompt)
+                    )
+                    val message = conv.sendMessage(multimodalContents)
+                    message.contents.contents
+                        .filterIsInstance<Content.Text>()
+                        .joinToString("") { it.text }
+                }
+                val cleaned = CropEscalationPlanner.sanitizeAndValidateVlmOutput(rawReply, expectedLineCount = 1)
+                    ?: return@withLock null
+                com.example.scanocr.ocr.NumericCitationVerifier.extractBestNumericToken(suspectToken, cleaned)
+            } catch (e: Exception) {
+                Log.w(TAG, "Numeric zoom verification failed for '$suspectToken': ${e.message}")
+                null
+            }
+        }
+    } // Close verifyZoomedNumericCrop
+
     fun sanitizeAiOutput(rawResponse: String?): String = Companion.sanitizeAiOutput(rawResponse)
     fun isAiOcrCompatibleScript(detectedLang: String?): Boolean = Companion.isAiOcrCompatibleScript(detectedLang)
     fun isNonCompatibleScript(detectedLang: String?): Boolean = Companion.isNonCompatibleScript(detectedLang)
 
     /**
      * Structure-Preserving On-Device Hybrid OCR Pipeline (Zero PaddleOCR, Zero Cloud):
-     * 1. Keeps Google ML Kit's native [OcrBlockData] paragraph blocks, alignment, justification,
-     *    headings, and calibrated typography intact (zero text-box fragmentation).
-     * 2. Identifies low-confidence / malformed-Devanagari / cursive-handwritten line crops via
-     *    [CropEscalationPlanner] and groups adjacent weak lines into 1..5 line strips.
-     * 3. Sends ONLY those cropped strips to the active <2 GB LiteRT-LM Vision model
-     *    (Qwen2-VL 2B, InternVL3.5 2B / 1B, or Apple FastVLM 0.5B).
-     * 4. Patches validated transcriptions IN-PLACE inside ML Kit's original blocks via
-     *    [patchEscalatedLinesInPlace] with confidence-gated [IndicOrthographicCorrector] polish.
+     * 1. Keeps Google ML Kit's native [OcrBlockData] blocks, alignment, headings, and calibrated sizes intact.
+     * 2. Uses [pageLayout] (when provided) to skip map/figure interiors & respect table column cuts.
+     * 3. Escalates weak/handwritten strips to `<2 GB` LiteRT-LM Vision with blue-ink + slant-deskewed crops,
+     *    applying **quality-gated, non-destructive** in-place patching (never blanking trailing lines!).
+     * 4. Detects **Missed Handwritten Ink Zones** where ML Kit produced zero boxes and recovers them via VLM!
      */
     suspend fun processTwoStageHybridOcr(
         bitmap: Bitmap,
         mlKitResult: OcrResult,
         detectedLang: DetectedLanguage = DetectedLanguage.UNKNOWN,
-        pageIndex: Int = 1
+        pageIndex: Int = 1,
+        pageLayout: PageLayoutModel? = null,
+        previousPageContext: String = ""
     ): OcrResult = withContext(Dispatchers.Default) {
         val startMs = System.currentTimeMillis()
         val imgW = bitmap.width.coerceAtLeast(1)
         val imgH = bitmap.height.coerceAtLeast(1)
 
-        // Coordinate scale factor from Stage 1 preprocessed image space back into source bitmap space
         val srcW = if (mlKitResult.imageWidth > 0) mlKitResult.imageWidth else imgW
         val srcH = if (mlKitResult.imageHeight > 0) mlKitResult.imageHeight else imgH
         val scaleX = imgW.toFloat() / srcW.toFloat()
         val scaleY = imgH.toFloat() / srcH.toFloat()
 
-        // 1. Collect ML Kit line candidates linked to their exact (blockIndex, lineIndex) slots
         val candidates = ArrayList<OcrLineCandidate>()
+        val candidateAngles = ArrayList<Float>()
         for ((bIdx, block) in mlKitResult.blocks.withIndex()) {
             for ((lIdx, line) in block.lines.withIndex()) {
-                val rect = line.boundingBox ?: block.boundingBox ?: continue
+                val rect = line.boxBounds ?: block.boxBounds ?: continue
                 val bounds = BoxBounds(
                     left = (rect.left * scaleX).roundToInt().coerceIn(0, imgW - 1),
                     top = (rect.top * scaleY).roundToInt().coerceIn(0, imgH - 1),
@@ -623,6 +604,7 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                         lineIndex = lIdx
                     )
                 )
+                candidateAngles.add(line.angle)
             }
         }
 
@@ -631,26 +613,27 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
             meanConfidence = if (candidates.isNotEmpty()) candidates.map { it.confidence }.average().toFloat() else 0f
         )
 
-        if (candidates.isEmpty()) {
-            val rawText = mlKitResult.fullText?.trim()
-            if (rawText.isNullOrBlank()) return@withContext mlKitResult
-            return@withContext OcrResult(
-                fullText = IndicOrthographicCorrector.correctText(rawText),
-                blocks = mlKitResult.blocks,
-                imageWidth = srcW,
-                imageHeight = srcH,
-                trace = baseTrace
-            )
-        }
+        val figureBounds = pageLayout?.figureBoxes?.map { it.toBoxBounds() }.orEmpty()
+        val tableBounds = pageLayout?.tableBoxes?.map { it.toBoxBounds() }.orEmpty()
+        val ruledGrids = pageLayout?.ruledGrids.orEmpty()
 
-        // 2. Stage 2: Compact (<2 GB) LiteRT-LM Vision escalation on low-confidence crops
         val mutableCandidates = candidates.toMutableList()
         var regionsAttempted = 0
         var regionsAccepted = 0
+        val recoveredMissedBlocks = mutableListOf<OcrBlockData>()
 
         if (isVisionReady && isAiOcrCompatibleScript(detectedLang.displayName)) {
-            val strips = CropEscalationPlanner.planStrips(mutableCandidates, imgW, imgH)
-            Log.i(TAG, "Stage 2 (${modelType.displayName} Vision): planned ${strips.size} crop strip(s) from ${mutableCandidates.size} ML Kit lines")
+            // Stage 2A: Layout-aware low-confidence strip escalation (skips figures, respects table columns!)
+            val strips = CropEscalationPlanner.planStrips(
+                lines = mutableCandidates,
+                pageWidth = imgW,
+                pageHeight = imgH,
+                figureBoxes = figureBounds,
+                tableBoxes = tableBounds,
+                ruledGrids = ruledGrids,
+                lineAngles = candidateAngles
+            )
+            Log.i(TAG, "Stage 2 (${modelType.displayName} Vision): planned ${strips.size} layout-safe strip(s) from ${mutableCandidates.size} ML Kit lines")
             for ((stripIdx, strip) in strips.withIndex()) {
                 val b = strip.cropBounds
                 if (b.width < 16 || b.height < 12) continue
@@ -667,38 +650,137 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                         cropBitmap = cropBmp,
                         ocrHint = strip.draftHint,
                         detectedLang = detectedLang,
-                        expectedLineCount = strip.lineIndices.size
+                        expectedLineCount = strip.lineIndices.size,
+                        lineAngleDegrees = strip.averageLineAngle,
+                        previousPageContext = previousPageContext
                     )
                 } finally {
                     if (!cropBmp.isRecycled) cropBmp.recycle()
                 }
                 val elapsedMs = System.currentTimeMillis() - t0
 
-                val accepted = !vlmText.isNullOrBlank() &&
-                    vlmText.lines().any { it.trim().isNotEmpty() }
+                val vlmLines = vlmText?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                val upgradedInStrip = if (vlmLines.isNotEmpty()) {
+                    applyValidatedVlmLinesToStrip(mutableCandidates, strip.lineIndices, vlmLines)
+                } else 0
+                if (upgradedInStrip > 0) regionsAccepted++
+
                 Log.i(
                     TAG,
                     "Stage 2 strip ${stripIdx + 1}/${strips.size}: lines=${strip.lineIndices.size}, " +
                         "crop=${b.width}x${b.height}, meanConf=${String.format(Locale.US, "%.2f", strip.meanConfidence)}, " +
-                        "accepted=$accepted, chars=${vlmText?.length ?: 0}, ms=$elapsedMs"
+                        "upgraded=$upgradedInStrip, ms=$elapsedMs"
                 )
-                if (accepted) {
-                    val vlmLines = vlmText!!.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                    if (vlmLines.isNotEmpty()) {
-                        regionsAccepted++
-                        applyVlmLinesToStrip(mutableCandidates, strip.lineIndices, vlmLines)
+            }
+
+            // Stage 2B: Missed Handwritten Ink Zone Recovery (recovers cursive handwriting ML Kit failed to box!)
+            val missedZones = MlKitImageConditioner.detectMissedInkZones(
+                pageBitmap = bitmap,
+                existingLineBoxes = mutableCandidates.map { it.bounds },
+                tableBoxes = tableBounds,
+                figureBoxes = figureBounds,
+                maxZones = 4
+            )
+            for (zone in missedZones) {
+                if (zone.width < 48 || zone.height < 18) continue
+                val zoneBmp = try {
+                    Bitmap.createBitmap(bitmap, zone.left, zone.top, zone.width, zone.height)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                regionsAttempted++
+                val estLines = max(1, (zone.height / 48).coerceIn(1, 4))
+                val vlmText = try {
+                    transcribeImageCrop(
+                        cropBitmap = zoneBmp,
+                        ocrHint = null,
+                        detectedLang = detectedLang,
+                        expectedLineCount = estLines
+                    )
+                } finally {
+                    if (!zoneBmp.isRecycled) zoneBmp.recycle()
+                }
+                val cleanLines = vlmText?.lines()?.map { IndicOrthographicCorrector.correctText(it.trim(), 0.90f) }
+                    ?.filter { it.length >= 2 }.orEmpty()
+                if (cleanLines.isNotEmpty()) {
+                    regionsAccepted++
+                    val lineH = max(16, zone.height / cleanLines.size)
+                    val ocrLines = cleanLines.mapIndexed { idx, txt ->
+                        val lt = zone.top + idx * lineH
+                        val lb = minOf(zone.bottom, lt + lineH)
+                        OcrLineData(
+                            text = txt,
+                            boundingBox = Rect(zone.left, lt, zone.right, lb),
+                            isTitleOrHeading = false,
+                            endsWithPunctuation = txt.endsWith(".") || txt.endsWith("।") || txt.endsWith("॥"),
+                            confidence = 0.89f,
+                            engineSource = OcrEngineSource.VLM_VISION,
+                            isOrthographicallyPolished = true
+                        )
                     }
+                    recoveredMissedBlocks.add(
+                        OcrBlockData(
+                            lines = ocrLines,
+                            boundingBox = zone.toRect(),
+                            alignment = TextAlignmentType.LEFT,
+                            isHeading = false,
+                            fontSizePt = 11,
+                            relativeTopPercent = zone.top.toFloat() / imgH.toFloat(),
+                            relativeLeftPercent = zone.left.toFloat() / imgW.toFloat(),
+                            relativeWidthPercent = zone.width.toFloat() / imgW.toFloat()
+                        )
+                    )
                 }
             }
         }
 
-        // 3. Patch ONLY accepted VLM lines IN-PLACE inside ML Kit's original blocks (zero text-box fragmentation!)
-        val finalBlocks = if (regionsAccepted > 0) {
+        val patchedBase = if (regionsAccepted > 0) {
             patchEscalatedLinesInPlace(mlKitResult.blocks, mutableCandidates)
         } else {
             mlKitResult.blocks
         }
-        val fullText = if (regionsAccepted > 0) {
+        var finalBlocks = if (recoveredMissedBlocks.isNotEmpty()) {
+            (patchedBase + recoveredMissedBlocks).sortedWith(
+                compareBy<OcrBlockData> { it.boxBounds?.top ?: 0 }.thenBy { it.boxBounds?.left ?: 0 }
+            )
+        } else {
+            patchedBase
+        }
+
+        // Stage 2C: Upgrade #1 — Zoomed Numeric, Date & Citation Self-Verification via <2 GB VLM (up to 4 low-conf tokens!)
+        var numericPatchedCount = 0
+        if (isVisionReady && isAiOcrCompatibleScript(detectedLang.displayName)) {
+            val suspects = com.example.scanocr.ocr.NumericCitationVerifier.findSuspectNumericWords(
+                blocks = finalBlocks,
+                confThreshold = com.example.scanocr.ocr.NumericCitationVerifier.VLM_WORD_CONF_THRESHOLD,
+                maxSuspects = 4
+            )
+            if (suspects.isNotEmpty()) {
+                val replacements = LinkedHashMap<com.example.scanocr.ocr.SuspectNumericWord, Pair<String, Float>>()
+                for (suspect in suspects) {
+                    val cropBounds = com.example.scanocr.ocr.NumericCitationVerifier.computePaddedZoomCropBounds(suspect.bounds, imgW, imgH)
+                    val zoomBmp = MlKitImageConditioner.prepareZoomedWordCrop(bitmap, cropBounds, minTargetHeightPx = 96, maxWidthPx = 640)
+                        ?: continue
+                    regionsAttempted++
+                    val verified = try {
+                        verifyZoomedNumericCrop(zoomBmp, suspect.text)
+                    } finally {
+                        if (!zoomBmp.isRecycled) zoomBmp.recycle()
+                    }
+                    if (verified != null && verified != suspect.text) {
+                        replacements[suspect] = Pair(verified, 0.93f)
+                        regionsAccepted++
+                    }
+                }
+                if (replacements.isNotEmpty()) {
+                    val (updated, cnt) = com.example.scanocr.ocr.NumericCitationVerifier.patchVerifiedNumericWordsInBlocks(finalBlocks, replacements)
+                    finalBlocks = updated
+                    numericPatchedCount = cnt
+                }
+            }
+        }
+
+        val fullText = if (regionsAccepted > 0 || recoveredMissedBlocks.isNotEmpty() || numericPatchedCount > 0) {
             finalBlocks
                 .map { block -> block.lines.joinToString("\n") { it.text } }
                 .filter { it.isNotBlank() }
@@ -723,7 +805,7 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
             TAG,
             "Page $pageIndex Hybrid OCR (${elapsed}ms): MLKit=${finalTrace.mlKitLineCount}, " +
                 "VlmStrips(${modelType.displayName})=${finalTrace.vlmRegionsAccepted}/${finalTrace.vlmRegionsAttempted}, " +
-                "meanConf=${String.format(Locale.US, "%.2f", finalTrace.meanConfidence)}"
+                "missedRecovered=${recoveredMissedBlocks.size}, meanConf=${String.format(Locale.US, "%.2f", finalTrace.meanConfidence)}"
         )
 
         OcrResult(
@@ -735,70 +817,6 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         )
     } // Close processTwoStageHybridOcr
 
-    /**
-     * Maps the VLM's transcribed lines back onto the strip's constituent line slots while preserving
-     * bounding box geometry and parent ML Kit block indices.
-     */
-    private fun applyVlmLinesToStrip(
-        lines: MutableList<OcrLineCandidate>,
-        slotIndices: List<Int>,
-        vlmLines: List<String>
-    ) {
-        if (slotIndices.isEmpty() || vlmLines.isEmpty()) return
-        val vlmConf = 0.93f
-
-        if (vlmLines.size == slotIndices.size) {
-            for (k in slotIndices.indices) {
-                val idx = slotIndices[k]
-                val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
-                lines[idx] = lines[idx].copy(
-                    text = polished,
-                    confidence = vlmConf,
-                    engineSource = OcrEngineSource.VLM_VISION
-                )
-            }
-            return
-        }
-
-        if (vlmLines.size < slotIndices.size) {
-            for (k in slotIndices.indices) {
-                val idx = slotIndices[k]
-                if (k < vlmLines.size) {
-                    val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
-                    lines[idx] = lines[idx].copy(
-                        text = polished,
-                        confidence = vlmConf,
-                        engineSource = OcrEngineSource.VLM_VISION
-                    )
-                } else {
-                    lines[idx] = lines[idx].copy(
-                        text = "",
-                        confidence = vlmConf,
-                        engineSource = OcrEngineSource.VLM_VISION
-                    )
-                }
-            }
-            return
-        }
-
-        for (k in 0 until slotIndices.size - 1) {
-            val idx = slotIndices[k]
-            val polished = IndicOrthographicCorrector.correctText(vlmLines[k], vlmConf)
-            lines[idx] = lines[idx].copy(
-                text = polished,
-                confidence = vlmConf,
-                engineSource = OcrEngineSource.VLM_VISION
-            )
-        }
-        val lastIdx = slotIndices.last()
-        val tailJoined = vlmLines.subList(slotIndices.size - 1, vlmLines.size).joinToString("\n")
-        lines[lastIdx] = lines[lastIdx].copy(
-            text = IndicOrthographicCorrector.correctText(tailJoined, vlmConf),
-            confidence = vlmConf,
-            engineSource = OcrEngineSource.VLM_VISION
-        )
-    } // Close applyVlmLinesToStrip
-
     fun buildFormatAccurateBlocks(
         fusedText: String,
         sourceBlocks: List<OcrBlockData>,
@@ -808,9 +826,6 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         return buildFormatAccurateBlocksFromFusedText(fusedText, sourceBlocks, imageWidth, imageHeight)
     }
 
-    /**
-     * Text-based PDF format reconstruction using on-device Gemma when only extracted text is available.
-     */
     suspend fun processPdfMlKitOutputToFormatAccurate(
         mlKitResult: OcrResult,
         pageIndex: Int,
@@ -833,27 +848,15 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
         val structuredBlocks = if (reconstructedText == rawText && mlKitResult.blocks.isNotEmpty()) {
             mlKitResult.blocks
         } else {
-            buildFormatAccurateBlocksFromFusedText(
-                fusedText = reconstructedText,
-                sourceBlocks = mlKitResult.blocks,
-                imageWidth = pageWidth,
-                imageHeight = pageHeight
-            )
+            buildFormatAccurateBlocksFromFusedText(reconstructedText, mlKitResult.blocks, pageWidth, pageHeight)
         }
-
         OcrResult(fullText = reconstructedText, blocks = structuredBlocks, imageWidth = pageWidth, imageHeight = pageHeight)
     } // Close processPdfMlKitOutputToFormatAccurate
 
-    /**
-     * Text refinement method using on-device Gemma for English and Devanagari text.
-     * Non-compatible Indic scripts are preserved untouched from Google ML Kit.
-     */
     suspend fun extractAndRefineText(rawCandidate: String, detectedLang: String?): String {
         if (!isAiOcrCompatibleScript(detectedLang)) return rawCandidate
-
         val prompt = "Fix obvious OCR character and matra errors in this Devanagari/English scanned text. " +
             "Do NOT translate or add commentary. Output ONLY the corrected text:\n$rawCandidate"
-
         return try {
             val response = generate(prompt).trim()
             val cleaned = sanitizeAiOutput(response)
@@ -883,23 +886,23 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
             val rawLines = paragraph.lines().filter { it.isNotBlank() }
             val ocrLines = mutableListOf<OcrLineData>()
 
-            val blockTop = matchingSourceBlock?.boundingBox?.top ?: ((pIdx.toFloat() / paragraphs.size.coerceAtLeast(1)) * safeH).toInt()
-            val blockBottom = matchingSourceBlock?.boundingBox?.bottom ?: (blockTop + (rawLines.size * 28)).coerceAtMost(safeH)
-            val blockLeft = matchingSourceBlock?.boundingBox?.left ?: (safeW * 0.05f).toInt()
-            val blockRight = matchingSourceBlock?.boundingBox?.right ?: (safeW * 0.95f).toInt()
+            val blockTop = matchingSourceBlock?.boxBounds?.top ?: ((pIdx.toFloat() / paragraphs.size.coerceAtLeast(1)) * safeH).toInt()
+            val blockBottom = matchingSourceBlock?.boxBounds?.bottom ?: (blockTop + (rawLines.size * 28)).coerceAtMost(safeH)
+            val blockLeft = matchingSourceBlock?.boxBounds?.left ?: (safeW * 0.05f).toInt()
+            val blockRight = matchingSourceBlock?.boxBounds?.right ?: (safeW * 0.95f).toInt()
             val lineHeight = ((blockBottom - blockTop) / rawLines.size.coerceAtLeast(1)).coerceAtLeast(12)
 
             for ((lIdx, lineStr) in rawLines.withIndex()) {
                 val lTop = blockTop + (lIdx * lineHeight)
                 val lBottom = (lTop + lineHeight).coerceAtMost(safeH)
-                val lineRect = Rect(blockLeft, lTop, blockRight, lBottom)
                 val isHeading = lineStr.length < 50 && (pIdx == 0 || lineStr.all { it.isUpperCase() || !it.isLetter() })
                 ocrLines.add(
                     OcrLineData(
                         text = lineStr,
-                        boundingBox = lineRect,
+                        boundingBox = Rect(blockLeft, lTop, blockRight, lBottom),
                         isTitleOrHeading = isHeading,
-                        endsWithPunctuation = lineStr.endsWith(".") || lineStr.endsWith("?") || lineStr.endsWith("!") || lineStr.endsWith("।")
+                        endsWithPunctuation = lineStr.endsWith(".") || lineStr.endsWith("?") || lineStr.endsWith("!") || lineStr.endsWith("।"),
+                        isOrthographicallyPolished = true
                     )
                 )
             }
@@ -921,21 +924,14 @@ class AiInferenceService( // AutoCloseable multimodal inference wrapper around l
                 )
             )
         }
-
         return resultBlocks
     } // Close buildFormatAccurateBlocksFromFusedText
 
-    override fun close() { // Release LiteRT-LM and legacy MediaPipe native memory deterministically
+    override fun close() { // Release LiteRT-LM native memory deterministically
         hasVisionCapability = false
         try {
             liteRtEngine?.close()
             liteRtEngine = null
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        try {
-            llmInference?.close()
-            llmInference = null
         } catch (e: Exception) {
             e.printStackTrace()
         }
