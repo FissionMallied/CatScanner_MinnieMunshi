@@ -11,8 +11,8 @@ android { // Configure Android build settings for the ScanOCR module
         applicationId = "com.example.scanocr" // Set unique Play Store / package manager application ID
         minSdk = 26 // Support devices running Android 8.0 (API 26) and higher (required by Apache POI)
         targetSdk = 33 // Target Android 13 (API 33) runtime permissions and storage behavior
-        versionCode = 1 // Set integer internal version code for package upgrades
-        versionName = "1.0" // Set user-visible semantic version string
+        versionCode = 2 // Set integer internal version code for package upgrades
+        versionName = "2.0.0" // Set user-visible semantic version string
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" // Configure JUnit4 runner for instrumented device tests
 
