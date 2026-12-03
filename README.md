@@ -1,5 +1,6 @@
 # ScanOCR (`CatScanner_MinnieMunshi`) 📄🔍
 
+[![Release](https://img.shields.io/badge/Release-v2.0.0-FF6D00.svg?logo=github)](https://github.com/FissionMallied/CatScanner_MinnieMunshi/releases/tag/v2.0.0)
 [![Android](https://img.shields.io/badge/Platform-Android_8.0+_(API_26+)-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com)
 [![Target SDK](https://img.shields.io/badge/Target_SDK-API_33_(Android_13)-34A853.svg)](https://developer.android.com)
 [![Compile SDK](https://img.shields.io/badge/Compile_SDK-API_37-4285F4.svg)](https://developer.android.com)
@@ -21,7 +22,9 @@ Built specifically for English and Devanagari legal, municipal, revenue, commerc
 3. **✦ `AI` — Compact `<2 GB` Vision Hybrid (`ProcessingEngine.AI`)**: Layers layout-aware, timeout-guarded in-place escalation via **five compact `<2 GB` `.litertlm` Vision-Language Models** (`Qwen2-VL 2B`, `Qwen3.5 0.8B VL`, `InternVL3.5 2B`, `Apple FastVLM 0.5B`, `InternVL3.5 1B`) on **Google LiteRT-LM `0.19.1`** strictly for handwritten and heavily degraded strips plus missed handwritten ink-zone recovery—with **Option 1 ARM Mali-G78 OpenCL GPU acceleration** (`Auto` | `Mali GPU` | `CPU Only`, probed with automatic CPU fallback) and circuit-breaker hang protection.
 4. **Strictly Non-AI Offline Translation**: Runs **exclusively** via **Google ML Kit Translate `17.0.3`** enhanced with deterministic legal/revenue glossary masking, protected numeric tokens, and layout-first cell-by-cell table preservation.
 
-> 📊 **Full Empirical Benchmarks & Live S21 Ultra GPU Comparison**: See **[BENCHMARKS.md](BENCHMARKS.md)** for the complete 12-configuration `Photo.pdf` emulator matrix, pulled `.docx` audits, and **live Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / ARM Mali-G78 MP14)** side-by-side GPU throughput benchmarks across **LiteRT-LM Option 1**, **Alibaba MNN 3.6.2**, and **`llama.cpp` 1.1.0-dev**.
+> 📦 **Download Release v2.0.0 (`ScanOCR / Minnie Munshi v2.0.0`)**: Grab pre-built 16 KB-compliant Android APKs (`arm64-v8a` & universal) from **[GitHub Releases (`v2.0.0`)](https://github.com/FissionMallied/CatScanner_MinnieMunshi/releases/tag/v2.0.0)**.
+>
+> 📊 **Full Empirical Benchmarks & Live S21 Ultra GPU Comparison**: See **[BENCHMARKS.md](BENCHMARKS.md)** for the complete 12-configuration `Photo.pdf` emulator matrix, scanning/PDF-saving/cancellation benchmarks (`ScanOCR_OptBench`), pulled `.docx` audits, and **live Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / ARM Mali-G78 MP14)** side-by-side GPU throughput benchmarks across **LiteRT-LM Option 1**, **Alibaba MNN 3.6.2**, and **`llama.cpp` 1.1.0-dev**.
 
 ---
 
@@ -133,7 +136,7 @@ All metrics below were measured directly across the **128-test host-JVM suite**,
 ```mermaid
 graph TD
     subgraph Capture ["1. Capture, High-DPI PDF & Native Graphics"]
-        Cam["CameraX YUV Stream / SAF PDF (%PDF- Magic) & DOCX Import"] --> Sizer["PdfRenderSizer ~2800px / OpenCV 4.12 Quad Warp"]
+        Cam["CameraX 640x480 YUV + Full-Res Capture / SAF PDF (%PDF- Magic) & DOCX Import"] --> Sizer["PdfRenderSizer ~2800px / OpenCV 4.12 Tiered Quad Warp (<=3072px)"]
         Sizer --> Meta["PdfNativeGraphicsExtractor<br/>Page pt Size + Embedded Figures"]
     end
 
@@ -160,8 +163,8 @@ graph TD
         Glossary --> MLTranslate["Google ML Kit Translate 17.0.3"]
     end
 
-    subgraph Export ["5. Modular Format-Accurate Reconstruction & System Notifications"]
-        FinalIR --> PDF["iText7 Searchable Sandwich PDF (Camera Scan Export)"]
+    subgraph Export ["5. High-Speed PDF / Word Reconstruction, Notifications & Cancellation"]
+        FinalIR --> PDF["iText7 Parallel & Zero-Decode Fast PDF / Opt-In Searchable Sandwich PDF (Font Cache + Atomic .tmp)"]
         FinalIR --> DOCX["PdfLayoutReconstructor + DocxTableWriter + DocxFigureWriter<br/>A4 Phone-Scan Normalization, Borderless Tables, Mixed Orientation, Word-Only Saved OCR"]
         MLTranslate --> DOCX
     end
@@ -184,16 +187,16 @@ CatScanner_MinnieMunshi/
 │   │   │   │       ├── eng.traineddata                    # Bundled Tesseract 5 LSTM English model (4.11 MB)
 │   │   │   │       └── hin.traineddata                    # Bundled Tesseract 5 LSTM Hindi/Devanagari model (1.12 MB)
 │   │   │   ├── java/com/example/scanocr/
-│   │   │   │   ├── MainActivity.kt                        # Entry point, POST_NOTIFICATIONS & notification deep-link to Saved Documents
-│   │   │   │   ├── CameraViewModel.kt                     # Camera capture & unified coordinator caller
-│   │   │   │   ├── ImageProcessor.kt                      # Preserved OpenCV 4.12 quad detection, shadow flattening & filters
-│   │   │   │   ├── OcrService.kt                          # App-scoped shared ML Kit + Tesseract 5 OCR singleton
-│   │   │   │   ├── TranslationService.kt                  # Offline ML Kit neural translation (Zero AI)
+│   │   │   │   ├── MainActivity.kt                        # Entry point, cancellable save coroutine, POST_NOTIFICATIONS & Saved Docs deep-link
+│   │   │   │   ├── CameraViewModel.kt                     # Lazy OCR delegates, overlapped cache write + bilingual language probe & save-time OCR
+│   │   │   │   ├── ImageProcessor.kt                      # Preserved OpenCV 4.12 tiered quad detection, 3072px warp cap, filters & Core.addWeighted blend
+│   │   │   │   ├── OcrService.kt                          # App-scoped ML Kit + Tesseract 5 singleton with async HindiLexicon pre-warm & parallel probes
+│   │   │   │   ├── TranslationService.kt                  # Offline ML Kit neural translation (Zero AI) with atomic .tmp DOCX writes & cancellation
 │   │   │   │   ├── LanguageDetector.kt                    # Multi-script language identification
-│   │   │   │   ├── PdfGenerationService.kt                # iText7 searchable sandwich PDF & verified DOCX export
+│   │   │   │   ├── PdfGenerationService.kt                # Multi-core parallel & zero-decode fast PDF, DocumentFontCache searchable PDF & atomic DOCX export
 │   │   │   │   ├── ScannedPageData.kt                     # Page, block, line, word & precomputedLayout models
-│   │   │   │   ├── DocumentQuadGeometry.kt                # Geometric quadrilateral math utilities
-│   │   │   │   ├── DocumentImportService.kt               # High-DPI PDF (%PDF- magic), streaming & DOCX/image import pipeline
+│   │   │   │   ├── DocumentQuadGeometry.kt                # Geometric quadrilateral math & TypographyEstimator utilities
+│   │   │   │   ├── DocumentImportService.kt               # High-DPI PDF (%PDF- magic), streaming, fast runOcr=false image import & cooperative cancellation
 │   │   │   │   ├── ocr/
 │   │   │   │   │   ├── DocumentOcrCoordinator.kt          # Single 3-mode coordinator (ML+T / TESS / AI + Layout IR)
 │   │   │   │   │   ├── MlKitOcrArchitecture.kt            # Option 4: 6-stage ML Kit + Tesseract 5 + sideways-scan rescue
@@ -217,8 +220,8 @@ CatScanner_MinnieMunshi/
 │   │   │   │   │   ├── AiRuntimeFramework.kt              # Runtime metadata (Google LiteRT-LM / ONNX Runtime)
 │   │   │   │   │   └── ProcessingEngine.kt                # ML_KIT (ML+T), TESSERACT (TESS) & AI enum
 │   │   │   │   ├── background/
-│   │   │   │   │   ├── BackgroundProcessingManager.kt     # Reactive task registry for document OCR/translation/conversion
-│   │   │   │   │   ├── BackgroundProcessingService.kt     # Phone-only system notifications, Word-only Saved OCR & Throwable/activeJobCount guards
+│   │   │   │   │   ├── BackgroundProcessingManager.kt     # Reactive task registry, cancel handlers & late-progress suppression for running tasks
+│   │   │   │   │   ├── BackgroundProcessingService.kt     # Phone-only notifications with Cancel action, Word-only Saved OCR & per-task Job cancellation
 │   │   │   │   │   └── ModelDownloadService.kt            # Foreground service for resumable background AI & Layout model downloads
 │   │   │   │   ├── conversion/
 │   │   │   │   │   ├── PageLayoutModel.kt                 # Single-pass typed layout IR, canonical enclosure & borderless table union
@@ -235,11 +238,11 @@ CatScanner_MinnieMunshi/
 │   │   │   │   │   ├── HindiLexicon.kt                    # 10,351-word lexicon + SymSpell 1-delete + legal bigrams
 │   │   │   │   │   └── LayoutBoundingBox.kt               # Spatial geometry primitives
 │   │   │   │   └── ui/
-│   │   │   │       ├── ScanScreen.kt                      # Live viewfinder, HUD & Saved Documents deep-link trigger
-│   │   │   │       ├── ScannedPagesReviewScreen.kt        # Review, crop, filter preview & reorder UI
+│   │   │   │       ├── ScanScreen.kt                      # 640x480 YUV viewfinder, shutter double-tap guard, HUD & Saved Documents deep-link trigger
+│   │   │   │       ├── ScannedPagesReviewScreen.kt        # Cached filter + fast intensity blend, opt-in OCR PDF checkbox & cancellable save dialog
 │   │   │   │       ├── FormatAccurateDocumentViewerScreen.kt # Multi-format document inspector
-│   │   │   │       ├── GalleryScreen.kt                   # Saved documents manager (Word-only OCR + static SavedDocumentsActivityPanel)
-│   │   │   │       ├── LiveActivityNotificationOverlay.kt # Static non-floating SavedDocumentsActivityPanel composable
+│   │   │   │       ├── GalleryScreen.kt                   # Saved documents manager (Word-only OCR, cancellable OCR/Translate/Import dialogs & activity panel)
+│   │   │   │       ├── LiveActivityNotificationOverlay.kt # Static non-floating SavedDocumentsActivityPanel with per-task Cancel & Cancel All controls
 │   │   │   │       ├── AiModelSetupDialog.kt              # Dropdown AI Vision & Neural Layout Hub + AiModelRuntimeState status box
 │   │   │   │       ├── EngineToggleIcon.kt                # Quick 3-mode (⚡ ML+T / ◈ TESS / ✦ AI) toggle
 │   │   │   │       └── theme/                             # Material 3 styling
@@ -283,6 +286,11 @@ CatScanner_MinnieMunshi/
 ---
 
 ## 🚀 Getting Started
+
+### 📦 Install Pre-Built APK (`v2.0.0`)
+Download the latest Android APK directly from **[GitHub Releases (`v2.0.0`)](https://github.com/FissionMallied/CatScanner_MinnieMunshi/releases/tag/v2.0.0)**:
+- **`ScanOCR-v2.0.0-arm64-v8a-debug.apk`** *(Recommended)* — Smaller download for all modern 64-bit Android phones (`arm64-v8a`, Android 8.0–15+, 16 KB page-size compliant).
+- **`ScanOCR-v2.0.0-universal-debug.apk`** — Multi-ABI APK (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`) for legacy devices and emulators.
 
 ### Prerequisites
 - **Android Studio**: Ladybug (2024.2+) or newer

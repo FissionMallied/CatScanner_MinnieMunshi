@@ -25,18 +25,18 @@ This document specifies the system architecture, strict privacy and engine-separ
 ```mermaid
 graph TB
     subgraph UI_Layer ["Jetpack Compose UI (Material 3 — Zero Floating Overlays)"]
-        ScanScreen["ScanScreen.kt<br/>CameraX Viewfinder + Deep-Link Target"]
-        ReviewScreen["ScannedPagesReviewScreen.kt<br/>Interactive Quad Crop & 6 Filters"]
+        ScanScreen["ScanScreen.kt<br/>640x480 YUV Viewfinder, Shutter Guard & Deep-Link Target"]
+        ReviewScreen["ScannedPagesReviewScreen.kt<br/>Fast Blended Filters, Opt-In OCR PDF & Cancel Save Dialog"]
         ViewerScreen["FormatAccurateDocumentViewerScreen.kt<br/>Multi-Format Preview & Search"]
-        GalleryScreen["GalleryScreen.kt + LiveActivityNotificationOverlay.kt<br/>Saved Docs, Word-Only OCR & Static SavedDocumentsActivityPanel"]
-        ModelDialog["AiModelSetupDialog.kt & EngineToggleIcon.kt<br/>Dropdown VLM/Layout Selectors + AiModelRuntimeState Box"]
+        GalleryScreen["GalleryScreen.kt + LiveActivityNotificationOverlay.kt<br/>Word-Only OCR, Cancel Dialogs & SavedDocumentsActivityPanel (Cancel/Cancel All)"]
+        ModelDialog["AiModelSetupDialog.kt & EngineToggleIcon.kt<br/>Dropdown VLM/Layout Selectors, Mali GPU Toggle & Runtime State"]
     end
 
     subgraph Orchestration ["Unified Orchestration & Background Services"]
-        CameraVM["CameraViewModel.kt<br/>Capture & Save-Time Batch OCR"]
-        ImportSvc["DocumentImportService.kt<br/>%PDF- Magic, High-DPI Streaming & DOCX/Image Import"]
+        CameraVM["CameraViewModel.kt<br/>Lazy OCR Delegates, Overlapped Capture & Save-Time OCR"]
+        ImportSvc["DocumentImportService.kt<br/>%PDF- Magic, High-DPI Streaming, Fast runOcr=false Import & Cancel"]
         Coord["DocumentOcrCoordinator.kt<br/>Single 3-Mode Entry Point for ML+T / TESS / AI + Layout IR"]
-        BgDocSvc["BackgroundProcessingService.kt & Manager<br/>Phone-Only Notifications, Throwable Guards & activeJobCount"]
+        BgDocSvc["BackgroundProcessingService.kt & Manager<br/>Phone-Only Notifications w/ Cancel Action, Per-Task Job Cancel & activeJobCount"]
         BgDlSvc["ModelDownloadService.kt & ResumableModelDownloader.kt<br/>HTTP 206 Byte-Range Resume + Redirect Forwarding"]
     end
 
@@ -56,8 +56,8 @@ graph TB
     end
 
     subgraph Reconstruction ["Modular Document Reconstruction"]
-        PDFGen["PdfGenerationService.kt<br/>iText7 Sandwich PDF & Verified Non-Empty DOCX Save"]
-        DOCXOrch["PdfLayoutReconstructor.kt<br/>A4 Normalization, 2-Col Bands, Mixed Orientation & Streaming"]
+        PDFGen["PdfGenerationService.kt<br/>Parallel & Zero-Decode Fast PDF, Font Cache & Atomic .tmp Save"]
+        DOCXOrch["PdfLayoutReconstructor.kt<br/>A4 Normalization, 2-Col Bands, Mixed Orientation & Atomic .tmp Write"]
         TableW["DocxTableWriter.kt<br/>Ruled/Borderless/Merged OOXML Tables"]
         FigW["DocxFigureWriter.kt<br/>Lossless PNG Maps, Giant-Figure Guard & Side-by-Side Stamps"]
     end
@@ -262,9 +262,11 @@ All **15 / 15** bundled `arm64-v8a` native libraries in the full 4-ABI debug APK
 
 ## 🧪 11. Automated Verification Suite
 
-- **Host-JVM Suite (`./gradlew testDebugUnitTest`)**: **115 / 115 tests across 8 test classes** covering OOXML generation, A4 narrow-PDF normalization, `TesseractVotingMath` guards/whitelists/cell grids, ML Kit 6-stage voting, `BodhanIndicLayoutPostProcessor` (37-class RT-DETR + pairwise reading order), `DocLayoutYoloPostProcessor`, SymSpell + legal bigrams, Bengali-bleed/PAN/GSTIN cleanup, `smoothDocumentLanguages`, `ResumableModelDownloader` HTTP `206`/redirects/backoff, `AiModelRuntimeState`, Exynos/Mali `shouldPreferCpuOnlyBackend`, Option 1 `AiGpuBackendPlanner` / `AiGpuExecutionMode` / `AiThroughputBenchmarkResult`, early streaming loop detection, `Qwen3.5` thinking toggle, and non-destructive DOCX translation.
+- **Host-JVM Suite (`./gradlew testDebugUnitTest`)**: **128 / 128 tests across 9 test classes** covering OOXML generation, A4 narrow-PDF normalization, scanning quad geometry/`QuadSmoother`/`clampWarpDimensions`, fast PDF save helpers (`computePdfEmbedDimensions`, `isJpegMagicHeader`, `computeCompressionParallelism`, `atomicTempFileFor`), atomic DOCX cancellation cleanup, `BackgroundProcessingManager` per-task & bulk cancellation + late-progress suppression, `TesseractVotingMath` guards/whitelists/cell grids, ML Kit 6-stage voting, `BodhanIndicLayoutPostProcessor` (37-class RT-DETR + pairwise reading order), `DocLayoutYoloPostProcessor`, SymSpell + legal bigrams, Bengali-bleed/PAN/GSTIN cleanup, `smoothDocumentLanguages`, `ResumableModelDownloader` HTTP `206`/redirects/backoff, `AiModelRuntimeState`, Exynos/Mali `shouldPreferCpuOnlyBackend`, Option 1 `AiGpuBackendPlanner` / `AiGpuExecutionMode` / `AiThroughputBenchmarkResult`, early streaming loop detection, `Qwen3.5` thinking toggle, and non-destructive DOCX translation.
 - **Instrumented & On-Device Benchmark Suites**:
+  - `ScanningPdfSaveAndCancellationInstrumentedTest`: Live OpenCV Y-plane 20-frame edge tracking (`4.9 ms/frame`), perspective warp & `3072 px` cap, all 6 filters + `blendBitmaps` `8.20×` speedup, 10-page fast/zero-decode/searchable PDF benchmarks (`47–289 ms`), fast `runOcr=false` image import, mid-flight PDF save cancellation, live `BackgroundProcessingService` OCR cancellation (`7 ms`) + recovery, and gallery delete path-traversal containment.
   - `SampleDocumentAccuracyAndFormatTest`: End-to-end Hybrid + Pure Tesseract invoice & affidavit accuracy/determinism benchmarks.
   - `AiAndPhase1EmulatorBenchmarkTest`: Phase 1 fixes + `Bodhan AI IndicOCR` + `Qwen3.5 0.8B VL` emulator verification.
   - `PhotoPdfFullMatrixBenchmarkTest`: Full 12-configuration `Photo.pdf` matrix + 24-page disk-backed streaming benchmark harness (results documented in [BENCHMARKS.md](BENCHMARKS.md)).
+  - `ExynosMaliGpuOption1BenchmarkTest`: Live on-device ARM Mali-G78 OpenCL vs CPU XNNPACK `tok/s` & multimodal OCR throughput harness.
   - `ExynosMaliGpuOption1BenchmarkTest` & debug-only `Option1GpuBenchmarkRunner` (launched inside `BackgroundProcessingService` to prevent Samsung One UI `FreecessController` screen-off freezing): Live Option 1 Mali-G78 OpenCL vs. CPU `tok/s` and multimodal OCR verification, complemented by [`gpu-benchmarks/`](gpu-benchmarks/README.md) for side-by-side MNN 3.6.2 & `llama.cpp` 1.1.0-dev benchmarks.
