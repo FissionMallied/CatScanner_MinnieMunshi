@@ -13,6 +13,9 @@ import com.example.scanocr.conversion.LayoutBoundingBox // Safe fallback layout 
 import com.example.scanocr.conversion.LayoutCategory // Safe fallback layout categories
 import com.example.scanocr.conversion.PageLayoutModel // Unified single-pass typed layout IR
 import com.example.scanocr.conversion.PdfPageGraphicsMetadata // Native PDF figure projection
+import kotlinx.coroutines.CancellationException // Always rethrow coroutine cancellation instead of triggering fallback OCR engines
+import kotlinx.coroutines.ensureActive // Check cancellation between OCR, layout, and VLM stages
+import kotlin.coroutines.coroutineContext
 
 /**
  * Unified output returned by [DocumentOcrCoordinator] for any scanned/imported page in either
@@ -115,7 +118,8 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
             null
         }
 
-        // 1. Primary text extraction with cross-engine crash/failure protection
+        // 1. Primary text extraction with cross-engine crash/failure protection (never swallows CancellationException!)
+        coroutineContext.ensureActive()
         val mlRes = if (usePureTesseract) {
             try {
                 ocrService.recognizePageWithTesseractArchitecture(
@@ -125,6 +129,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     allowAlignment = true
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e("DocOcrCoord", "Pure Tesseract page OCR failed, falling back to Hybrid ML+T: ${t.message}", t)
                 ocrService.recognizePageWithMlKitArchitecture(
                     bitmap = rawBitmap,
@@ -140,6 +145,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     skipHandwritingCropReOcrForVlm = useAiVlm
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e("DocOcrCoord", "Hybrid ML+T page OCR failed, rescuing with Pure Tesseract: ${t.message}", t)
                 try {
                     ocrService.recognizePageWithTesseractArchitecture(
@@ -149,6 +155,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                         allowAlignment = false
                     )
                 } catch (t2: Throwable) {
+                    if (t2 is CancellationException) throw t2
                     Log.e("DocOcrCoord", "Tesseract rescue also failed on page $pageNumber: ${t2.message}", t2)
                     MlKitPageRecognitionResult(
                         ocrResult = OcrResult(null, emptyList(), rawBitmap.width, rawBitmap.height),
@@ -160,6 +167,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
             }
         }
         val alignedBmp = mlRes.alignedBitmap
+        coroutineContext.ensureActive()
 
         // 2. Project native PDF embedded figures accurately through -appliedDeskewDegrees!
         val deskewedNativeFigs = try {
@@ -168,7 +176,8 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                 bitmapHeight = alignedBmp.height,
                 appliedDeskewDegrees = mlRes.appliedDeskewDegrees
             ).orEmpty()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             emptyList()
         }
 
@@ -184,9 +193,11 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                 precomputedRuledGrids = mlRes.ocrResult.ruledGrids
             )
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.w("DocOcrCoord", "PageLayoutModel.analyzePage failed safely on page $pageNumber: ${t.message}")
             buildFallbackTextOnlyLayout(mlRes.ocrResult.blocks, alignedBmp.width, alignedBmp.height)
         }
+        coroutineContext.ensureActive()
 
         // 4. Optional Stage 2 AI Mode (<2 GB LiteRT-LM Vision) respecting figure, table & cross-page context!
         val finalOcr = if (useAiVlm) {
@@ -200,6 +211,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     previousPageContext = previousPageContext
                 ) ?: mlRes.ocrResult
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.w("DocOcrCoord", "AI VLM escalation failed safely on page $pageNumber: ${t.message}")
                 mlRes.ocrResult
             }
@@ -219,7 +231,8 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     layoutEngine = layoutEngine,
                     precomputedRuledGrids = mlRes.ocrResult.ruledGrids
                 )
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 initialLayout
             }
         } else {
@@ -258,6 +271,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
             null
         }
 
+        coroutineContext.ensureActive()
         val (mlResult, lang) = if (usePureTesseract) {
             try {
                 val tessRes = ocrService.recognizePageWithTesseractArchitecture(
@@ -268,6 +282,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                 )
                 Pair(tessRes.ocrResult, tessRes.detectedLanguage)
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e("DocOcrCoord", "Pure Tesseract in-place failed, falling back to Hybrid ML+T: ${t.message}", t)
                 ocrService.recognizeTextDetailedAuto(bitmap, pageWidthPt, skipHandwritingCropReOcrForVlm = false)
             }
@@ -279,6 +294,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     skipHandwritingCropReOcrForVlm = useAiVlm
                 )
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.e("DocOcrCoord", "Hybrid ML+T in-place failed, rescuing with Pure Tesseract: ${t.message}", t)
                 try {
                     val tessRes = ocrService.recognizePageWithTesseractArchitecture(
@@ -288,11 +304,13 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                         allowAlignment = false
                     )
                     Pair(tessRes.ocrResult, tessRes.detectedLanguage)
-                } catch (_: Throwable) {
+                } catch (t2: Throwable) {
+                    if (t2 is CancellationException) throw t2
                     Pair(OcrResult(null, emptyList(), bitmap.width, bitmap.height), DetectedLanguage.UNKNOWN)
                 }
             }
         }
+        coroutineContext.ensureActive()
 
         val initialLayout = try {
             PageLayoutModel.analyzePage(
@@ -305,9 +323,11 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                 precomputedRuledGrids = mlResult.ruledGrids
             )
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Log.w("DocOcrCoord", "Layout analysis failed safely in recognizeInPlace: ${t.message}")
             buildFallbackTextOnlyLayout(mlResult.blocks, bitmap.width, bitmap.height)
         }
+        coroutineContext.ensureActive()
 
         val finalOcr = if (useAiVlm) {
             try {
@@ -320,6 +340,7 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     previousPageContext = previousPageContext
                 ) ?: mlResult
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 Log.w("DocOcrCoord", "AI VLM escalation failed safely in recognizeInPlace: ${t.message}")
                 mlResult
             }
@@ -338,7 +359,8 @@ class DocumentOcrCoordinator(private val context: Context) { // Centralized ML K
                     layoutEngine = layoutEngine,
                     precomputedRuledGrids = mlResult.ruledGrids
                 )
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 initialLayout
             }
         } else {

@@ -24,7 +24,9 @@ import com.example.scanocr.background.BackgroundTaskType // Task type badge for 
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData model representing each captured page
 import com.example.scanocr.ui.ScanScreen // Import ScanScreen root coordinator composable
 import com.example.scanocr.ui.theme.ScanOCRTheme // Import ScanOCRTheme Dark Brown & Glass Material3 theme
+import kotlinx.coroutines.CancellationException // Distinguish user-cancelled saves from real save failures
 import kotlinx.coroutines.Dispatchers // Import Dispatchers to run cache housekeeping off the main thread
+import kotlinx.coroutines.Job // Track active PDF/DOCX export coroutine so user can cancel mid-save
 import kotlinx.coroutines.launch // Import launch builder for asynchronous PDF/DOCX export coroutines
 import org.opencv.android.OpenCVLoader // Import OpenCVLoader to initialize native C++ computer vision libraries
 
@@ -44,6 +46,10 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
     private lateinit var cameraViewModel: CameraViewModel // Hold lifecycle-surviving CameraViewModel instance
     private lateinit var pdfGenerationService: PdfGenerationService // Hold PDF & spatially-accurate DOCX export service
     private val openSavedDocsRequest = mutableStateOf(false) // Triggered when user taps a phone progress notification
+    private val isSavingDocumentState = mutableStateOf(false) // Shows cancellable Saving Document progress dialog on Review screen
+    private val saveProgressTextState = mutableStateOf("") // Live page/stage progress shown during PDF/DOCX save
+    private var activeSaveJob: Job? = null // Active PDF/DOCX export job cancellable from UI or SavedDocumentsActivityPanel
+    private var activeSaveTaskId: String? = null // Task ID of the currently running foreground save
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -115,119 +121,150 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
                                 savedPages.value = currentList + page // Append page without extra wrapper list allocation
                             } // Close null-safe let block
                         }, // End onScanned callback
-                        onSaveDocument = { outputType, format, customName, onComplete -> // Handle user document export from review screen
-                            lifecycleScope.launch { // Execute OCR + PDF/DOCX compilation asynchronously off UI thread
-                                val saveTaskId = "save_${System.currentTimeMillis()}"
-                                val pageCount = savedPages.value.size
-                                val docLabel = customName?.takeIf { it.isNotBlank() } ?: "Scanned Document"
-                                BackgroundProcessingManager.updateTask(
-                                    BackgroundProcessingTask(
-                                        id = saveTaskId,
-                                        type = BackgroundTaskType.DOCUMENT_SAVE,
-                                        documentName = docLabel,
-                                        totalPages = pageCount,
-                                        statusMessage = "Processing & saving $pageCount page(s) as ${outputType.name}..."
-                                    )
+                        onSaveDocument = { outputType, format, customName, includeOcrTextLayer, onComplete -> // Handle user document export from review screen
+                            activeSaveJob?.cancel()
+                            val saveTaskId = "save_${System.currentTimeMillis()}"
+                            val pageCount = savedPages.value.size
+                            val docLabel = customName?.takeIf { it.isNotBlank() } ?: "Scanned Document"
+                            activeSaveTaskId = saveTaskId
+                            isSavingDocumentState.value = true
+                            saveProgressTextState.value = if (includeOcrTextLayer) {
+                                "Running OCR & saving $pageCount page(s)..."
+                            } else {
+                                "Saving $pageCount page(s) as ${outputType.name}..."
+                            }
+                            BackgroundProcessingManager.updateTask(
+                                BackgroundProcessingTask(
+                                    id = saveTaskId,
+                                    type = BackgroundTaskType.DOCUMENT_SAVE,
+                                    documentName = docLabel,
+                                    totalPages = pageCount,
+                                    statusMessage = saveProgressTextState.value
                                 )
+                            )
+                            val job = lifecycleScope.launch { // Execute fast/searchable PDF/DOCX compilation asynchronously off UI thread
+                                val progressCallback: (Int, Int, String) -> Unit = { cur, tot, stage ->
+                                    runOnUiThread { saveProgressTextState.value = stage }
+                                    BackgroundProcessingManager.updateTask(
+                                        BackgroundProcessingTask(
+                                            id = saveTaskId,
+                                            type = BackgroundTaskType.DOCUMENT_SAVE,
+                                            documentName = docLabel,
+                                            currentPage = cur,
+                                            totalPages = tot,
+                                            statusMessage = stage
+                                        )
+                                    )
+                                }
                                 try {
-                                when (outputType) { // Dispatch export based on user-chosen OutputType
-                                    PdfGenerationService.OutputType.BOTH -> { // Export both PDF and format-accurate DOCX together
-                                        val (pdfFile, docxFile) = pdfGenerationService.saveBothPdfAndDocxToDocuments( // Run single-pass OCR + dual export
-                                            pages = savedPages.value, // Pass user-edited clarity-enhanced pages
-                                            customName = customName, // Pass user-specified base filename
-                                            format = format // Pass selected page dimension format (Original/A4/Letter)
-                                        ) // End dual PDF+DOCX save call
-                                        if (pdfFile != null && docxFile != null) { // Both PDF and DOCX saved cleanly
-                                            Toast.makeText( // Notify user with exact saved filenames
-                                                safeAppContext, // Use leak-free applicationContext for Toast
-                                                "Saved PDF & DOCX to Documents/ScanOCR:\n${pdfFile.name} & ${docxFile.name}", // Confirmation text
-                                                Toast.LENGTH_LONG // Display long duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(pdfFile, docxFile) // Trigger FormatAccurateDocumentViewerScreen transition
-                                        } else if (pdfFile != null || docxFile != null) { // Partial success (one format succeeded)
-                                            val name = (pdfFile ?: docxFile)?.name // Resolve surviving file's display name
-                                            Toast.makeText( // Notify partial completion
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "Saved $name to Documents/ScanOCR", // Confirmation text
-                                                Toast.LENGTH_LONG // Display long duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(pdfFile, docxFile) // Notify completion callback
-                                            savedPages.value = emptyList() // Clear session pages after standalone save
-                                        } else { // Both exports failed
-                                            Toast.makeText( // Notify user of save failure
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "Failed to save documents", // Error message
-                                                Toast.LENGTH_SHORT // Display short duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(null, null) // Signal failure to review screen UI
-                                        } // End BOTH result handling
-                                    } // End OutputType.BOTH branch
+                                    var finalSavedName: String? = null
+                                    when (outputType) { // Dispatch export based on user-chosen OutputType
+                                        PdfGenerationService.OutputType.BOTH -> { // Export both PDF and format-accurate DOCX together
+                                            val (pdfFile, docxFile) = pdfGenerationService.saveBothPdfAndDocxToDocuments(
+                                                pages = savedPages.value,
+                                                customName = customName,
+                                                format = format,
+                                                onProgress = progressCallback
+                                            )
+                                            if (pdfFile != null && docxFile != null) {
+                                                finalSavedName = "${pdfFile.name} & ${docxFile.name}"
+                                                Toast.makeText(
+                                                    safeAppContext,
+                                                    "Saved PDF & DOCX to Documents/ScanOCR:\n${pdfFile.name} & ${docxFile.name}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                                onComplete(pdfFile, docxFile)
+                                            } else if (pdfFile != null || docxFile != null) {
+                                                val name = (pdfFile ?: docxFile)?.name
+                                                finalSavedName = name
+                                                Toast.makeText(
+                                                    safeAppContext,
+                                                    "Saved $name to Documents/ScanOCR",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                                onComplete(pdfFile, docxFile)
+                                            } else {
+                                                Toast.makeText(safeAppContext, "Failed to save documents", Toast.LENGTH_SHORT).show()
+                                                onComplete(null, null)
+                                            }
+                                        }
 
-                                    PdfGenerationService.OutputType.PDF -> { // Export standalone PDF document only
-                                        val savedFile = pdfGenerationService.savePdfToDocuments( // Generate image-only PDF without unnecessary OCR delay
-                                            pages = savedPages.value, // Pass edited pages
-                                            customName = customName, // Pass custom document title
-                                            format = format // Pass selected page size format
-                                        ) // End standalone PDF save call
-                                        if (savedFile != null) { // PDF export succeeded
-                                            Toast.makeText( // Show saved PDF location toast
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "PDF saved to Documents/ScanOCR/${savedFile.name}", // Confirmation text
-                                                Toast.LENGTH_LONG // Display long duration toast
-                                            ).show() // Show toast popup
-                                            savedPages.value.forEach { page -> // Clear any transient OCR fields for PDF-only session
-                                                page.ocrText = null // Clear transient text reference
-                                                page.ocrBlocks = null // Clear transient layout blocks reference
-                                            } // End per-page cleanup
-                                            onComplete(savedFile, null) // Deliver saved PDF file to UI callback
-                                            savedPages.value = emptyList() // Reset captured session pages
-                                        } else { // PDF export failed
-                                            Toast.makeText( // Show PDF save error toast
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "Failed to save PDF", // Error text
-                                                Toast.LENGTH_SHORT // Display short duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(null, null) // Signal failure to caller
-                                        } // End PDF result handling
-                                    } // End OutputType.PDF branch
+                                        PdfGenerationService.OutputType.PDF -> { // Fast image PDF by default; opt-in searchable OCR layer when checked
+                                            val savedFile = pdfGenerationService.savePdfToDocuments(
+                                                pages = savedPages.value,
+                                                customName = customName,
+                                                format = format,
+                                                includeOcrTextLayer = includeOcrTextLayer,
+                                                onProgress = progressCallback
+                                            )
+                                            if (savedFile != null) {
+                                                finalSavedName = savedFile.name
+                                                Toast.makeText(
+                                                    safeAppContext,
+                                                    "PDF saved to Documents/ScanOCR/${savedFile.name}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                                onComplete(savedFile, null)
+                                            } else {
+                                                val err = pdfGenerationService.lastSaveError?.let { ": $it" }.orEmpty()
+                                                Toast.makeText(safeAppContext, "Failed to save PDF$err", Toast.LENGTH_SHORT).show()
+                                                onComplete(null, null)
+                                            }
+                                        }
 
-                                    PdfGenerationService.OutputType.DOCX -> { // Export standalone format-accurate Word DOCX only
-                                        val savedFile = pdfGenerationService.saveDocxToDocuments( // Run clarity-enhanced OCR and build spatial DOCX
-                                            pages = savedPages.value, // Pass edited pages
-                                            customName = customName, // Pass custom document title
-                                            format = format // Pass selected page size format
-                                        ) // End standalone DOCX save call
-                                        if (savedFile != null) { // DOCX export succeeded
-                                            Toast.makeText( // Show saved DOCX location toast
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "DOCX saved to Documents/ScanOCR/${savedFile.name}", // Confirmation text
-                                                Toast.LENGTH_LONG // Display long duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(null, savedFile) // Deliver saved DOCX file to UI callback
-                                            savedPages.value = emptyList() // Reset captured session pages
-                                        } else { // DOCX export failed
-                                            Toast.makeText( // Show DOCX save error toast
-                                                safeAppContext, // Use leak-free applicationContext
-                                                "Failed to save DOCX", // Error text
-                                                Toast.LENGTH_SHORT // Display short duration toast
-                                            ).show() // Show toast popup
-                                            onComplete(null, null) // Signal failure to caller
-                                        } // End DOCX result handling
-                                    } // End OutputType.DOCX branch
-                                } // End OutputType when-block
-                                BackgroundProcessingManager.updateTask(
-                                    BackgroundProcessingTask(
-                                        id = saveTaskId,
-                                        type = BackgroundTaskType.DOCUMENT_SAVE,
-                                        documentName = docLabel,
-                                        currentPage = pageCount,
-                                        totalPages = pageCount,
-                                        statusMessage = "Saved $docLabel to Documents/ScanOCR",
-                                        isCompleted = true
-                                    )
-                                )
+                                        PdfGenerationService.OutputType.DOCX -> { // Export standalone format-accurate Word DOCX only
+                                            val savedFile = pdfGenerationService.saveDocxToDocuments(
+                                                pages = savedPages.value,
+                                                customName = customName,
+                                                format = format,
+                                                onProgress = progressCallback
+                                            )
+                                            if (savedFile != null) {
+                                                finalSavedName = savedFile.name
+                                                Toast.makeText(
+                                                    safeAppContext,
+                                                    "DOCX saved to Documents/ScanOCR/${savedFile.name}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                                onComplete(null, savedFile)
+                                            } else {
+                                                val err = pdfGenerationService.lastSaveError?.let { ": $it" }.orEmpty()
+                                                Toast.makeText(safeAppContext, "Failed to save DOCX$err", Toast.LENGTH_SHORT).show()
+                                                onComplete(null, null)
+                                            }
+                                        }
+                                    }
+                                    if (finalSavedName != null) {
+                                        BackgroundProcessingManager.updateTask(
+                                            BackgroundProcessingTask(
+                                                id = saveTaskId,
+                                                type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                documentName = docLabel,
+                                                targetFileName = finalSavedName,
+                                                currentPage = pageCount,
+                                                totalPages = pageCount,
+                                                statusMessage = "Saved $finalSavedName to Documents/ScanOCR",
+                                                isCompleted = true
+                                            )
+                                        )
+                                    } else {
+                                        val errDetail = pdfGenerationService.lastSaveError ?: "Save failed"
+                                        BackgroundProcessingManager.updateTask(
+                                            BackgroundProcessingTask(
+                                                id = saveTaskId,
+                                                type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                documentName = docLabel,
+                                                statusMessage = errDetail,
+                                                isError = true,
+                                                errorMessage = errDetail
+                                            )
+                                        )
+                                    }
+                                } catch (e: CancellationException) {
+                                    BackgroundProcessingManager.markTaskCancelled(saveTaskId, "Save cancelled by user")
+                                    Toast.makeText(safeAppContext, "Save cancelled", Toast.LENGTH_SHORT).show()
+                                    onComplete(null, null)
                                 } catch (e: Throwable) {
-                                    if (e is kotlinx.coroutines.CancellationException) throw e
                                     e.printStackTrace()
                                     val msg = e.localizedMessage ?: e.javaClass.simpleName
                                     BackgroundProcessingManager.updateTask(
@@ -242,18 +279,42 @@ class MainActivity : ComponentActivity() { // Define main launcher Activity inhe
                                     )
                                     Toast.makeText(safeAppContext, "Save failed: $msg", Toast.LENGTH_LONG).show()
                                     onComplete(null, null)
+                                } finally {
+                                    BackgroundProcessingManager.unregisterCancelHandler(saveTaskId)
+                                    if (activeSaveTaskId == saveTaskId) {
+                                        activeSaveTaskId = null
+                                        activeSaveJob = null
+                                        isSavingDocumentState.value = false
+                                        saveProgressTextState.value = ""
+                                    }
                                 }
                             } // End lifecycleScope save coroutine
+                            activeSaveJob = job
+                            BackgroundProcessingManager.registerCancelHandler(saveTaskId) {
+                                job.cancel(CancellationException("Cancelled by user"))
+                            }
                         }, // End onSaveDocument callback
                         cameraState = cameraViewModel.cameraState, // Bind reactive camera capture state flow
                         detectedLanguage = cameraViewModel.detectedLanguage, // Bind reactive detected language flow
                         onDetectedLanguageChange = { lang -> cameraViewModel.setDetectedLanguage(lang) }, // Forward language updates to ViewModel
                         savedPages = savedPages, // Pass mutable list state of active scanned pages
+                        onCaptureStarted = { cameraViewModel.markCapturing() },
+                        onCaptureFailed = { cameraViewModel.resetCapturingOnFailure() },
                         onProcessImage = { bitmap, filter, corners, callback -> // Delegate capture vision processing to CameraViewModel
                             cameraViewModel.processImage(bitmap, filter, corners, callback) // Run off-main-thread crop + filter pipeline
                         }, // End onProcessImage delegate
                         openGalleryRequest = openSavedDocsRequest, // Navigate directly to Saved Documents when user taps a phone notification
-                        onConsumeOpenGalleryRequest = { openSavedDocsRequest.value = false }
+                        onConsumeOpenGalleryRequest = { openSavedDocsRequest.value = false },
+                        isSavingDocument = isSavingDocumentState.value,
+                        saveProgressText = saveProgressTextState.value,
+                        onCancelSaveDocument = {
+                            val tid = activeSaveTaskId
+                            if (tid != null) {
+                                BackgroundProcessingManager.cancelTask(null, tid)
+                            }
+                            activeSaveJob?.cancel(CancellationException("Cancelled by user"))
+                            isSavingDocumentState.value = false
+                        }
                     ) // Close ScanScreen invocation
                 } // Close root fullscreen Box
             } // Close ScanOCRTheme wrapper

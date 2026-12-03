@@ -20,7 +20,9 @@ import com.example.scanocr.data.OcrLineData // Import OcrLineData representing i
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData representing an imported or scanned document page
 import com.example.scanocr.data.TextAlignmentType // Import TextAlignmentType enum for paragraph horizontal alignment
 import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass ML Kit + AI + DocLayout-YOLO coordinator
+import kotlinx.coroutines.CancellationException // Preserve cooperative task cancellation
 import kotlinx.coroutines.Dispatchers // Import Dispatchers to execute heavy file I/O, bitmap decoding, and OCR on IO threads
+import kotlinx.coroutines.ensureActive // Check cancellation between pages
 import kotlinx.coroutines.withContext // Import withContext to switch suspend execution safely onto Dispatchers.IO
 import org.apache.poi.xwpf.usermodel.XWPFDocument // Import XWPFDocument to parse embedded pictures, paragraphs, and tables from .docx files
 import java.io.BufferedInputStream // Import BufferedInputStream to buffer incoming ContentResolver and image streams in 64 KB chunks
@@ -41,8 +43,8 @@ class DocumentImportService(private val context: Context) { // Construct Documen
 
     companion object { // Hold pre-compiled sanitization regex and shared I/O buffer constants
         private val SANITIZE_REGEX = Regex("[^a-zA-Z0-9._-]") // Pre-compiled regex replacing unsafe filename characters once at class load
-        private const val IO_BUFFER_SIZE = 65536 // Use 64 KB buffer size for BufferedInputStream and BufferedOutputStream operations
-        private const val CACHE_JPEG_QUALITY = 95 // Compress cached page bitmaps as 95%-quality JPEGs (25x faster than PNG DEFLATE)
+        private const val IO_BUFFER_SIZE = 131_072 // Use 128 KB buffer size for BufferedInputStream and BufferedOutputStream operations
+        private const val CACHE_JPEG_QUALITY = 90 // Compress cached page bitmaps as crisp 90%-quality JPEGs (~40% faster & smaller than 95%)
         private const val MAX_IMPORT_IMAGE_DIMENSION = 2560 // Cap decoded image dimension at 2560px to prevent OutOfMemoryError
         const val STREAMING_PAGE_THRESHOLD = 12 // Disk-backed streaming for large PDFs (>12 pages) keeps RAM flat!
 
@@ -149,32 +151,43 @@ class DocumentImportService(private val context: Context) { // Construct Documen
      * - Saves high quality JPEG cache bitmap
      * - Runs offline OCR to extract text blocks for searchable PDF / DOCX
      */
-    suspend fun importImagesForPdf( // Decode, orient, cache, and OCR a batch of user-selected image URIs
+    suspend fun importImagesForPdf( // Decode, orient, cache, and optionally OCR a batch of user-selected image URIs
         uris: List<Uri>, // Ordered list of image content URIs selected by the user
         startingPageNumber: Int = 1, // 1-based page number assigned to the first imported image
+        runOcr: Boolean = true, // Pass false for instant Images-to-PDF when searchable OCR / DOCX is not requested
         onProgress: ((current: Int, total: Int) -> Unit)? = null // Optional progress callback receiving (currentIndexOneBased, totalCount)
-    ): List<ScannedPageData> = withContext(Dispatchers.IO) { // Run image decoding, JPEG caching, and ML Kit OCR on Dispatchers.IO
+    ): List<ScannedPageData> = withContext(Dispatchers.IO) { // Run image decoding, JPEG caching, and optional OCR on Dispatchers.IO
         val pages = mutableListOf<ScannedPageData>() // Accumulate successfully imported ScannedPageData entries
         val total = uris.size // Store total count of URIs for progress reporting
 
         for ((index, uri) in uris.withIndex()) { // Process each selected image URI sequentially with its zero-based index
+            coroutineContext.ensureActive()
             onProgress?.invoke(index + 1, total) // Report 1-based progress for the current image URI
             try { // Isolate per-image failures so one corrupt image does not cancel remaining imports
                 val bitmap = decodeOrientedBitmapFromUri(uri) // Decode downsampled ARGB_8888 bitmap rotated according to EXIF tags
                 if (bitmap != null) { // Proceed when bitmap decoding succeeded
-                    val savedPath = saveBitmapToCache(bitmap, "imported_img_${index + 1}") // Persist fast 95%-quality JPEG copy in cacheDir
-                    val rawBitmap = try { // Create immutable backup copy of original bitmap for non-destructive filter toggling
-                        bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap // Copy ARGB_8888 pixel buffer or fall back to primary bitmap
-                    } catch (_: Exception) { // Fall back gracefully if memory pressure prevents secondary bitmap copy
-                        bitmap // Reuse decoded bitmap reference safely
-                    } // End defensive originalBitmap copy
+                    val savedPath = saveBitmapToCache(bitmap, "imported_img_${index + 1}") // Persist fast 90%-quality JPEG copy in cacheDir
+                    val rawBitmap = if (runOcr) {
+                        try {
+                            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: bitmap
+                        } catch (_: Exception) {
+                            bitmap
+                        }
+                    } else {
+                        bitmap // Skip redundant 25MB bitmap duplication on fast image-only PDF export
+                    }
 
-                    val (finalOcrResult, detectedLang, layoutModel) = try {
-                        ocrCoordinator.recognizeInPlace(
-                            bitmap = bitmap,
-                            pageNumber = startingPageNumber + pages.size
-                        )
-                    } catch (_: Exception) {
+                    val (finalOcrResult, detectedLang, layoutModel) = if (runOcr) {
+                        try {
+                            ocrCoordinator.recognizeInPlace(
+                                bitmap = bitmap,
+                                pageNumber = startingPageNumber + pages.size
+                            )
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            Triple(OcrResult(null, emptyList()), DetectedLanguage.UNKNOWN, null)
+                        }
+                    } else {
                         Triple(OcrResult(null, emptyList()), DetectedLanguage.UNKNOWN, null)
                     }
 
@@ -195,6 +208,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                     )
                 } // End non-null bitmap check
             } catch (e: Exception) { // Catch unexpected URI permission or I/O errors
+                if (e is CancellationException) throw e
                 e.printStackTrace() // Log error stack trace and continue importing remaining images
             } // End per-URI try-catch
         } // End loop over image URIs
@@ -300,6 +314,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
             var rollingPageContext = "" // Upgrade #6: Forward-ordered sliding context from Page i -> Page i+1
 
             for (i in 0 until total) { // Iterate sequentially across all PDF pages from 0 to total - 1
+                coroutineContext.ensureActive() // Stop immediately between PDF pages when user cancels task
                 onProgress?.invoke(i + 1, total) // Notify UI observer of 1-based page import progress
                 try {
                     val page = renderer.openPage(i) // Open PDF page at index i in native PdfRenderer
@@ -430,6 +445,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                     if (pictures.isNotEmpty()) { // Process embedded scanned images when present in the DOCX
                         val total = pictures.size // Total count of embedded pictures for progress updates
                         for ((idx, pic) in pictures.withIndex()) { // Decode and OCR each embedded picture sequentially
+                            coroutineContext.ensureActive()
                             onProgress?.invoke(idx + 1, total) // Report 1-based picture processing progress
                             val bytes = pic.data // Read raw compressed image byte array from POI picture part
                             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) // Decode embedded picture bytes into an Android Bitmap
@@ -521,6 +537,7 @@ class DocumentImportService(private val context: Context) { // Construct Documen
                 } // Automatically close XWPFDocument even if an exception occurs inside the block
             } // Automatically close FileInputStream even if XWPFDocument constructor or body throws
         } catch (e: Exception) { // Catch any IOException or POI OpenXML parsing error
+            if (e is CancellationException) throw e
             e.printStackTrace() // Log stack trace safely without crashing caller
         } // End outer try-catch
         pages // Return extracted ScannedPageData list

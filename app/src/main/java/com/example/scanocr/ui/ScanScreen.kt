@@ -21,6 +21,7 @@ import androidx.camera.core.ImageProxy // Access raw Y-plane luminance buffers a
 import androidx.camera.core.Preview // Configure live camera viewfinder stream use case
 import androidx.camera.core.resolutionselector.AspectRatioStrategy // Specify non-deprecated 4:3 sensor aspect ratio strategy
 import androidx.camera.core.resolutionselector.ResolutionSelector // Configure modern CameraX resolution and aspect selection
+import androidx.camera.core.resolutionselector.ResolutionStrategy // Bound ImageAnalysis stream to 640x480 for 4x-9x faster live edge tracking
 import androidx.camera.lifecycle.ProcessCameraProvider // Bind and unbind CameraX use cases to LifecycleOwner
 import androidx.camera.view.PreviewView // Render live hardware-accelerated CameraX preview stream
 import androidx.compose.animation.AnimatedVisibility // Animate appearance of capture spinner and zoom ratio badge
@@ -113,7 +114,7 @@ enum class FlashMode { // Define camera flash modes cycled from the top glass co
 fun ScanScreen( // Define root ScanOCR navigation host and state coordinator
     pdfService: PdfGenerationService, // Service handling PDF and Word .docx generation and saved file queries
     onScanned: (ScannedPageData?) -> Unit, // Callback invoked whenever a newly captured page finishes processing
-    onSaveDocument: (PdfGenerationService.OutputType, PdfGenerationService.DocumentFormat, String?, (File?, File?) -> Unit) -> Unit, // Save handler
+    onSaveDocument: (PdfGenerationService.OutputType, PdfGenerationService.DocumentFormat, String?, Boolean, (File?, File?) -> Unit) -> Unit, // Save handler (+ optional searchable OCR)
     cameraState: StateFlow<String>, // Reactive state ("idle", "capturing", "processing") driving shutter HUD
     ocrMode: StateFlow<OcrMode> = MutableStateFlow(OcrMode.AUTO), // Reactive OCR mode flow (default AUTO)
     onOcrModeChange: ((OcrMode) -> Unit)? = null, // Optional callback when OCR mode changes
@@ -121,8 +122,13 @@ fun ScanScreen( // Define root ScanOCR navigation host and state coordinator
     onDetectedLanguageChange: (DetectedLanguage) -> Unit = {}, // Callback when user overrides document OCR language
     savedPages: MutableState<List<ScannedPageData>> = remember { mutableStateOf(emptyList()) }, // Session list of scanned pages
     onProcessImage: ((Bitmap, ImageProcessor.EnhancementFilter, List<PointF>?, (ScannedPageData?) -> Unit) -> Unit)? = null, // Capture pipeline hook
+    onCaptureStarted: () -> Unit = {}, // Immediately transitions shutter HUD to "capturing" to block double-taps
+    onCaptureFailed: () -> Unit = {}, // Restores shutter HUD if hardware capture fails before processing starts
     openGalleryRequest: State<Boolean>? = null, // Optional signal from phone notification tap to open Saved Documents view
-    onConsumeOpenGalleryRequest: () -> Unit = {}
+    onConsumeOpenGalleryRequest: () -> Unit = {},
+    isSavingDocument: Boolean = false, // True while saving PDF/DOCX from review screen
+    saveProgressText: String = "", // Live saving stage/page progress caption
+    onCancelSaveDocument: () -> Unit = {} // Cancels in-progress PDF/DOCX save cleanly
 ) { // Begin ScanScreen composable body
     var currentScreen by remember { mutableStateOf(AppScreen.CAMERA) } // Start app on live camera scanner screen
     LaunchedEffect(openGalleryRequest?.value) {
@@ -179,16 +185,19 @@ fun ScanScreen( // Define root ScanOCR navigation host and state coordinator
                 currentFormat = pdfFormat, // Pass active A4 or US Legal format
                 pdfService = pdfService, // Pass PdfGenerationService instance
                 onBackToCamera = { currentScreen = AppScreen.CAMERA }, // Return to camera to add more pages
-                onSaveDocument = { outputType, format, name -> // Handle final document generation and post-save routing
+                isSavingDocument = isSavingDocument,
+                saveProgressText = saveProgressText,
+                onCancelSaveDocument = onCancelSaveDocument,
+                onSaveDocument = { outputType, format, name, includeOcrTextLayer -> // Handle final document generation and post-save routing
                     val pagesToSave = savedPages.value // Snapshot pages prior to asynchronous save
-                    onSaveDocument(outputType, format, name) { savedPdf, savedDocx -> // Receive generated PDF and DOCX files
+                    onSaveDocument(outputType, format, name, includeOcrTextLayer) { savedPdf, savedDocx -> // Receive generated PDF and DOCX files
                         if (savedPdf != null && savedDocx != null) { // Open Format-Accurate Viewer when dual files were created
                             viewerDocName = name ?: savedPdf.nameWithoutExtension // Set viewer title from custom or generated name
                             viewerPdfFile = savedPdf // Store generated PDF File
                             viewerDocxFile = savedDocx // Store generated DOCX File
                             viewerPages = pagesToSave // Store OCR-enriched pages for digital reconstruction sheet
                             currentScreen = AppScreen.DOCUMENT_VIEWER // Transition to post-save document viewer
-                        } else { // Return cleanly to camera after PDF-only save
+                        } else if (savedPdf != null || savedDocx != null) { // Return cleanly to camera only when a file was actually saved (stay on review if cancelled/failed!)
                             savedPages.value = emptyList() // Clear completed session pages
                             currentScreen = AppScreen.CAMERA // Navigate back to camera scanner
                         } // End of dual-output viewer routing check
@@ -219,6 +228,8 @@ fun ScanScreen( // Define root ScanOCR navigation host and state coordinator
                 cameraState = cameraState, // Pass reactive capture/processing state flow
                 detectedLanguage = detectedLanguage, // Pass reactive OCR language state flow
                 onDetectedLanguageChange = onDetectedLanguageChange, // Forward manual OCR language selection
+                onCaptureStarted = onCaptureStarted,
+                onCaptureFailed = onCaptureFailed,
                 onCaptureBitmap = { bitmap, corners -> // Process captured upright Bitmap with detected document corners
                     if (onProcessImage != null) { // Delegate perspective crop, filtering, and OCR to host pipeline when provided
                         onProcessImage(bitmap, selectedFilter, corners) { processedPage -> // Receive processed ScannedPageData
@@ -254,6 +265,8 @@ fun CameraScreenContent( // Assemble live camera stream, edge tracking overlays,
     cameraState: StateFlow<String>, // Reactive capture/enhancement status flow
     detectedLanguage: StateFlow<DetectedLanguage> = MutableStateFlow(DetectedLanguage.UNKNOWN), // Active OCR language flow
     onDetectedLanguageChange: (DetectedLanguage) -> Unit = {}, // Callback updating OCR language override
+    onCaptureStarted: () -> Unit = {}, // Immediate shutter capture lock callback
+    onCaptureFailed: () -> Unit = {}, // Reset shutter state if capture fails before processImage
     onCaptureBitmap: (Bitmap, List<PointF>?) -> Unit // Callback receiving captured upright Bitmap and live corners
 ) { // Begin CameraScreenContent composable body
     val cameraStateValue by cameraState.collectAsState() // Observe current capture state ("idle", "capturing", "processing")
@@ -278,6 +291,8 @@ fun CameraScreenContent( // Assemble live camera stream, edge tracking overlays,
             modifier = Modifier.fillMaxSize(), // Fill root camera container
             flashMode = flashMode, // Sync flash setting dynamically without rebinding camera
             onImageCaptured = onCaptureBitmap, // Deliver captured Bitmap and latest corners
+            onCaptureStarted = onCaptureStarted, // Immediately show "Capturing & Cropping..." HUD and block double-taps
+            onCaptureFailed = onCaptureFailed, // Reset shutter state if capture fails
             cameraStateValue = cameraStateValue, // Gate shutter trigger to "idle" state
             onPreviewRectChanged = { cameraPreviewRect = it }, // Receive exact visible stream rectangle
             onCaptureTriggerBound = { captureAction = it }, // Bind shutter click action
@@ -1158,6 +1173,8 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
     modifier: Modifier = Modifier, // External layout sizing modifier
     flashMode: FlashMode, // Current FlashMode synced dynamically onto ImageCapture
     onImageCaptured: (Bitmap, List<PointF>?) -> Unit, // Callback receiving upright captured Bitmap and detected corners
+    onCaptureStarted: () -> Unit = {}, // Fires immediately on shutter tap before CameraX JPEG arrives
+    onCaptureFailed: () -> Unit = {}, // Fires if CameraX capture fails or decodes null
     cameraStateValue: String, // Current camera state ("idle", "capturing", "processing")
     onPreviewRectChanged: ((Rect) -> Unit)? = null, // Callback reporting visible FIT_CENTER stream rectangle
     onCaptureTriggerBound: (() -> Unit) -> Unit = {}, // Callback exposing shutter capture trigger to parent HUD
@@ -1237,13 +1254,26 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
     val lastAnalysisTimestamp = remember { AtomicLong(0L) } // Thread-safe atomic timestamp avoiding off-thread Compose Snapshot writes
     val lastLanguageCheckTimestamp = remember { AtomicLong(0L) } // Thread-safe atomic timestamp throttling live preview language recognition
     val isAnalyzingFrame = remember { AtomicBoolean(false) } // Thread-safe atomic re-entrancy guard avoiding unnecessary recompositions
+    val isCaptureInFlight = remember { AtomicBoolean(false) } // Prevents overlapping double-tap CameraX still captures
     val previewOcrService = remember(context) { OcrService.getInstance(context) } // Shared app-scoped OcrService singleton for live preview script detection
 
-    val resolutionSelector = remember { // Build modern non-deprecated 4:3 ResolutionSelector shared across all 3 CameraX use cases
+    val resolutionSelector = remember { // Build modern non-deprecated 4:3 ResolutionSelector for high-res Preview & ImageCapture
         ResolutionSelector.Builder() // Initialize ResolutionSelector builder
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY) // Prefer full-sensor 4:3 document aspect ratio
             .build() // Build immutable ResolutionSelector
     } // End of resolutionSelector remember block
+
+    val analysisResolutionSelector = remember { // Dedicated ~640x480 selector for live Y-plane edge tracking (4x-9x less memcpy/resize)
+        ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    android.util.Size(640, 480),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
+    }
 
     DisposableEffect(Unit) { // Unbind CameraX use cases and shut down executors cleanly when leaving camera screen
         onDispose { // Execute cleanup when LiveCameraPreview leaves composition
@@ -1305,10 +1335,15 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
         } // End of dynamic flash update
     } // End of flashMode sync LaunchedEffect
 
+    val currentOnCaptureStarted by rememberUpdatedState(onCaptureStarted)
+    val currentOnCaptureFailed by rememberUpdatedState(onCaptureFailed)
+    val currentOnImageCaptured by rememberUpdatedState(onImageCaptured)
+
     // Still image capture trigger bound to center shutter button
     val takePictureAction: () -> Unit = remember(imageCapture, cameraExecutor, context, cameraStateValue) { // Memoize shutter lambda
         { // Execute high-resolution still capture when camera state is idle
-            if (cameraStateValue == "idle") { // Prevent duplicate captures while processing a frame
+            if (cameraStateValue == "idle" && isCaptureInFlight.compareAndSet(false, true)) { // Atomically block rapid double-taps
+                currentOnCaptureStarted() // Immediately show "Capturing & Cropping..." HUD before hardware JPEG completes
                 try { // Guard CameraX takePicture invocation
                     imageCapture.takePicture( // Capture full-resolution JPEG frame asynchronously
                         cameraExecutor, // Decode JPEG on background cameraExecutor thread
@@ -1316,23 +1351,33 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
                             override fun onCaptureSuccess(image: ImageProxy) { // Decode and orient captured ImageProxy
                                 val bitmap = imageProxyToBitmap(image) // Decode upright Bitmap and recycle unrotated intermediate
                                 image.close() // Immediately close ImageProxy to release camera buffer
+                                isCaptureInFlight.set(false) // Release hardware capture gate
                                 if (bitmap != null) { // Deliver upright Bitmap and latest corners on main thread
                                     val capturedCorners = latestDetectedCorners.get() // Read latest atomic Y-plane corners
                                     ContextCompat.getMainExecutor(context).execute { // Switch to main thread for UI state callbacks
-                                        onImageCaptured(bitmap, capturedCorners) // Pass Bitmap and corners to capture pipeline
+                                        currentOnImageCaptured(bitmap, capturedCorners) // Pass Bitmap and corners to capture pipeline
                                     } // End of main-thread capture delivery
+                                } else {
+                                    ContextCompat.getMainExecutor(context).execute {
+                                        currentOnCaptureFailed()
+                                        Toast.makeText(context, "Could not decode captured photo. Please try again.", Toast.LENGTH_SHORT).show()
+                                    }
                                 } // End of non-null decoded bitmap check
                             } // End of onCaptureSuccess callback
 
                             override fun onError(exception: ImageCaptureException) { // Handle rare hardware capture failures gracefully
+                                isCaptureInFlight.set(false) // Release hardware capture gate
                                 exception.printStackTrace() // Log capture exception details
                                 ContextCompat.getMainExecutor(context).execute { // Notify on main executor — never inject a blank 1280x720 page into the user's document
+                                    currentOnCaptureFailed()
                                     Toast.makeText(context, "Capture failed. Please try again.", Toast.LENGTH_SHORT).show() // Tell the user so they can retake the shot
                                 } // End of main-thread error notification
                             } // End of onError callback
                         } // End of OnImageCapturedCallback anonymous object
                     ) // End of imageCapture.takePicture call
                 } catch (e: Exception) { // Catch unexpected runtime exceptions when triggering shutter
+                    isCaptureInFlight.set(false)
+                    currentOnCaptureFailed()
                     e.printStackTrace() // Log exception stack trace
                 } // End of takePicture try-catch
             } // End of idle state check
@@ -1360,7 +1405,7 @@ fun LiveCameraPreview( // Host CameraX Preview, ImageCapture, and Y-plane ImageA
                     } // End of Preview surface attachment
 
                 val imageAnalysis = ImageAnalysis.Builder() // Build real-time document edge detection analyzer
-                    .setResolutionSelector(resolutionSelector) // Match 4:3 aspect ratio of Preview and ImageCapture
+                    .setResolutionSelector(analysisResolutionSelector) // Cap YUV analysis stream near 640x480 (keeps ImageCapture full-res!)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST) // Drop stale frames automatically if busy
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888) // Request native zero-copy YUV_420_888 planes
                     .build() // Build ImageAnalysis use case

@@ -43,7 +43,7 @@ class PdfLayoutReconstructor( // Orchestrates format-accurate DOCX reconstructio
 ) { // Open PdfLayoutReconstructor
 
     companion object {
-        private const val IO_BUFFER_SIZE = 65536
+        private const val IO_BUFFER_SIZE = 131_072 // 128 KB buffered write for faster multi-page DOCX flushing
     }
 
     private data class PageSectionGeometry( // Per-page Word dimensions & calibrated margins in twips
@@ -68,12 +68,14 @@ class PdfLayoutReconstructor( // Orchestrates format-accurate DOCX reconstructio
      * `.docx` file at [targetFile], automatically emitting native OOXML section breaks whenever
      * adjacent pages switch orientation (Portrait <-> Landscape) or paper size (A4 <-> Legal).
      */
-    fun reconstructToDocx( // Build format-accurate Word .docx from OCR blocks & layout IR
+    fun reconstructToDocx( // Build format-accurate Word .docx atomically from OCR blocks & layout IR
         pages: List<ScannedPageData>,
         targetFile: File,
         format: PdfGenerationService.DocumentFormat = PdfGenerationService.DocumentFormat.A4,
         embedFullPageImage: Boolean = false
     ): Boolean {
+        targetFile.parentFile?.mkdirs()
+        val tempFile = PdfGenerationService.atomicTempFileFor(targetFile)
         return try {
             XWPFDocument().use { document ->
                 if (pages.isEmpty()) {
@@ -84,71 +86,80 @@ class PdfLayoutReconstructor( // Orchestrates format-accurate DOCX reconstructio
                         fallbackGeom.marginLeftTwips, fallbackGeom.marginRightTwips,
                         fallbackGeom.isLandscape
                     )
-                    BufferedOutputStream(FileOutputStream(targetFile), IO_BUFFER_SIZE).use { document.write(it) }
-                    return true
-                }
-
-                val pageGeoms = calibratePerPageGeometries(pages, format)
-                val nativeHeaderFooter = if (pages.size >= 2) {
-                    installNativeRepeatingHeaderFooter(document, pages)
+                    BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_SIZE).use { document.write(it) }
                 } else {
-                    Pair<String?, String?>(null, null)
-                }
+                    val pageGeoms = calibratePerPageGeometries(pages, format)
+                    val nativeHeaderFooter = if (pages.size >= 2) {
+                        installNativeRepeatingHeaderFooter(document, pages)
+                    } else {
+                        Pair<String?, String?>(null, null)
+                    }
 
-                var prevPageTrailingTableCols: Int? = null
-                for ((pageIndex, page) in pages.withIndex()) {
-                    val currGeom = pageGeoms[pageIndex]
-                    prevPageTrailingTableCols = reconstructSinglePage(
-                        document = document,
-                        page = page,
-                        pageIndex = pageIndex,
-                        pageGeom = currGeom,
-                        embedFullPageImage = embedFullPageImage,
-                        nativeHeaderText = nativeHeaderFooter.first,
-                        nativeFooterText = nativeHeaderFooter.second,
-                        prevPageTrailingTableCols = prevPageTrailingTableCols
-                    )
+                    var prevPageTrailingTableCols: Int? = null
+                    for ((pageIndex, page) in pages.withIndex()) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw kotlinx.coroutines.CancellationException("DOCX reconstruction cancelled")
+                        }
+                        val currGeom = pageGeoms[pageIndex]
+                        prevPageTrailingTableCols = reconstructSinglePage(
+                            document = document,
+                            page = page,
+                            pageIndex = pageIndex,
+                            pageGeom = currGeom,
+                            embedFullPageImage = embedFullPageImage,
+                            nativeHeaderText = nativeHeaderFooter.first,
+                            nativeFooterText = nativeHeaderFooter.second,
+                            prevPageTrailingTableCols = prevPageTrailingTableCols
+                        )
 
-                    if (pageIndex < pages.lastIndex) {
-                        val nextGeom = pageGeoms[pageIndex + 1]
-                        if (currGeom.differsFrom(nextGeom)) {
-                            // OOXML rule: paragraph-level <w:sectPr> closes the PRECEDING section (currGeom)
-                            // and begins the next section on a new page!
-                            OoxmlStyleHelper.applyParagraphSectionBreak(
-                                document = document,
-                                widthTwips = currGeom.pageWidthTwips,
-                                heightTwips = currGeom.pageHeightTwips,
-                                marginTopTwips = currGeom.marginTopTwips,
-                                marginBottomTwips = currGeom.marginBottomTwips,
-                                marginLeftTwips = currGeom.marginLeftTwips,
-                                marginRightTwips = currGeom.marginRightTwips,
-                                isLandscape = currGeom.isLandscape
-                            )
-                        } else {
-                            insertPageBreak(document)
+                        if (pageIndex < pages.lastIndex) {
+                            val nextGeom = pageGeoms[pageIndex + 1]
+                            if (currGeom.differsFrom(nextGeom)) {
+                                // OOXML rule: paragraph-level <w:sectPr> closes the PRECEDING section (currGeom)
+                                // and begins the next section on a new page!
+                                OoxmlStyleHelper.applyParagraphSectionBreak(
+                                    document = document,
+                                    widthTwips = currGeom.pageWidthTwips,
+                                    heightTwips = currGeom.pageHeightTwips,
+                                    marginTopTwips = currGeom.marginTopTwips,
+                                    marginBottomTwips = currGeom.marginBottomTwips,
+                                    marginLeftTwips = currGeom.marginLeftTwips,
+                                    marginRightTwips = currGeom.marginRightTwips,
+                                    isLandscape = currGeom.isLandscape
+                                )
+                            } else {
+                                insertPageBreak(document)
+                            }
                         }
                     }
-                }
 
-                // Body-level <w:sectPr> configures the final section (or whole doc if uniform)
-                val lastGeom = pageGeoms.last()
-                OoxmlStyleHelper.applyDynamicPageGeometry(
-                    document = document,
-                    widthTwips = lastGeom.pageWidthTwips,
-                    heightTwips = lastGeom.pageHeightTwips,
-                    marginTopTwips = lastGeom.marginTopTwips,
-                    marginBottomTwips = lastGeom.marginBottomTwips,
-                    marginLeftTwips = lastGeom.marginLeftTwips,
-                    marginRightTwips = lastGeom.marginRightTwips,
-                    isLandscape = lastGeom.isLandscape
-                )
+                    // Body-level <w:sectPr> configures the final section (or whole doc if uniform)
+                    val lastGeom = pageGeoms.last()
+                    OoxmlStyleHelper.applyDynamicPageGeometry(
+                        document = document,
+                        widthTwips = lastGeom.pageWidthTwips,
+                        heightTwips = lastGeom.pageHeightTwips,
+                        marginTopTwips = lastGeom.marginTopTwips,
+                        marginBottomTwips = lastGeom.marginBottomTwips,
+                        marginLeftTwips = lastGeom.marginLeftTwips,
+                        marginRightTwips = lastGeom.marginRightTwips,
+                        isLandscape = lastGeom.isLandscape
+                    )
 
-                BufferedOutputStream(FileOutputStream(targetFile), IO_BUFFER_SIZE).use { bos ->
-                    document.write(bos)
+                    BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_SIZE).use { bos ->
+                        document.write(bos)
+                    }
                 }
             }
-            true
-        } catch (e: Exception) {
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            targetFile.exists() && targetFile.length() > 0L
+        } catch (e: Throwable) {
+            try { if (tempFile.exists()) tempFile.delete() } catch (_: Throwable) {}
+            if (e is kotlinx.coroutines.CancellationException) throw e
             e.printStackTrace()
             false
         }

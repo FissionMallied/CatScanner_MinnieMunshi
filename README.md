@@ -5,7 +5,7 @@
 [![Compile SDK](https://img.shields.io/badge/Compile_SDK-API_37-4285F4.svg)](https://developer.android.com)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4.0-7F52FF.svg?logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4.svg?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
-[![Unit Tests](https://img.shields.io/badge/JVM_Unit_Tests-115%2F115_Passing-00C853.svg)](BENCHMARKS.md)
+[![Unit Tests](https://img.shields.io/badge/JVM_Unit_Tests-128%2F128_Passing-00C853.svg)](BENCHMARKS.md)
 [![16 KB Page Size](https://img.shields.io/badge/16_KB_Page_Size-15%2F15_SOs_Compliant-00C853.svg)](https://developer.android.com/16kb-page-size)
 [![Tesseract 5 + Leptonica](https://img.shields.io/badge/Tesseract_5_LSTM-tesseract4android_4.9.0-2E7D32.svg)](https://github.com/adaptech-cz/Tesseract4Android)
 [![Neural Layout ONNX](https://img.shields.io/badge/Layout_ONNX-Bodhan_AI_IndicOCR_%7C_DocLayout--YOLO-0097A7.svg)](https://huggingface.co/adidsh/indic-ocr-int8-onnx)
@@ -28,9 +28,9 @@ Built specifically for English and Devanagari legal, municipal, revenue, commerc
 ## ✨ Key Features
 
 ### 📷 1. Real-Time Camera, High-DPI PDF Rasterization & OpenCV Image Conditioning
-- **Zero-Allocation Viewfinder**: CameraX `1.4.1` frame analysis streams `YUV_420_888` luminance buffers directly into preserved **OpenCV `4.12.0`** without per-frame heap allocations.
-- **Dynamic Quad Tracking & Perspective Warping**: Multi-strategy contour analysis, convex hull approximation, temporal quad smoothing (`QuadSmoother`), and 4-point homography rectification with 6 non-destructive document filters.
-- **Smart High-DPI PDF Sizing (`PdfRenderSizer`) & `%PDF-` Magic Detection (`DocumentImportService.isPdfFile`)**: Detects extensionless SAF/WhatsApp/Drive PDFs via `%PDF-` magic header bytes, rasterizes narrow phone-scanned PDFs (`288×432 pt`) up to ~2800 px on the long edge (OOM-capped at 9.5M pixels), isolates per-page errors cleanly, and streams large PDFs (`> 12` pages) from disk cache with flat RAM usage.
+- **Zero-Allocation Bounded-Resolution Viewfinder**: CameraX `1.4.1` `ImageAnalysis` streams `640×480` `YUV_420_888` luminance buffers directly into preserved **OpenCV `4.12.0`** while keeping `Preview` and `ImageCapture` at full 4:3 sensor resolution—with tiered Canny-first early-exit quad detection (**`4.9 ms/frame`**, `20/20` frames tracked) and an `AtomicBoolean` shutter double-tap guard.
+- **Dynamic Quad Tracking, Capped Perspective Warping & 8.2× Faster Filter Blending**: Convex-hull quad scoring, temporal smoothing (`QuadSmoother`), 4-point homography rectification capped at `MAX_WARP_DIMENSION = 3072 px` (`clampWarpDimensions`) for 12–108 MP camera safety, parallel capture cache write + concurrent Devanagari/Latin script detection, and 6 non-destructive filters with cached full-strength frames + native OpenCV `Core.addWeighted` intensity slider blending (**`8.20×` faster** than recomputing CLAHE per tick).
+- **Smart High-DPI PDF Sizing (`PdfRenderSizer`) & `%PDF-` Magic Detection (`DocumentImportService.isPdfFile`)**: Detects extensionless SAF/WhatsApp/Drive PDFs via `%PDF-` magic header bytes, skips unnecessary OCR on image-only PDF imports (`runOcr = false`), rasterizes narrow phone-scanned PDFs (`288×432 pt`) up to ~2800 px on the long edge (OOM-capped at 9.5M pixels), isolates per-page errors cleanly, and streams large PDFs (`> 12` pages) from disk cache with flat RAM usage.
 - **Native PDF Geometry & Deskew-Safe Figure Projection (`PdfNativeGraphicsExtractor`)**: Reads exact physical PDF `MediaBox` point sizes (A4, US Legal/Foolscap, Landscape) and native embedded XObject/vector figure bounds, projecting figure rects accurately by `-appliedDeskewDegrees` after deskewing.
 
 ### 🧠 2. Three Selectable On-Device OCR Architectures (Zero Cloud)
@@ -87,8 +87,11 @@ Active across **all three OCR modes** (`⚡ ML+T`, `◈ TESS`, `✦ AI`) via [`I
 3. **OpenCV 4-Signal Heuristic Fallback**: Runs automatically with zero extra model downloads when neither ONNX model is installed.
 - **Single-Pass Typed `PageLayoutModel` IR**: Computed **once** per page (fusing neural boxes, OpenCV `RuledTableGrid`s, borderless column-grid union, and deskewed native PDF figures) and reused across AI escalation, layout-first PDF translation, and Word `.docx` export.
 
-### 📄 4. Format-Accurate Editable-First Document Reconstruction & Word-Only Saved OCR
-- **Saved Documents OCR → Editable Word (`.docx`) Only**: Triggering OCR from **Saved Documents (`GalleryScreen`)** generates a single clean, selectable, editable **`.docx`** file without creating redundant duplicate PDFs. Camera scan export continues to support both **Searchable Sandwich PDF** (iText7 `7.2.3`) and **Editable Word (`.docx`)**.
+### 📄 4. High-Speed PDF Saving, Format-Accurate Word Reconstruction & Word-Only Saved OCR
+- **Multi-Core Fast PDF Saving & Zero-Decode Disk Passthrough (`PdfGenerationService.kt`)**:
+  - **Instant Default PDF Save (`includeOcrTextLayer = false`)**: Camera scan export and Images-to-PDF no longer block on multi-second OCR unless the user opts into **"Embed searchable OCR text layer"** (while still embedding any pre-populated `ocrBlocks` automatically).
+  - **Bounded Multi-Core JPEG Batching & Zero-Decode Passthrough**: Encodes in-memory bitmaps across up to 4 CPU cores with bounded peak RAM (**`152 ms`** / `15.2 ms/page` for 10 A4 pages), passes through disk-cached JPEGs verbatim without re-decoding (**`47 ms`** / `4.7 ms/page` for 10 A4 pages), reuses document-scoped `PdfFont` instances (`DocumentFontCache`, **`289 ms`** for 10 searchable bilingual Hindi+English pages), and writes atomically via `.<name>.tmp` + rename (`256 KB` buffered I/O).
+- **Saved Documents OCR → Editable Word (`.docx`) Only**: Triggering OCR from **Saved Documents (`GalleryScreen`)** generates a single clean, selectable, editable **`.docx`** file without creating redundant duplicate PDFs. Camera scan export continues to support both **Fast / Searchable Sandwich PDF** (iText7 `7.2.3`) and **Editable Word (`.docx`)**.
 - **Modular Word `.docx` Engine** ([`PdfLayoutReconstructor.kt`](app/src/main/java/com/example/scanocr/conversion/PdfLayoutReconstructor.kt) + [`DocxTableWriter.kt`](app/src/main/java/com/example/scanocr/conversion/DocxTableWriter.kt) + [`DocxFigureWriter.kt`](app/src/main/java/com/example/scanocr/conversion/DocxFigureWriter.kt) + [`OoxmlStyleHelper.kt`](app/src/main/java/com/example/scanocr/conversion/OoxmlStyleHelper.kt) + [`DocxLayoutGeometry.kt`](app/src/main/java/com/example/scanocr/conversion/DocxLayoutGeometry.kt)):
   - **Narrow Phone-Scan A4 Normalization**: Automatically scales narrow `288×432 pt` mobile PDFs cleanly onto standard **A4 (`11,906 × 17,859 twips`)** pages so margins and tables never collapse or crash.
   - **Borderless Table Union & Giant False-Figure Rejection**: Reconstructs unruled multi-column schedules (e.g., Circle Rate schedules) into crisp Word tables and suppresses giant false-positive figure crops (`≥ 30%` text-dense form pages like Treasury Challans).
@@ -97,7 +100,7 @@ Active across **all three OCR modes** (`⚡ ML+T`, `◈ TESS`, `✦ AI`) via [`I
 ### 🔔 5. Resumable Background Downloads, Dropdown Model Hub & Phone-Only Notifications
 - **Rehauled Dropdown AI & Layout Hub ([`AiModelSetupDialog.kt`](app/src/main/java/com/example/scanocr/ui/AiModelSetupDialog.kt))**: Compact Material 3 dropdown selectors (`ExposedDropdownMenuBox`) for both AI Vision VLMs and Neural Layout ONNX models, paired with an unmistakable live **`AiModelRuntimeState`** status box (`Not Installed`, `Paused • Resumable`, `Downloading`, `Installed • Not Loaded`, `Loading Model...`, `Loaded • Standby`, `Active`, `Load Error`).
 - **True HTTP `206` Resumable Background Downloads ([`ResumableModelDownloader.kt`](app/src/main/java/com/example/scanocr/ai/ResumableModelDownloader.kt) + [`ModelDownloadService.kt`](app/src/main/java/com/example/scanocr/background/ModelDownloadService.kt))**: Runs inside an Android `dataSync` Foreground Service with live system notification progress (`%`, MB/MB, transfer speed, **Pause** action), forwards `Range: bytes=<offset>-` across HuggingFace CDN redirects, retries transient drops with exponential backoff, and saves `.part`/`.meta` state so interrupted downloads resume from the exact last byte across network loss or app restarts.
-- **Unobstructed UI (Phone-Only Notifications + Static Saved Documents Panel)**: Zero floating in-app overlays blocking buttons or toolbars. Progress and completion notifications appear strictly in **Android's system notification tray** (tapping deep-links directly into Saved Documents via `EXTRA_OPEN_SAVED_DOCUMENTS`), while ongoing/recent jobs and model downloads can also be inspected from the static collapsible **`SavedDocumentsActivityPanel`** ([`LiveActivityNotificationOverlay.kt`](app/src/main/java/com/example/scanocr/ui/LiveActivityNotificationOverlay.kt)) embedded exclusively inside `GalleryScreen`.
+- **Unobstructed UI (Phone-Only Notifications + Static Saved Documents Panel + End-to-End Task Cancellation)**: Zero floating in-app overlays blocking buttons or toolbars. Progress and completion notifications appear strictly in **Android's system notification tray** with an interactive **`Cancel`** action (`ACTION_CANCEL_TASK`) and deep-link tap-to-open (`EXTRA_OPEN_SAVED_DOCUMENTS`). Inside the app, users can cooperatively cancel any running Save, OCR, Import, Conversion, or Translation job from the active progress dialog (`ScannedPagesReviewScreen` / `GalleryScreen`) or via per-task **`Cancel`** and **`Cancel All`** controls inside the static collapsible **`SavedDocumentsActivityPanel`** ([`LiveActivityNotificationOverlay.kt`](app/src/main/java/com/example/scanocr/ui/LiveActivityNotificationOverlay.kt))—aborting cleanly with zero corrupt `.pdf`/`.docx`/`.tmp` artifacts (`7 ms` live service cancellation verified).
 
 ### 🌐 6. Decoupled Offline Machine Translation (100% ML Kit — Zero AI)
 - Runs **exclusively** offline via **Google ML Kit Translation `17.0.3`** and **ML Kit Language ID `17.0.6`** across Marathi, Hindi, Gujarati, Bangla, Kannada, Tamil, Telugu, and English.
@@ -107,11 +110,13 @@ Active across **all three OCR modes** (`⚡ ML+T`, `◈ TESS`, `✦ AI`) via [`I
 
 ## 📊 Verified Unit Test & Live `Photo.pdf` Benchmark Highlights
 
-All metrics below were measured directly across the **115-test host-JVM suite**, live on Android **Pixel 7 Pro (API 33 `x86_64`)** against clean synthetic/invoice/affidavit samples and the real 24-page **`Photo.pdf`** (`106.9 MiB`, `288×432 pt` phone-scanned Indian High Court / revenue dossier), and live on a physical **Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / Mali-G78 MP14 `r38p0`, Android 15)**. Full tables, text audits, and known limitations are documented in **[BENCHMARKS.md](BENCHMARKS.md)**.
+All metrics below were measured directly across the **128-test host-JVM suite**, live on Android **Pixel 7 Pro (API 33 `x86_64`)** against scanning/PDF/cancellation benchmarks, clean synthetic/invoice/affidavit samples, and the real 24-page **`Photo.pdf`** (`106.9 MiB`, `288×432 pt` phone-scanned Indian High Court / revenue dossier), and live on a physical **Samsung Galaxy S21 Ultra (`SM-G998B` Exynos 2100 / Mali-G78 MP14 `r38p0`, Android 15)**. Full tables, text audits, and known limitations are documented in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 | Benchmark / Suite | Configuration | Verified Result |
 | :--- | :--- | :--- |
-| **Host-JVM Unit Tests** (8 test classes) | Pure-JVM Core Logic | **115 / 115 passed** (`0` failures, `0` skipped) |
+| **Host-JVM Unit Tests** (9 test classes) | Pure-JVM Core Logic | **128 / 128 passed** (`0` failures, `0` skipped) |
+| **Live Scanning & Filter Pipeline** | `Pixel_7_Pro` (`x86_64` API 33) | **`4.9 ms/frame`** Y-plane edge detection (`20/20`), **`16 ms`** warp, **`8.20×`** faster intensity slider (`blendBitmaps`) |
+| **10-Page A4 PDF Saving & Cancellation** | `Pixel_7_Pro` (`1654×2339` A4) | **`47 ms`** zero-decode disk JPEG (`4.7 ms/p`), **`152 ms`** parallel in-memory (`15.2 ms/p`), **`289 ms`** searchable Hindi+Eng; **`7 ms`** live service cancel + clean recovery |
 | **Clean 300-DPI Flat Invoice + 3×3 Table** | `⚡ ML+T` & `◈ TESS` | **CER `0.2427%`** in both engines, `1` 3×3 table, `0` false pictures |
 | **Amazon Tax Invoice Photo (`1979×2800`)** | `⚡ ML+T` (3 consecutive runs) | **`20 / 20` critical fields**, `1` bordered table + `3` 2-col bands, **`0.0000%` drift** |
 | **`Photo.pdf` 8 Archetype Pages** | **`⚡ ML+T` + `Bodhan IndicOCR`** ★ | **5,698 chars** (**3,207** Devanagari), **14 tables / 277 cells**, **0 giant false figs**, **25.6 KB** valid A4 `.docx`, `Mar→Hin` smoothed |
@@ -239,19 +244,21 @@ CatScanner_MinnieMunshi/
 │   │   │   │       ├── EngineToggleIcon.kt                # Quick 3-mode (⚡ ML+T / ◈ TESS / ✦ AI) toggle
 │   │   │   │       └── theme/                             # Material 3 styling
 │   │   │   └── res/                                       # Vector drawables, themes, XML configs
-│   │   ├── test/                                          # Host-JVM JUnit 4 unit tests (115 tests passing across 8 classes)
+│   │   ├── test/                                          # Host-JVM JUnit 4 unit tests (128 tests passing across 9 classes)
 │   │   │   └── java/com/example/scanocr/
 │   │   │       ├── ExampleUnitTest.kt                     # Core DOCX, language, layout & metadata suite (48 tests)
 │   │   │       ├── Phase3AndArchitectureUnitTest.kt       # DocLayout-YOLO ONNX, SymSpell/bigrams, mixed sections & AI guards (14 tests)
+│   │   │       ├── ScanningPdfSaveAndCancellationUnitTest.kt # Scanning quad/warp cap, PDF optimizer helpers, atomic DOCX & task cancellation (13 tests)
+│   │   │       ├── ResumableDownloaderAndUiStateUnitTest.kt # HTTP 206 resume, redirects, runtime states, Option 1 Mali GPU policy & loop detection (11 tests)
 │   │   │       ├── MlKitArchitectureAndPhase12UnitTest.kt # ML Kit 6-stage OCR, Phase 1 tables/maps & Phase 2 glossary (10 tests)
 │   │   │       ├── DocxFormattingAndTranslationUnitTest.kt # OOXML tables/fonts/tabs & non-destructive DOCX translation (9 tests)
 │   │   │       ├── WindowsHybridPortUnitTest.kt           # Numeric zoom, TesseractVotingMath, cell grids, dense bands & legal styles (9 tests)
-│   │   │       ├── ResumableDownloaderAndUiStateUnitTest.kt # HTTP 206 resume, redirects, runtime states, Option 1 Mali GPU policy & loop detection (11 tests)
 │   │   │       ├── DevanagariHybridOcrUnitTest.kt         # <2 GB VLM contracts, escalation & in-place patching (7 tests)
 │   │   │       └── Phase1AndBodhanQwenUnitTest.kt         # Phase 1 A4 normalization, Bodhan 37-class RT-DETR, Bengali bleed & Qwen3.5 (7 tests)
 │   │   └── androidTest/                                   # On-device instrumentation tests
 │   │       └── java/com/example/scanocr/
 │   │           ├── ExampleInstrumentedTest.kt             # App context smoke test
+│   │           ├── ScanningPdfSaveAndCancellationInstrumentedTest.kt # Live OpenCV scanning, fast/zero-decode/searchable PDF benchmarks & cancellation recovery
 │   │           ├── SampleDocumentAccuracyAndFormatTest.kt # Hybrid + Pure Tesseract invoice & affidavit benchmarks
 │   │           ├── AiAndPhase1EmulatorBenchmarkTest.kt    # Phase 1 + Qwen3.5 + Bodhan IndicOCR emulator suite
 │   │           ├── PhotoPdfFullMatrixBenchmarkTest.kt     # 12-configuration Photo.pdf matrix & 24-page streaming harness
@@ -292,7 +299,7 @@ CatScanner_MinnieMunshi/
    cd CatScanner_MinnieMunshi
    ```
 
-2. **Run Host-JVM Unit Tests (115 tests across 8 classes)**:
+2. **Run Host-JVM Unit Tests (128 tests across 9 classes)**:
    ```bash
    ./gradlew testDebugUnitTest
    ```
@@ -307,6 +314,7 @@ CatScanner_MinnieMunshi/
    ```bash
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ./gradlew installDebugAndroidTest
+   adb shell am instrument -w -e class com.example.scanocr.ScanningPdfSaveAndCancellationInstrumentedTest com.example.scanocr.test/androidx.test.runner.AndroidJUnitRunner
    adb shell am instrument -w -e class com.example.scanocr.SampleDocumentAccuracyAndFormatTest com.example.scanocr.test/androidx.test.runner.AndroidJUnitRunner
    ```
 

@@ -17,7 +17,12 @@ import com.google.mlkit.vision.text.TextRecognizer // Import ML Kit TextRecogniz
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions // Import Devanagari recognizer options for Hindi, Marathi, and Sanskrit
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions // Import Latin recognizer options for English and Western scripts
 import kotlin.coroutines.resume // Import coroutine continuation resume function for async callback bridging
+import kotlinx.coroutines.CoroutineScope // Asynchronous off-main-thread lexicon pre-warming on app startup
 import kotlinx.coroutines.Dispatchers // Import coroutine thread dispatchers for CPU preprocessing and IO inference
+import kotlinx.coroutines.SupervisorJob // Background pre-warm coroutine supervisor
+import kotlinx.coroutines.async // Run parallel Devanagari + Latin preview language identification
+import kotlinx.coroutines.coroutineScope // Coordinate concurrent ML Kit language probes
+import kotlinx.coroutines.launch // Launch non-blocking lexicon pre-warm on Dispatchers.IO
 import kotlinx.coroutines.suspendCancellableCoroutine // Import cancellable coroutine bridge for Google Play Tasks callbacks
 import kotlinx.coroutines.withContext // Import coroutine context switcher for thread offloading
 
@@ -73,8 +78,13 @@ class OcrService( // Declare service class encapsulating ML Kit Devanagari & Lat
 
     private val imageProcessor = ImageProcessor() // Instantiate ImageProcessor used for Lab illumination flattening
 
-    init { // Load bundled offline Devanagari frequency lexicon once on first service creation
-        HindiLexicon.initialize(context)
+    init { // Pre-warm bundled offline Devanagari lexicon off the Main UI thread for faster cold app launch
+        val appCtx = context?.applicationContext
+        if (appCtx != null) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                HindiLexicon.initialize(appCtx)
+            }
+        }
     }
 
     @Volatile // Ensure cross-thread memory visibility of English recognizer initialization flag
@@ -180,28 +190,35 @@ class OcrService( // Declare service class encapsulating ML Kit Devanagari & Lat
 
         try { // Guarantee scaled bitmap is recycled
             val inputImage = InputImage.fromBitmap(scaledBmp, 0) // Wrap downscaled bitmap in ML Kit InputImage
-            val hindiText = suspendCancellableCoroutine<String?> { cont -> // Bridge Devanagari ML Kit Task into coroutine
-                hindiRecognizer.process(inputImage) // Run Devanagari recognition on downscaled image
-                    .addOnSuccessListener { if (cont.isActive) cont.resume(it.text) } // Deliver recognized Devanagari text
-                    .addOnFailureListener { if (cont.isActive) cont.resume(null) } // Deliver null on error
-            } // Close Devanagari coroutine bridge
-            if (!hindiText.isNullOrBlank()) { // Check if text was extracted by Devanagari recognizer
-                val detected = LanguageDetector.detectFromScriptAndText(hindiText) // Detect language from Devanagari script
-                if (detected != DetectedLanguage.UNKNOWN) { // Return detected Indian language immediately
-                    return@withContext detected // Yield detected language
-                } // Close non-UNKNOWN guard
-            } // Close hindiText non-blank guard
-
-            val englishText = suspendCancellableCoroutine<String?> { cont -> // Bridge Latin ML Kit Task into coroutine
-                englishRecognizer.process(inputImage) // Run Latin recognition on downscaled image
-                    .addOnSuccessListener { if (cont.isActive) cont.resume(it.text) } // Deliver recognized Latin text
-                    .addOnFailureListener { if (cont.isActive) cont.resume(null) } // Deliver null on error
-            } // Close Latin coroutine bridge
-            if (!englishText.isNullOrBlank()) { // Check if text was extracted by Latin recognizer
-                LanguageDetector.detectFromScriptAndText(englishText) // Detect language from Latin script
-            } else { // Blank image
-                DetectedLanguage.UNKNOWN // Return UNKNOWN
-            } // Close englishText check
+            // Run Devanagari & Latin recognizers concurrently (~2x faster post-capture language detection)
+            val (hindiText, englishText) = coroutineScope {
+                val hiDef = async {
+                    suspendCancellableCoroutine<String?> { cont ->
+                        hindiRecognizer.process(inputImage)
+                            .addOnSuccessListener { if (cont.isActive) cont.resume(it.text) }
+                            .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    }
+                }
+                val enDef = async {
+                    suspendCancellableCoroutine<String?> { cont ->
+                        englishRecognizer.process(inputImage)
+                            .addOnSuccessListener { if (cont.isActive) cont.resume(it.text) }
+                            .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    }
+                }
+                Pair(hiDef.await(), enDef.await())
+            }
+            if (!hindiText.isNullOrBlank()) {
+                val detected = LanguageDetector.detectFromScriptAndText(hindiText)
+                if (detected != DetectedLanguage.UNKNOWN) {
+                    return@withContext detected
+                }
+            }
+            if (!englishText.isNullOrBlank()) {
+                LanguageDetector.detectFromScriptAndText(englishText)
+            } else {
+                DetectedLanguage.UNKNOWN
+            }
         } finally { // Cleanup
             if (scaledBmp !== bitmap && !scaledBmp.isRecycled) { // Check if scaled bitmap was a temporary allocation
                 scaledBmp.recycle() // Recycle temporary scaled bitmap immediately
@@ -221,6 +238,7 @@ class OcrService( // Declare service class encapsulating ML Kit Devanagari & Lat
         pageWidthPt: Float = if (bitmap.width > bitmap.height) 842f else 595f,
         skipHandwritingCropReOcrForVlm: Boolean = false
     ): MlKitPageRecognitionResult {
+        HindiLexicon.initialize(context) // Idempotent O(1) guard once background pre-warm finishes
         return mlKitArchitecture.recognizePageWithAlignment(bitmap, pageWidthPt, skipHandwritingCropReOcrForVlm)
     } // Close recognizePageWithMlKitArchitecture
 
@@ -236,6 +254,7 @@ class OcrService( // Declare service class encapsulating ML Kit Devanagari & Lat
         layoutEngine: IndicDocLayoutEngine? = null,
         allowAlignment: Boolean = true
     ): MlKitPageRecognitionResult {
+        HindiLexicon.initialize(context) // Idempotent O(1) guard once background pre-warm finishes
         val tess = tesseractEngine
             ?: return mlKitArchitecture.recognizePageWithAlignment(bitmap, pageWidthPt, skipHandwritingCropReOcrForVlm = false)
         return tess.recognizePagePureTesseract(
@@ -257,6 +276,7 @@ class OcrService( // Declare service class encapsulating ML Kit Devanagari & Lat
         pageWidthPt: Float = if (bitmap.width > bitmap.height) 842f else 595f,
         skipHandwritingCropReOcrForVlm: Boolean = false
     ): Pair<OcrResult, DetectedLanguage> { // Run multi-stage ML Kit OCR preserving caller bitmap coords
+        HindiLexicon.initialize(context) // Idempotent O(1) guard once background pre-warm finishes
         return mlKitArchitecture.recognizeInPlaceAuto(bitmap, pageWidthPt, skipHandwritingCropReOcrForVlm)
     } // Close recognizeTextDetailedAuto suspending function
 

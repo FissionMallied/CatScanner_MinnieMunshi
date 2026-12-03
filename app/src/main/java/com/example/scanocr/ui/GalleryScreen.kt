@@ -42,7 +42,9 @@ import com.example.scanocr.background.BackgroundProcessingManager // Singleton c
 import com.example.scanocr.background.BackgroundProcessingTask // Model snapshot describing active long-running background task
 import com.example.scanocr.background.BackgroundTaskType // Enum categorizing background tasks (OCR, Translation, PDF to DOCX)
 import com.example.scanocr.ui.theme.* // Import CaramelAccent and ScanOCR theme palette tokens
+import kotlinx.coroutines.CancellationException // Distinguish user-cancelled foreground jobs from real errors
 import kotlinx.coroutines.Dispatchers // Provide IO dispatcher so filesystem and OCR work never blocks the UI thread
+import kotlinx.coroutines.Job // Track active foreground OCR/translation/import Job so modal progress dialogs can cancel cleanly
 import kotlinx.coroutines.launch // Launch asynchronous coroutines for document loading, importing, and translation
 import kotlinx.coroutines.withContext // Switch coroutine context onto Dispatchers.IO for blocking file operations
 import java.io.File // Represent saved document files and temporary import cache files
@@ -107,6 +109,22 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
     var isImportMenuExpanded by remember { mutableStateOf(false) } // Track expansion state of top-bar Import dropdown menu
     var isImportProcessing by remember { mutableStateOf(false) } // Track active import/OCR progress dialog visibility
     var importStatusText by remember { mutableStateOf("Processing...") } // Hold live progress message inside import dialog
+    var activeForegroundJob by remember { mutableStateOf<Job?>(null) } // Cancellable handle for on-screen OCR / Translation / Import / Viewer
+    var activeForegroundTaskId by remember { mutableStateOf<String?>(null) } // Tracked taskId (if any) for active foreground job
+
+    fun cancelActiveForegroundJob() {
+        val tid = activeForegroundTaskId
+        if (tid != null) {
+            BackgroundProcessingManager.cancelTask(null, tid)
+        }
+        activeForegroundJob?.cancel(CancellationException("Cancelled by user"))
+        activeForegroundJob = null
+        activeForegroundTaskId = null
+        isOcrProcessing = false
+        isTranslating = false
+        isImportProcessing = false
+        Toast.makeText(context, "Task cancelled", Toast.LENGTH_SHORT).show()
+    }
 
     DisposableEffect(Unit) { // Tie native ML Kit translators and OCR recognizers to GalleryScreen composition lifecycle
         onDispose { // Release native clients and any abandoned temp cache file when leaving GalleryScreen
@@ -129,7 +147,9 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
     } // End of deleteTempFileAsync helper
 
     fun openFormatAccurateViewerForDoc(doc: PdfGenerationService.SavedDocument) { // Extract pages and transition to in-app Format-Accurate Viewer
-        coroutineScope.launch { // Launch extraction coroutine off the main UI thread
+        activeForegroundJob?.cancel()
+        activeForegroundTaskId = null
+        activeForegroundJob = coroutineScope.launch { // Launch extraction coroutine off the main UI thread
             try { // Guard page rendering and OCR extraction against errors
                 isImportProcessing = true // Show progress modal
                 importStatusText = "Loading ${doc.name} into Format-Accurate Viewer..." // Set status
@@ -157,10 +177,15 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                 } else { // Fall back to opening external viewer if callback is null
                     openDocument(context, doc.file) // Open in system default viewer
                 } // End pages check
+            } catch (e: CancellationException) {
+                isImportProcessing = false
+                throw e
             } catch (e: Exception) { // Handle unexpected extraction failure
                 isImportProcessing = false // Dismiss modal
                 e.printStackTrace() // Log exception stack trace
                 Toast.makeText(context, "Failed to load document: ${e.localizedMessage}", Toast.LENGTH_SHORT).show() // Show error toast
+            } finally {
+                activeForegroundJob = null
             } // End try-catch block
         } // End extraction coroutine
     } // End openFormatAccurateViewerForDoc helper
@@ -178,7 +203,7 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
         refreshDocuments() // Load saved documents asynchronously via Dispatchers.IO
     } // End of initial load LaunchedEffect
 
-    LaunchedEffect(activeBgTask?.isCompleted) { // Automatically reload saved documents whenever a background task finishes
+    LaunchedEffect(activeBgTask?.id, activeBgTask?.isCompleted, activeBgTask?.updatedAtMs) { // Refresh on EVERY completed task, even back-to-back completions!
         if (activeBgTask?.isCompleted == true) { // Check whether background task completed successfully
             refreshDocuments() // Reload saved documents from disk to display newly generated file
         } // End completed check
@@ -1134,41 +1159,85 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         val chosenLang = dialogTargetLanguage // Capture chosen output language
                                         documentToTranslate = null // Dismiss setup dialog before showing progress dialog
 
-                                        coroutineScope.launch { // Launch translation coroutine
+                                        activeForegroundJob?.cancel()
+                                        val fgTransId = "fg_trans_${System.currentTimeMillis()}"
+                                        activeForegroundTaskId = fgTransId
+                                        val job = coroutineScope.launch { // Launch cancellable foreground translation coroutine
                                             try { // Guard inspection and translation calls
                                                 translatingTargetLang = chosenLang // Set target language for progress dialog
-                                                isTranslating = true // Display non-dismissible Translating progress dialog
+                                                isTranslating = true // Display cancellable Translating progress dialog
+                                                BackgroundProcessingManager.updateTask(
+                                                    BackgroundProcessingTask(
+                                                        id = fgTransId,
+                                                        type = BackgroundTaskType.TRANSLATION,
+                                                        documentName = targetDoc.name,
+                                                        statusMessage = "Translating ${targetDoc.name} into ${chosenLang.displayName}..."
+                                                    )
+                                                )
 
                                                 val outcome = translationService.translateDocument(targetDoc.file, chosenLang) // Run offline document translation
                                                 when (outcome) { // Handle structured TranslationOutcome result
-                                                    is TranslationOutcome.Success -> { // Announce saved translated DOCX and refresh gallery
-                                                        Toast.makeText( // Notify user of successful translation output file
-                                                            context, // Pass Android Context
-                                                            "Translated to ${outcome.targetLanguage.displayName} and saved:\n${outcome.file.name}", // Format saved filename
-                                                            Toast.LENGTH_LONG // Show long Toast
-                                                        ).show() // Display Toast
-                                                        refreshDocuments() // Reload gallery asynchronously on Dispatchers.IO
-                                                    } // End of Success branch
-                                                    is TranslationOutcome.AlreadyEnglish -> { // Show notice if full extraction determined text is already English
-                                                        Toast.makeText( // Show already-English Toast
-                                                            context, // Pass Android Context
-                                                            outcome.message, // Display service message
-                                                            Toast.LENGTH_LONG // Show long Toast
-                                                        ).show() // Display Toast
-                                                        englishAlertMessage = outcome.message // Trigger Notice AlertDialog
-                                                    } // End of AlreadyEnglish branch
-                                                    is TranslationOutcome.Error -> { // Report translation failure message to user
-                                                        Toast.makeText( // Show error Toast
-                                                            context, // Pass Android Context
-                                                            outcome.message, // Display error details
-                                                            Toast.LENGTH_LONG // Show long Toast
-                                                        ).show() // Display Toast
-                                                    } // End of Error branch
-                                                } // End of outcome when block
-                                            } finally { // Guarantee progress dialog is dismissed even if an exception occurs
-                                                isTranslating = false // Hide Translating progress dialog
-                                            } // End of try-finally block
-                                        } // End of translation coroutine
+                                                    is TranslationOutcome.Success -> {
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTransId,
+                                                                type = BackgroundTaskType.TRANSLATION,
+                                                                documentName = targetDoc.name,
+                                                                targetFileName = outcome.file.name,
+                                                                statusMessage = "Translated to ${outcome.targetLanguage.displayName}: ${outcome.file.name}",
+                                                                isCompleted = true
+                                                            )
+                                                        )
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Translated to ${outcome.targetLanguage.displayName} and saved:\n${outcome.file.name}",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                        refreshDocuments()
+                                                    }
+                                                    is TranslationOutcome.AlreadyEnglish -> {
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTransId,
+                                                                type = BackgroundTaskType.TRANSLATION,
+                                                                documentName = targetDoc.name,
+                                                                statusMessage = outcome.message,
+                                                                isCompleted = true
+                                                            )
+                                                        )
+                                                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                                                        englishAlertMessage = outcome.message
+                                                    }
+                                                    is TranslationOutcome.Error -> {
+                                                        BackgroundProcessingManager.updateTask(
+                                                            BackgroundProcessingTask(
+                                                                id = fgTransId,
+                                                                type = BackgroundTaskType.TRANSLATION,
+                                                                documentName = targetDoc.name,
+                                                                statusMessage = outcome.message,
+                                                                isError = true,
+                                                                errorMessage = outcome.message
+                                                            )
+                                                        )
+                                                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                            } catch (e: CancellationException) {
+                                                BackgroundProcessingManager.markTaskCancelled(fgTransId, "Translation cancelled by user")
+                                                throw e
+                                            } finally {
+                                                BackgroundProcessingManager.unregisterCancelHandler(fgTransId)
+                                                isTranslating = false
+                                                if (activeForegroundTaskId == fgTransId) {
+                                                    activeForegroundTaskId = null
+                                                    activeForegroundJob = null
+                                                }
+                                            }
+                                        }
+                                        activeForegroundJob = job
+                                        BackgroundProcessingManager.registerCancelHandler(fgTransId) {
+                                            job.cancel(CancellationException("Cancelled by user"))
+                                        }
                                     } // End of foreground click handler
                                 ) { // Begin OutlinedButton content
                                     Text("Run on Screen") // Screen action label
@@ -1309,8 +1378,10 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         val targetDoc = doc // Capture target document
                                         documentToOcr = null // Dismiss setup dialog
 
-                                        coroutineScope.launch { // Launch foreground OCR coroutine with live notification bar telemetry
-                                            val fgTaskId = "fg_ocr_${System.currentTimeMillis()}"
+                                        activeForegroundJob?.cancel()
+                                        val fgTaskId = "fg_ocr_${System.currentTimeMillis()}"
+                                        activeForegroundTaskId = fgTaskId
+                                        val job = coroutineScope.launch { // Launch cancellable foreground OCR coroutine with live telemetry
                                             val cleanBase = targetDoc.file.nameWithoutExtension.removeSuffix("_OCR")
                                             val outputBaseName = "${cleanBase}_OCR"
                                             val targetOutName = "${outputBaseName}.docx"
@@ -1407,8 +1478,10 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                         refreshDocuments() // Reload documents list asynchronously
                                                     }
                                                 } // End pages empty check
+                                            } catch (e: CancellationException) {
+                                                BackgroundProcessingManager.markTaskCancelled(fgTaskId, "OCR cancelled by user")
+                                                throw e
                                             } catch (e: Throwable) { // Handle Exception AND Error (e.g., OOM) cleanly
-                                                if (e is kotlinx.coroutines.CancellationException) throw e
                                                 e.printStackTrace() // Log stack trace
                                                 val msg = e.localizedMessage ?: e.javaClass.simpleName
                                                 BackgroundProcessingManager.updateTask(
@@ -1423,9 +1496,18 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                 )
                                                 Toast.makeText(context, "OCR failed: $msg", Toast.LENGTH_LONG).show() // Show failure Toast
                                             } finally { // Always dismiss progress dialog
+                                                BackgroundProcessingManager.unregisterCancelHandler(fgTaskId)
                                                 isOcrProcessing = false // Hide progress dialog
+                                                if (activeForegroundTaskId == fgTaskId) {
+                                                    activeForegroundTaskId = null
+                                                    activeForegroundJob = null
+                                                }
                                             } // End try-catch-finally
                                         } // End coroutine
+                                        activeForegroundJob = job
+                                        BackgroundProcessingManager.registerCancelHandler(fgTaskId) {
+                                            job.cancel(CancellationException("Cancelled by user"))
+                                        }
                                     } // End onClick
                                 ) { // Begin OutlinedButton content
                                     Text("Run on Screen") // Screen action label
@@ -1484,7 +1566,16 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 } // End of Column
                             } // End of Row
                         }, // End of text slot
-                        confirmButton = {} // Omit confirm button
+                        confirmButton = {}, // Omit confirm button
+                        dismissButton = {
+                            OutlinedButton(
+                                onClick = { cancelActiveForegroundJob() },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+                            ) {
+                                Text("Cancel OCR", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     ) // End of OCR progress AlertDialog
                 } // End of isOcrProcessing conditional
 
@@ -1535,7 +1626,16 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 } // End of status text Column
                             } // End of progress Row
                         }, // End of text slot
-                        confirmButton = {} // Omit confirm button on non-dismissible progress dialog
+                        confirmButton = {}, // Omit confirm button on progress dialog
+                        dismissButton = {
+                            OutlinedButton(
+                                onClick = { cancelActiveForegroundJob() },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+                            ) {
+                                Text("Cancel Translation", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     ) // End of Translating progress AlertDialog
                 } // End of isTranslating dialog conditional
 
@@ -1632,8 +1732,10 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         .fillMaxWidth() // Span full dialog width
                                         .clickable { // Run offline OCR on imported PDF/DOCX and delete tempFile in finally
                                             pendingImport = null // Dismiss Import dialog before showing progress dialog
-                                            coroutineScope.launch { // Launch coroutine for multi-page OCR and Word-only generation
-                                                val impTaskId = "imp_ocr_${System.currentTimeMillis()}"
+                                            activeForegroundJob?.cancel()
+                                            val impTaskId = "imp_ocr_${System.currentTimeMillis()}"
+                                            activeForegroundTaskId = impTaskId
+                                            val job = coroutineScope.launch { // Launch cancellable coroutine for multi-page OCR and Word-only generation
                                                 val cleanBase = displayName.substringBeforeLast(".").replace(SANITIZE_IMPORT_REGEX, "_")
                                                 val baseName = "Imported_OCR_$cleanBase"
                                                 try { // Guard OCR extraction and document generation
@@ -1729,8 +1831,10 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                             refreshDocuments() // Reload gallery asynchronously
                                                         }
                                                     } // End of pages empty check
+                                                } catch (e: CancellationException) {
+                                                    BackgroundProcessingManager.markTaskCancelled(impTaskId, "Import OCR cancelled by user")
+                                                    throw e
                                                 } catch (e: Throwable) { // Handle Exception AND Error (e.g., OOM) cleanly
-                                                    if (e is kotlinx.coroutines.CancellationException) throw e
                                                     e.printStackTrace() // Log stack trace
                                                     val msg = e.localizedMessage ?: e.javaClass.simpleName
                                                     BackgroundProcessingManager.updateTask(
@@ -1745,12 +1849,21 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                     )
                                                     Toast.makeText(context, "OCR processing failed: $msg", Toast.LENGTH_LONG).show() // Show error Toast
                                                 } finally { // Always hide progress dialog and delete temporary cache file
+                                                    BackgroundProcessingManager.unregisterCancelHandler(impTaskId)
                                                     withContext(Dispatchers.IO) { // Delete tempFile on background IO thread
                                                         if (tempFile.exists()) tempFile.delete() // Remove temporary cached file
                                                     } // End of IO cleanup block
                                                     isImportProcessing = false // Dismiss processing progress dialog
+                                                    if (activeForegroundTaskId == impTaskId) {
+                                                        activeForegroundTaskId = null
+                                                        activeForegroundJob = null
+                                                    }
                                                 } // End of try-catch-finally block
                                             } // End of Option 2 coroutine
+                                            activeForegroundJob = job
+                                            BackgroundProcessingManager.registerCancelHandler(impTaskId) {
+                                                job.cancel(CancellationException("Cancelled by user"))
+                                            }
                                         }, // End of Option 2 clickable lambda
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)) // Highlight Option 2 card
                                 ) { // Begin Option 2 Card content
@@ -1766,7 +1879,9 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                         .fillMaxWidth() // Span full dialog width
                                         .clickable { // Inspect/translate imported tempFile and delete tempFile in finally
                                             pendingImport = null // Dismiss Import dialog immediately
-                                            coroutineScope.launch { // Launch coroutine for offline translation and tempFile cleanup
+                                            activeForegroundJob?.cancel()
+                                            activeForegroundTaskId = null
+                                            activeForegroundJob = coroutineScope.launch { // Launch cancellable coroutine for offline translation and tempFile cleanup
                                                 try { // Wrap entire Option 3 workflow so early return still deletes tempFile in finally
                                                     isImportProcessing = true // Show modal processing dialog
                                                     translatingTargetLang = selectedOutputLanguage // Record active target language
@@ -1784,6 +1899,8 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                             Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show() // Show error Toast
                                                         } // End of Error branch
                                                     } // End of outcome when block
+                                                } catch (e: CancellationException) {
+                                                    throw e
                                                 } catch (e: Exception) { // Handle unexpected translation exceptions
                                                     e.printStackTrace() // Log stack trace
                                                     Toast.makeText(context, "Translation failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show() // Show error Toast
@@ -1792,6 +1909,7 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                                         if (tempFile.exists()) tempFile.delete() // Remove temporary cached file
                                                     } // End of IO cleanup block
                                                     isImportProcessing = false // Dismiss processing progress dialog
+                                                    activeForegroundJob = null
                                                 } // End of try-catch-finally block
                                             } // End of Option 3 coroutine
                                         }, // End of Option 3 clickable lambda
@@ -1984,47 +2102,158 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                     val both = saveBothDocx // Capture whether DOCX should also be generated
                                     pendingImageUris = null // Dismiss configuration dialog
 
-                                    coroutineScope.launch { // Launch coroutine for background image decoding and PDF creation
+                                    activeForegroundJob?.cancel()
+                                    val imgPdfTaskId = "img_pdf_${System.currentTimeMillis()}"
+                                    activeForegroundTaskId = imgPdfTaskId
+                                    val job = coroutineScope.launch { // Launch cancellable background image decoding & fast PDF creation
                                         try { // Guard image import and PDF generation
                                             isImportProcessing = true // Show modal processing dialog
                                             importStatusText = "Reading ${finalUris.size} images..." // Set initial status text
-                                            val pages = withContext(Dispatchers.IO) { // Decode EXIF-oriented bitmaps and run OCR on IO thread
-                                                importService.importImagesForPdf(finalUris) { current, total -> // Receive per-image progress updates
-                                                    importStatusText = "Processing image $current of $total..." // Update live progress status
-                                                } // End of importImagesForPdf call
-                                            } // End of IO image import block
+                                            BackgroundProcessingManager.updateTask(
+                                                BackgroundProcessingTask(
+                                                    id = imgPdfTaskId,
+                                                    type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                    documentName = finalName,
+                                                    totalPages = finalUris.size,
+                                                    statusMessage = importStatusText
+                                                )
+                                            )
+                                            val pages = withContext(Dispatchers.IO) { // Skip heavy OCR when user only wants a fast image PDF!
+                                                importService.importImagesForPdf(finalUris, runOcr = both) { current, total ->
+                                                    importStatusText = if (both) {
+                                                        "OCRing image $current of $total..."
+                                                    } else {
+                                                        "Preparing image $current of $total..."
+                                                    }
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = imgPdfTaskId,
+                                                            type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                            documentName = finalName,
+                                                            currentPage = current,
+                                                            totalPages = total,
+                                                            statusMessage = importStatusText
+                                                        )
+                                                    )
+                                                }
+                                            }
 
-                                            if (pages.isEmpty()) { // Handle case where none of the selected images could be decoded
-                                                Toast.makeText(context, "Could not load selected images", Toast.LENGTH_SHORT).show() // Show load error Toast
-                                            } else { // Generate target PDF (and optional DOCX) in Documents/ScanOCR
-                                                importStatusText = "Creating PDF with ${pages.size} pages..." // Update status before PDF writing
-                                                val savedFile = withContext(Dispatchers.IO) { // Write PDF/DOCX files on background IO thread
-                                                    if (both) { // Save both searchable PDF and formatted Word .docx
-                                                        val (pdf, _) = pdfService.saveBothPdfAndDocxToDocuments(pages, finalName, format) // Generate dual files
-                                                        pdf // Return generated PDF File reference
-                                                    } else { // Save searchable PDF only
-                                                        pdfService.savePdfToDocuments(pages, finalName, format) // Generate PDF File
-                                                    } // End of dual vs single format branch
-                                                } // End of IO PDF creation block
+                                            if (pages.isEmpty()) {
+                                                BackgroundProcessingManager.updateTask(
+                                                    BackgroundProcessingTask(
+                                                        id = imgPdfTaskId,
+                                                        type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                        documentName = finalName,
+                                                        statusMessage = "Could not load selected images",
+                                                        isError = true,
+                                                        errorMessage = "No valid images decoded"
+                                                    )
+                                                )
+                                                Toast.makeText(context, "Could not load selected images", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                importStatusText = "Creating PDF with ${pages.size} pages..."
+                                                val savedFile = withContext(Dispatchers.IO) {
+                                                    if (both) {
+                                                        val (pdf, _) = pdfService.saveBothPdfAndDocxToDocuments(pages, finalName, format) { cur, tot, stg ->
+                                                            importStatusText = stg
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = imgPdfTaskId,
+                                                                    type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                                    documentName = finalName,
+                                                                    currentPage = cur,
+                                                                    totalPages = tot,
+                                                                    statusMessage = stg
+                                                                )
+                                                            )
+                                                        }
+                                                        pdf
+                                                    } else {
+                                                        pdfService.savePdfToDocuments(
+                                                            pages = pages,
+                                                            customName = finalName,
+                                                            format = format,
+                                                            includeOcrTextLayer = false
+                                                        ) { cur, tot, stg ->
+                                                            importStatusText = stg
+                                                            BackgroundProcessingManager.updateTask(
+                                                                BackgroundProcessingTask(
+                                                                    id = imgPdfTaskId,
+                                                                    type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                                    documentName = finalName,
+                                                                    currentPage = cur,
+                                                                    totalPages = tot,
+                                                                    statusMessage = stg
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                }
 
-                                                if (savedFile != null) { // Confirm creation and refresh gallery when save succeeded
-                                                    Toast.makeText( // Display confirmation Toast naming output file
-                                                        context, // Pass Android Context
-                                                        "Created PDF (${pages.size} pages):\n${savedFile.name}", // Format page count and filename
-                                                        Toast.LENGTH_LONG // Display long Toast
-                                                    ).show() // Show Toast
-                                                    refreshDocuments() // Reload saved documents asynchronously
-                                                } else { // Notify user if PDF writing returned null
-                                                    Toast.makeText(context, "Failed to create PDF", Toast.LENGTH_SHORT).show() // Show failure Toast
-                                                } // End of savedFile null check
-                                            } // End of pages empty check
-                                        } catch (e: Exception) { // Report unexpected exceptions cleanly
-                                            e.printStackTrace() // Log stack trace
-                                            Toast.makeText(context, "Error: ${e.localizedMessage}", Toast.LENGTH_LONG).show() // Show error Toast
-                                        } finally { // Always dismiss processing progress dialog
-                                            isImportProcessing = false // Hide processing dialog
-                                        } // End of try-catch-finally block
-                                    } // End of Make PDF coroutine
+                                                if (savedFile != null) {
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = imgPdfTaskId,
+                                                            type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                            documentName = finalName,
+                                                            targetFileName = savedFile.name,
+                                                            currentPage = pages.size,
+                                                            totalPages = pages.size,
+                                                            statusMessage = "Created PDF (${pages.size} pages): ${savedFile.name}",
+                                                            isCompleted = true
+                                                        )
+                                                    )
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Created PDF (${pages.size} pages):\n${savedFile.name}",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                    refreshDocuments()
+                                                } else {
+                                                    val err = pdfService.lastSaveError ?: "Failed to create PDF"
+                                                    BackgroundProcessingManager.updateTask(
+                                                        BackgroundProcessingTask(
+                                                            id = imgPdfTaskId,
+                                                            type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                            documentName = finalName,
+                                                            statusMessage = err,
+                                                            isError = true,
+                                                            errorMessage = err
+                                                        )
+                                                    )
+                                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        } catch (e: CancellationException) {
+                                            BackgroundProcessingManager.markTaskCancelled(imgPdfTaskId, "PDF creation cancelled by user")
+                                            throw e
+                                        } catch (e: Exception) {
+                                            e.printStackTrace()
+                                            val err = e.localizedMessage ?: e.javaClass.simpleName
+                                            BackgroundProcessingManager.updateTask(
+                                                BackgroundProcessingTask(
+                                                    id = imgPdfTaskId,
+                                                    type = BackgroundTaskType.DOCUMENT_SAVE,
+                                                    documentName = finalName,
+                                                    statusMessage = "Error: $err",
+                                                    isError = true,
+                                                    errorMessage = err
+                                                )
+                                            )
+                                            Toast.makeText(context, "Error: $err", Toast.LENGTH_LONG).show()
+                                        } finally {
+                                            BackgroundProcessingManager.unregisterCancelHandler(imgPdfTaskId)
+                                            isImportProcessing = false
+                                            if (activeForegroundTaskId == imgPdfTaskId) {
+                                                activeForegroundTaskId = null
+                                                activeForegroundJob = null
+                                            }
+                                        }
+                                    }
+                                    activeForegroundJob = job
+                                    BackgroundProcessingManager.registerCancelHandler(imgPdfTaskId) {
+                                        job.cancel(CancellationException("Cancelled by user"))
+                                    }
                                 } // End of Make PDF click handler
                             ) { // Begin Make PDF button content
                                 Text("Make PDF") // Display Make PDF CTA label
@@ -2065,7 +2294,16 @@ fun GalleryScreen( // Define Saved Documents gallery, import, and offline transl
                                 } // End of status text Column
                             } // End of progress Row
                         }, // End of text slot
-                        confirmButton = {} // Omit confirm button on modal progress dialog
+                        confirmButton = {}, // Omit confirm button on modal progress dialog
+                        dismissButton = {
+                            OutlinedButton(
+                                onClick = { cancelActiveForegroundJob() },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+                            ) {
+                                Text("Cancel", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     ) // End of Processing Document AlertDialog
                 } // End of isImportProcessing dialog conditional
             } // End of main content Box

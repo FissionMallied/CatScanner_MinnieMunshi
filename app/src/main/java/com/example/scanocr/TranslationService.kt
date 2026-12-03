@@ -21,7 +21,9 @@ import com.google.mlkit.nl.translate.Translator // Import ML Kit Translator clie
 import com.google.mlkit.nl.translate.TranslatorOptions // Import TranslatorOptions builder specifying source and target language codes
 import com.itextpdf.kernel.pdf.PdfDocument // Import iText PdfDocument to read embedded OcrLanguage metadata without rendering bitmaps
 import com.itextpdf.kernel.pdf.PdfReader // Import iText PdfReader to parse PDF document info dictionaries rapidly
+import kotlinx.coroutines.CancellationException // Preserve user-initiated task cancellation cleanly
 import kotlinx.coroutines.Dispatchers // Import Dispatchers to execute file I/O, OCR, and translation off the main thread
+import kotlinx.coroutines.ensureActive // Check cancellation between pages and translation chunks
 import kotlinx.coroutines.suspendCancellableCoroutine // Import suspendCancellableCoroutine to bridge ML Kit Task callbacks to coroutines
 import kotlinx.coroutines.withContext // Import withContext to confine blocking operations safely to Dispatchers.IO
 import org.apache.poi.xwpf.usermodel.XWPFDocument // Import XWPFDocument to read and rewrite structured Word .docx paragraphs and tables
@@ -151,9 +153,9 @@ class TranslationService(private val context: Context) { // Construct Translatio
 
     companion object { // Hold pre-compiled filename sanitization regex and shared buffer/dimension constants
         private val SANITIZE_REGEX = Regex("[^a-zA-Z0-9._-]") // Pre-compiled regex replacing unsafe filename characters once at class load
-        private const val IO_BUFFER_SIZE = 65536 // Use 64 KB buffer size for BufferedOutputStream disk writes
+        private const val IO_BUFFER_SIZE = 131_072 // Use 128 KB buffer size for faster BufferedOutputStream disk writes
         private const val MAX_INSPECTION_DIMENSION = 1400 // Cap page-0 language inspection bitmaps at 1400px (1x scale) for fast low-memory checks
-        private const val PREVIEW_JPEG_QUALITY = 95 // Encode translated preview cache bitmaps as 95%-quality JPEGs (25x faster than PNG)
+        private const val PREVIEW_JPEG_QUALITY = 90 // Encode translated preview cache bitmaps as crisp 90%-quality JPEGs
     } // End companion object
 
     private val translatorPool = ConcurrentHashMap<String, Translator>() // Thread-safe pool reusing ML Kit Translator instances per language pair
@@ -265,6 +267,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
             targetLanguage.code
         )
         TranslationTextChunker.translatePreservingLineBreaks(text, maxChunkChars = maxChunk) { chunk ->
+            coroutineContext.ensureActive()
             val masked = com.example.scanocr.ocr.TranslationGlossaryAndMasker.prepareForMlKitTranslation(
                 rawText = chunk,
                 sourceLangCode = sourceLanguage,
@@ -714,7 +717,8 @@ class TranslationService(private val context: Context) { // Construct Translatio
             } else { // Report generic failure if underlying file translator returned null
                 TranslationOutcome.Error("Translation failed.") // Return Error outcome
             } // End translatedResult null check
-        } catch (e: Exception) { // Catch any unexpected top-level exception
+        } catch (e: Exception) { // Catch any unexpected top-level exception while propagating cancellation
+            if (e is CancellationException) throw e
             e.printStackTrace() // Log full exception stack trace
             TranslationOutcome.Error(e.message ?: "Translation error") // Return Error outcome containing exception message
         } // End try-catch block
@@ -735,24 +739,38 @@ class TranslationService(private val context: Context) { // Construct Translatio
             val documentsDir = pdfService.getDocumentsDirectory() // Reuse lazy pdfService to resolve Documents/ScanOCR directory
             val baseName = cleanTranslatedSuffix(file.nameWithoutExtension) // Sanitize base name and strip prior translation suffixes
             val targetFile = File(documentsDir, "${baseName}_Translated_${targetLanguage.fileSuffix}.docx") // Build output .docx File path
+            val tempFile = PdfGenerationService.atomicTempFileFor(targetFile)
 
-            FileInputStream(file).use { fis -> // Open source DOCX stream in .use block so descriptor never leaks
-                XWPFDocument(fis).use { document -> // Open XWPFDocument in .use block so POI package always closes cleanly
-                    // Non-destructive run-aware ML Kit translation preserving drawings/figures, page breaks,
-                    // line breaks, tabs, bold/italic/color, nested tables, headers, footers, and OOXML w:cs fonts.
-                    val collected = DocxRunTranslator.translateDocumentInPlace(
-                        document = document,
-                        targetLanguage = targetLanguage
-                    ) { chunk ->
-                        translateText(chunk, targetLanguage, sourceLanguage) // Strictly Google ML Kit Translate (zero AI)
-                    }
-                    translatedParagraphs.addAll(collected)
+            try {
+                FileInputStream(file).use { fis -> // Open source DOCX stream in .use block so descriptor never leaks
+                    XWPFDocument(fis).use { document -> // Open XWPFDocument in .use block so POI package always closes cleanly
+                        // Non-destructive run-aware ML Kit translation preserving drawings/figures, page breaks,
+                        // line breaks, tabs, bold/italic/color, nested tables, headers, footers, and OOXML w:cs fonts.
+                        val collected = DocxRunTranslator.translateDocumentInPlace(
+                            document = document,
+                            targetLanguage = targetLanguage
+                        ) { chunk ->
+                            coroutineContext.ensureActive()
+                            translateText(chunk, targetLanguage, sourceLanguage) // Strictly Google ML Kit Translate (zero AI)
+                        }
+                        translatedParagraphs.addAll(collected)
+                        coroutineContext.ensureActive()
 
-                    BufferedOutputStream(FileOutputStream(targetFile), IO_BUFFER_SIZE).use { bos -> // Wrap output FileOutputStream in 64 KB BufferedOutputStream
-                        document.write(bos) // Write translated OpenXML Word package through fast buffered stream
-                    } // Automatically flush and close BufferedOutputStream and FileOutputStream
-                } // Automatically close XWPFDocument
-            } // Automatically close source FileInputStream
+                        BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_SIZE).use { bos -> // Wrap output FileOutputStream in 128 KB buffer
+                            document.write(bos) // Write translated OpenXML Word package atomically into .tmp
+                        }
+                    } // Automatically close XWPFDocument
+                } // Automatically close source FileInputStream
+                coroutineContext.ensureActive()
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } catch (t: Throwable) {
+                try { if (tempFile.exists()) tempFile.delete() } catch (_: Throwable) {}
+                throw t
+            }
 
             MediaScannerConnection.scanFile( // Index newly written translated .docx in Android MediaStore
                 context, // Provide Android Context
@@ -789,6 +807,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
 
             Pair(targetFile, listOf(translatedPage)) // Return saved translated .docx File paired with its preview page list
         } catch (e: Exception) { // Catch any IOException, POI error, or translation exception
+            if (e is CancellationException) throw e
             e.printStackTrace() // Log error stack trace
             null // Return null indicating DOCX translation failure
         } // End try-catch block
@@ -819,6 +838,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
             var rollingPageContext = "" // Upgrade #6: Cross-page sliding context from Page i -> Page i+1
 
             for (i in 0 until pageCount) { // Stream page-by-page to keep peak RAM bounded even on 100+ page PDFs
+                coroutineContext.ensureActive()
                 val page = renderer.openPage(i)
                 val pageMeta = graphicsSession?.extractPageMetadata(i + 1)
                 val rawPageWidthPt = pageMeta?.pageWidthPt ?: page.width.toFloat().coerceAtLeast(280f)
@@ -1000,6 +1020,7 @@ class TranslationService(private val context: Context) { // Construct Translatio
                 null // Indicate unsuccessful PDF translation export
             } // End success check
         } catch (e: Exception) { // Catch any PDF rendering, OCR, translation, or I/O error
+            if (e is CancellationException) throw e
             e.printStackTrace() // Log error stack trace
             null // Return null on failure
         } finally { // Always close native iText graphics session, PdfRenderer and ParcelFileDescriptor handles

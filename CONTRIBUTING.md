@@ -65,7 +65,7 @@ When contributing code, please adhere to the following non-negotiable project in
 
 ### Code Style & Verification
 - Follow official Kotlin coding conventions and Material 3 Compose guidelines.
-- Run the full **115-test JVM unit test suite** across all **8 test classes** (`ExampleUnitTest`, `Phase3AndArchitectureUnitTest`, `MlKitArchitectureAndPhase12UnitTest`, `DocxFormattingAndTranslationUnitTest`, `WindowsHybridPortUnitTest`, `ResumableDownloaderAndUiStateUnitTest`, `DevanagariHybridOcrUnitTest`, and `Phase1AndBodhanQwenUnitTest`) before every commit:
+- Run the full **128-test JVM unit test suite** across all **9 test classes** (`ExampleUnitTest`, `Phase3AndArchitectureUnitTest`, `ScanningPdfSaveAndCancellationUnitTest`, `ResumableDownloaderAndUiStateUnitTest`, `MlKitArchitectureAndPhase12UnitTest`, `DocxFormattingAndTranslationUnitTest`, `WindowsHybridPortUnitTest`, `DevanagariHybridOcrUnitTest`, and `Phase1AndBodhanQwenUnitTest`) before every commit:
   ```bash
   ./gradlew testDebugUnitTest
   ```
@@ -76,6 +76,7 @@ When contributing code, please adhere to the following non-negotiable project in
 - Run on-device instrumentation benchmarks on an Android emulator or device:
   ```bash
   ./gradlew installDebug installDebugAndroidTest
+  adb shell am instrument -w -e class com.example.scanocr.ScanningPdfSaveAndCancellationInstrumentedTest com.example.scanocr.test/androidx.test.runner.AndroidJUnitRunner
   adb shell am instrument -w -e class com.example.scanocr.SampleDocumentAccuracyAndFormatTest com.example.scanocr.test/androidx.test.runner.AndroidJUnitRunner
   # Optional Phase 1 / Full Photo.pdf Matrix suites (guarded by Assume when test assets are absent):
   adb shell am instrument -w -e class com.example.scanocr.AiAndPhase1EmulatorBenchmarkTest com.example.scanocr.test/androidx.test.runner.AndroidJUnitRunner

@@ -97,7 +97,10 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
     currentFormat: PdfGenerationService.DocumentFormat, // Selected A4 or US Legal target page format
     pdfService: PdfGenerationService, // PDF/DOCX generation service reference
     onBackToCamera: () -> Unit, // Callback returning to live camera viewfinder to add or rescan pages
-    onSaveDocument: (PdfGenerationService.OutputType, PdfGenerationService.DocumentFormat, String?) -> Unit // Callback saving final output
+    onSaveDocument: (PdfGenerationService.OutputType, PdfGenerationService.DocumentFormat, String?, Boolean) -> Unit, // Callback saving final output (+ optional searchable OCR layer)
+    isSavingDocument: Boolean = false, // True while async PDF/DOCX save is running
+    saveProgressText: String = "", // Live page/stage progress caption during export
+    onCancelSaveDocument: () -> Unit = {} // Cancels active PDF/DOCX export cleanly
 ) { // Begin ScannedPagesReviewScreen composable body
     val coroutineScope = rememberCoroutineScope() // Create coroutine scope for background filter, crop, and rotation jobs
     val context = LocalContext.current // Obtain current Android Context
@@ -145,6 +148,10 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
     } // End of currentFilterIntensity state
 
     var intensityDebounceJob by remember { mutableStateOf<Job?>(null) } // Hold active slider debounce coroutine Job
+    // Cache the 100%-strength filtered bitmap per (baseBitmap identity, filter) so dragging the intensity slider
+    // runs ONLY a ~4ms OpenCV addWeighted blend instead of re-running full Lab CLAHE + 3x3 sharpening every tick!
+    var cachedFullStrengthKey by remember { mutableStateOf<Pair<Int, ImageProcessor.EnhancementFilter>?>(null) }
+    var cachedFullStrengthBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     fun changeFilterForCurrentPage(newFilter: ImageProcessor.EnhancementFilter) { // Apply selected filter preset asynchronously and invalidate stale OCR
         val page = currentPage ?: return // Abort if no active page exists
@@ -154,25 +161,32 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
             try { // Guard background OpenCV/ColorMatrix processing
                 val baseBitmap = resolvePageBaseBitmap(page) // Always filter from unenhanced cropped base bitmap (decodes imagePath for disk-streamed > 12-page PDFs)
                 if (baseBitmap != null) { // Proceed only when source bitmap is available
-                    val enhanced = withContext(Dispatchers.Default) { // Process filter on CPU background thread pool
-                        imageProcessor.process(baseBitmap, newFilter, currentFilterIntensity) // Apply filter at current intensity
+                    val (fullStrength, enhanced) = withContext(Dispatchers.Default) { // Process filter on CPU background thread pool
+                        if (newFilter == ImageProcessor.EnhancementFilter.ORIGINAL) {
+                            Pair(baseBitmap, baseBitmap)
+                        } else {
+                            val full = imageProcessor.process(baseBitmap, newFilter, 1.0f)
+                            val blended = if (currentFilterIntensity < 0.99f) {
+                                imageProcessor.blendBitmaps(baseBitmap, full, currentFilterIntensity)
+                            } else {
+                                full
+                            }
+                            Pair(full, blended)
+                        }
                     } // End of background filter processing
+                    cachedFullStrengthKey = Pair(System.identityHashCode(baseBitmap), newFilter)
+                    cachedFullStrengthBitmap = fullStrength
                     if (targetIndex in pages.value.indices) { // Verify page still exists at targetIndex after suspension
                         val updatedList = pages.value.toMutableList() // Copy current page list for immutable state update
-                        updatedList[targetIndex] = ScannedPageData( // Replace page entry with newly filtered bitmap and invalidated OCR
-                            bitmap = enhanced, // Store newly enhanced display bitmap
-                            originalBitmap = page.originalBitmap ?: baseBitmap, // Preserve clean unenhanced base bitmap
-                            rawOriginalBitmap = page.rawOriginalBitmap, // Preserve full uncropped camera frame
-                            detectedCorners = page.detectedCorners, // Preserve normalized crop corners
-                            isAutoCropped = page.isAutoCropped, // Preserve auto-crop status flag
-                            imagePath = page.imagePath, // Preserve cached image file path
-                            pageNumber = page.pageNumber, // Preserve 1-based page number
-                            ocrText = null, // Clear stale OCR text so ensureOcrProcessed re-runs on newly filtered image
-                            ocrBlocks = null, // Clear stale OCR blocks so layout extraction reflects new filter contrast
-                            appliedFilter = newFilter, // Record newly applied filter preset
-                            filterIntensity = currentFilterIntensity, // Record active filter intensity
-                            detectedLanguage = page.detectedLanguage // Preserve language hint
-                        ) // End of updated ScannedPageData construction
+                        updatedList[targetIndex] = page.copy(
+                            bitmap = enhanced,
+                            originalBitmap = page.originalBitmap ?: baseBitmap,
+                            ocrText = null,
+                            ocrBlocks = null,
+                            precomputedLayout = null,
+                            appliedFilter = newFilter,
+                            filterIntensity = currentFilterIntensity
+                        )
                         pages.value = updatedList // Commit updated pages list to Compose state
                     } // End of index bounds check
                 } // End of non-null baseBitmap check
@@ -182,33 +196,35 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
         } // End of filter coroutine
     } // End of changeFilterForCurrentPage helper
 
-    fun changeIntensityForCurrentPage(newIntensity: Float) { // Blend filter strength smoothly via 40ms debounced background job
+    fun changeIntensityForCurrentPage(newIntensity: Float) { // Blend filter strength smoothly via 25ms debounced fast OpenCV addWeighted
         currentFilterIntensity = newIntensity // Update slider thumb position immediately for 60fps responsiveness
         val targetIndex = validIndex // Capture target page index
         intensityDebounceJob?.cancel() // Cancel any superseded in-flight slider blend job
         intensityDebounceJob = coroutineScope.launch { // Start debounced background blend coroutine
-            delay(40) // Wait 40ms for rapid finger movement to settle
+            delay(25) // Short 25ms settle window (fast cached blend makes slider feel instant!)
             val page = pages.value.getOrNull(targetIndex) ?: return@launch // Read latest page data at targetIndex
             val baseBitmap = resolvePageBaseBitmap(page) ?: return@launch // Require valid base bitmap (supports disk-streamed pages)
-            val enhanced = withContext(Dispatchers.Default) { // Perform OpenCV addWeighted blend on CPU thread pool
-                imageProcessor.process(baseBitmap, page.appliedFilter, newIntensity) // Re-blend filter at newIntensity
+            val cacheKey = Pair(System.identityHashCode(baseBitmap), page.appliedFilter)
+            val cachedFull = if (cachedFullStrengthKey == cacheKey) cachedFullStrengthBitmap?.takeIf { !it.isRecycled } else null
+            val fullStrength = cachedFull ?: withContext(Dispatchers.Default) {
+                imageProcessor.process(baseBitmap, page.appliedFilter, 1.0f)
+            }.also {
+                cachedFullStrengthKey = cacheKey
+                cachedFullStrengthBitmap = it
+            }
+            val enhanced = withContext(Dispatchers.Default) { // Fast ~4ms SIMD blend instead of full CLAHE + Laplacian recompute
+                imageProcessor.blendBitmaps(baseBitmap, fullStrength, newIntensity)
             } // End of background blend block
             if (targetIndex in pages.value.indices) { // Ensure target page was not deleted during blend
                 val updatedList = pages.value.toMutableList() // Copy page list for state update
-                updatedList[targetIndex] = ScannedPageData( // Update page with newly blended bitmap and cleared OCR cache
-                    bitmap = enhanced, // Store blended display bitmap
-                    originalBitmap = page.originalBitmap ?: baseBitmap, // Preserve unenhanced cropped base bitmap
-                    rawOriginalBitmap = page.rawOriginalBitmap, // Preserve full raw camera frame
-                    detectedCorners = page.detectedCorners, // Preserve normalized crop quadrilateral
-                    isAutoCropped = page.isAutoCropped, // Preserve auto-crop flag
-                    imagePath = page.imagePath, // Preserve cached file path
-                    pageNumber = page.pageNumber, // Preserve 1-based page number
-                    ocrText = null, // Invalidate stale OCR text so save re-runs OCR at final filter intensity
-                    ocrBlocks = null, // Invalidate stale OCR blocks so save re-extracts accurate text blocks
-                    appliedFilter = page.appliedFilter, // Keep current filter preset
-                    filterIntensity = newIntensity, // Store updated filter intensity value
-                    detectedLanguage = page.detectedLanguage // Preserve detected language hint
-                ) // End of updated ScannedPageData construction
+                updatedList[targetIndex] = page.copy(
+                    bitmap = enhanced,
+                    originalBitmap = page.originalBitmap ?: baseBitmap,
+                    ocrText = null,
+                    ocrBlocks = null,
+                    precomputedLayout = null,
+                    filterIntensity = newIntensity
+                )
                 pages.value = updatedList // Commit updated list to Compose state
             } // End of index bounds check
         } // End of debounced intensity coroutine
@@ -247,21 +263,18 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                     ) // End of RotatedPageAssets construction
                 } // End of background Default dispatcher block
                 if (targetIndex in pages.value.indices) { // Confirm target page still exists after background rotation
+                    cachedFullStrengthKey = null
+                    cachedFullStrengthBitmap = null
                     val updatedList = pages.value.toMutableList() // Copy page list for state update
-                    updatedList[targetIndex] = ScannedPageData( // Store rotated bitmaps, aligned corners, and invalidated OCR
-                        bitmap = rotatedAssets.bitmap, // Commit rotated display bitmap
-                        originalBitmap = rotatedAssets.originalBitmap, // Commit rotated unenhanced base bitmap
-                        rawOriginalBitmap = rotatedAssets.rawBitmap ?: page.rawOriginalBitmap, // Commit rotated raw camera bitmap
-                        detectedCorners = rotatedAssets.corners, // Commit 90-degree rotated crop corners aligned with rotated paper
-                        isAutoCropped = page.isAutoCropped, // Preserve auto-crop flag
-                        imagePath = page.imagePath, // Preserve cached path
-                        pageNumber = page.pageNumber, // Preserve 1-based page number
-                        ocrText = null, // Clear pre-rotation OCR text so save runs upright OCR on rotated page
-                        ocrBlocks = null, // Clear pre-rotation bounding boxes whose coordinates no longer match rotated image
-                        appliedFilter = page.appliedFilter, // Preserve selected enhancement filter
-                        filterIntensity = page.filterIntensity, // Preserve selected filter intensity
-                        detectedLanguage = page.detectedLanguage // Preserve language hint
-                    ) // End of updated ScannedPageData construction
+                    updatedList[targetIndex] = page.copy(
+                        bitmap = rotatedAssets.bitmap,
+                        originalBitmap = rotatedAssets.originalBitmap,
+                        rawOriginalBitmap = rotatedAssets.rawBitmap ?: page.rawOriginalBitmap,
+                        detectedCorners = rotatedAssets.corners,
+                        ocrText = null,
+                        ocrBlocks = null,
+                        precomputedLayout = null
+                    )
                     pages.value = updatedList // Commit rotated page state to trigger UI preview update
                 } // End of index bounds check
             } finally { // Always clear processing indicator
@@ -274,21 +287,8 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
         if (pages.value.isNotEmpty()) { // Proceed only when at least one page exists
             val updatedList = pages.value.toMutableList() // Copy current page list
             updatedList.removeAt(validIndex) // Remove currently viewed page
-            val renumbered = updatedList.mapIndexed { index, page -> // Renumber remaining pages 1..N without discarding their valid OCR
-                ScannedPageData( // Rebuild ScannedPageData with updated 1-based pageNumber
-                    bitmap = page.bitmap, // Keep existing display bitmap
-                    originalBitmap = page.originalBitmap, // Keep existing unenhanced base bitmap
-                    rawOriginalBitmap = page.rawOriginalBitmap, // Keep existing raw camera frame
-                    detectedCorners = page.detectedCorners, // Keep existing crop corners
-                    isAutoCropped = page.isAutoCropped, // Keep auto-crop status
-                    imagePath = page.imagePath, // Keep cached image path
-                    pageNumber = index + 1, // Assign sequential 1-based page number
-                    ocrText = page.ocrText, // Keep valid OCR text for unmodified remaining pages
-                    ocrBlocks = page.ocrBlocks, // Keep valid spatial OCR blocks for unmodified remaining pages
-                    appliedFilter = page.appliedFilter, // Keep applied enhancement filter
-                    filterIntensity = page.filterIntensity, // Keep filter intensity
-                    detectedLanguage = page.detectedLanguage // Keep detected language
-                ) // End of renumbered ScannedPageData
+            val renumbered = updatedList.mapIndexed { index, page -> // Renumber remaining pages 1..N preserving all metadata & OCR
+                page.copy(pageNumber = index + 1)
             } // End of mapIndexed renumbering
             pages.value = renumbered // Commit renumbered list to Compose state
             if (pages.value.isEmpty()) { // Return automatically to camera when final page was deleted
@@ -321,21 +321,20 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                     Pair(cleanCopy, filteredBitmap) // Return both clean base and filtered display bitmaps
                 } // End of background warp and filter block
                 if (targetIndex in pages.value.indices) { // Ensure target page still exists after warp completes
+                    cachedFullStrengthKey = null
+                    cachedFullStrengthBitmap = null
                     val updatedList = pages.value.toMutableList() // Copy page list for state update
-                    updatedList[targetIndex] = ScannedPageData( // Replace page entry with newly cropped bitmaps and cleared OCR cache
-                        bitmap = enhanced, // Store newly warped and filtered display bitmap
-                        originalBitmap = unenhancedCropped, // Store clean warped base bitmap for non-destructive re-filtering
-                        rawOriginalBitmap = rawSrc, // Retain full uncropped camera frame so user can re-adjust crop anytime
-                        detectedCorners = corners, // Store user-confirmed normalized [TL, TR, BR, BL] corners
-                        isAutoCropped = true, // Mark page as perspective-cropped
-                        imagePath = page.imagePath, // Preserve cached path
-                        pageNumber = page.pageNumber, // Preserve 1-based page number
-                        ocrText = null, // Clear stale pre-crop OCR text so save runs OCR on newly cropped region
-                        ocrBlocks = null, // Clear stale pre-crop bounding boxes whose coordinates belonged to old crop
-                        appliedFilter = page.appliedFilter, // Preserve selected enhancement filter
-                        filterIntensity = currentFilterIntensity, // Preserve active filter intensity
-                        detectedLanguage = page.detectedLanguage // Preserve language hint
-                    ) // End of updated ScannedPageData construction
+                    updatedList[targetIndex] = page.copy(
+                        bitmap = enhanced,
+                        originalBitmap = unenhancedCropped,
+                        rawOriginalBitmap = rawSrc,
+                        detectedCorners = corners,
+                        isAutoCropped = true,
+                        ocrText = null,
+                        ocrBlocks = null,
+                        precomputedLayout = null,
+                        filterIntensity = currentFilterIntensity
+                    )
                     pages.value = updatedList // Commit cropped page update to Compose state
                 } // End of index bounds check
             } finally { // Always clear processing indicator
@@ -802,6 +801,7 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
             // Save Confirmation & Custom Filename Dialog
             if (showSaveDialog) { // Display modal Save dialog when user taps bottom Save button
                 var documentName by remember { mutableStateOf("") } // Hold optional user-entered custom filename
+                var makeSearchableOcr by remember { mutableStateOf(false) } // Fast instant image PDF by default; opt-in searchable OCR text layer
 
                 AlertDialog( // Render dark-brown styled Material 3 Save dialog
                     onDismissRequest = { showSaveDialog = false }, // Close dialog on outside tap
@@ -813,8 +813,8 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                             fontWeight = FontWeight.Bold // Render heading in bold
                         ) // End of Save dialog title Text
                     }, // End of title slot
-                    text = { // Render optional document name text field and output destination summary card
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { // Stack input field above destination summary
+                    text = { // Render optional document name text field, fast/searchable toggle, and output destination summary card
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { // Stack input field above options
                             OutlinedTextField( // Provide single-line optional filename field
                                 value = documentName, // Bind editable documentName string
                                 onValueChange = { documentName = it }, // Update documentName as user types
@@ -829,6 +829,42 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                                     unfocusedTextColor = WarmOffWhite // Keep typed filename warm off-white when unfocused
                                 ) // End of OutlinedTextField colors
                             ) // End of filename OutlinedTextField
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { makeSearchableOcr = !makeSearchableOcr }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = makeSearchableOcr,
+                                    onCheckedChange = { makeSearchableOcr = it },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = CaramelAccent,
+                                        uncheckedColor = WarmMutedWhite,
+                                        checkmarkColor = DarkBrown900
+                                    )
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Embed searchable OCR text layer",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = WarmOffWhite
+                                    )
+                                    Text(
+                                        text = if (makeSearchableOcr) {
+                                            "Runs offline OCR before saving (slower, searchable PDF)"
+                                        } else {
+                                            "Off = instant fast PDF save (you can run OCR anytime in Saved Documents)"
+                                        },
+                                        fontSize = 10.5.sp,
+                                        color = WarmMutedWhite
+                                    )
+                                }
+                            }
 
                             Surface( // Render informational card explaining generated PDF in Documents/ScanOCR
                                 shape = RoundedCornerShape(8.dp), // Round summary card corners to 8dp
@@ -848,13 +884,14 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                         } // End of Save dialog body Column
                     }, // End of text slot
                     confirmButton = { // Render primary caramel Save confirmation button
-                        Button( // Trigger onSaveDocument callback strictly with OutputType.PDF, format, and optional name
+                        Button( // Trigger onSaveDocument callback strictly with OutputType.PDF, format, name, and OCR option
                             onClick = { // Finalize save options and invoke parent save handler
                                 showSaveDialog = false // Close Save dialog
                                 onSaveDocument( // Invoke save callback supplied by ScanScreen / MainActivity
                                     PdfGenerationService.OutputType.PDF, // Strictly save as PDF output
                                     currentFormat, // Pass A4 or USLEGAL page format
-                                    documentName.takeIf { it.isNotBlank() } // Pass trimmed custom name or null for auto timestamp
+                                    documentName.takeIf { it.isNotBlank() }, // Pass trimmed custom name or null for auto timestamp
+                                    makeSearchableOcr // Fast image PDF unless user explicitly opted into searchable OCR
                                 ) // End of onSaveDocument call
                             }, // End of confirm Save click handler
                             colors = ButtonDefaults.buttonColors(containerColor = CaramelAccent, contentColor = DarkBrown900) // Style caramel CTA
@@ -872,6 +909,59 @@ fun ScannedPagesReviewScreen( // Define multi-page scan review, enhancement, rot
                     } // End of dismissButton slot
                 ) // End of Save AlertDialog
             } // End of showSaveDialog conditional
+
+            // Cancellable Saving Progress Dialog shown while multi-page PDF/DOCX export runs
+            if (isSavingDocument) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    containerColor = DarkBrown850,
+                    title = {
+                        Text(
+                            text = "Saving Document",
+                            color = WarmOffWhite,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                color = CaramelAccent,
+                                strokeWidth = 3.dp
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = saveProgressText.ifBlank { "Writing PDF to Documents/ScanOCR..." },
+                                    color = WarmOffWhite,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "100% Offline Processing",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = WarmMutedWhite
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        OutlinedButton(
+                            onClick = onCancelSaveDocument,
+                            border = BorderStroke(1.dp, Color(0xFFE57373).copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFE57373))
+                        ) {
+                            Text("Cancel Save", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                )
+            }
 
             // 4-Corner Perspective Crop Dialog operating on the full uncropped raw camera image
             if (showCropDialog && currentPage != null) { // Open crop editor when requested for a valid page

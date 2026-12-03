@@ -53,7 +53,7 @@ fun SavedDocumentsActivityPanel(
     if (docTasks.isEmpty() && activeDownloads.isEmpty()) return
 
     var isExpanded by remember { mutableStateOf(true) }
-    val runningDocCount = docTasks.count { !it.isCompleted && !it.isError }
+    val runningDocCount = docTasks.count { it.isRunning }
     val runningDlCount = activeDownloads.count { it.isDownloading }
     val totalRunning = runningDocCount + runningDlCount
 
@@ -113,18 +113,38 @@ fun SavedDocumentsActivityPanel(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Text(
-                    text = if (isExpanded) "Collapse ▲" else "Expand ▼",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (runningDocCount > 1) {
+                        TextButton(
+                            onClick = { BackgroundProcessingManager.cancelAllRunningTasks(context) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(24.dp)
+                        ) {
+                            Text(
+                                text = "Cancel All",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (isExpanded) "Collapse ▲" else "Expand ▼",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
             if (isExpanded) {
                 docTasks.forEach { task ->
                     StaticDocumentTaskRow(
                         task = task,
+                        onCancel = { BackgroundProcessingManager.cancelTask(context, task.id) },
                         onDismiss = { BackgroundProcessingManager.dismissTask(task.id) }
                     )
                 }
@@ -159,11 +179,13 @@ fun SavedDocumentsActivityPanel(
 @Composable
 private fun StaticDocumentTaskRow(
     task: BackgroundProcessingTask,
+    onCancel: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val accent = when {
         task.isCompleted -> Color(0xFF2E7D32)
         task.isError -> MaterialTheme.colorScheme.error
+        task.isCancelled -> Color(0xFFE65100)
         else -> MaterialTheme.colorScheme.primary
     }
     Surface(
@@ -186,7 +208,7 @@ private fun StaticDocumentTaskRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (!task.isCompleted && !task.isError) {
+                    if (task.isRunning) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(15.dp),
                             strokeWidth = 2.dp,
@@ -194,7 +216,11 @@ private fun StaticDocumentTaskRow(
                         )
                     } else {
                         Text(
-                            text = if (task.isCompleted) "✓" else "⚠",
+                            text = when {
+                                task.isCompleted -> "✓"
+                                task.isCancelled -> "⊘"
+                                else -> "⚠"
+                            },
                             color = accent,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp
@@ -204,6 +230,7 @@ private fun StaticDocumentTaskRow(
                         Text(
                             text = when {
                                 task.isCompleted -> "${task.type.displayName} Complete"
+                                task.isCancelled -> "${task.type.displayName} Cancelled"
                                 task.isError -> "${task.type.displayName} Failed"
                                 else -> task.type.displayName
                             },
@@ -223,7 +250,7 @@ private fun StaticDocumentTaskRow(
                         )
                     }
                 }
-                if (task.isCompleted || task.isError) {
+                if (!task.isRunning) {
                     TextButton(
                         onClick = onDismiss,
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
@@ -231,14 +258,33 @@ private fun StaticDocumentTaskRow(
                     ) {
                         Text("Dismiss", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
-                } else if (task.totalPages > 0) {
-                    val pct = ((task.currentPage * 100f) / task.totalPages.coerceAtLeast(1)).toInt().coerceIn(0, 100)
-                    Text(
-                        text = "${task.currentPage}/${task.totalPages} ($pct%)",
-                        color = accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (task.totalPages > 0) {
+                            val pct = ((task.currentPage * 100f) / task.totalPages.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+                            Text(
+                                text = "${task.currentPage}/${task.totalPages} ($pct%)",
+                                color = accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        TextButton(
+                            onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
             Text(
@@ -248,7 +294,7 @@ private fun StaticDocumentTaskRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            if (!task.isCompleted && !task.isError) {
+            if (task.isRunning) {
                 if (task.totalPages > 0) {
                     LinearProgressIndicator(
                         progress = { (task.currentPage.toFloat() / task.totalPages.toFloat()).coerceIn(0f, 1f) },

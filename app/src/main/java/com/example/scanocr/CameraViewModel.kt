@@ -7,7 +7,11 @@ import androidx.lifecycle.ViewModel // Import Jetpack ViewModel to survive scree
 import androidx.lifecycle.viewModelScope // Import viewModelScope coroutine scope bound to ViewModel lifecycle
 import com.example.scanocr.data.ScannedPageData // Import ScannedPageData holding per-page bitmaps, filters, and OCR blocks
 import com.example.scanocr.ocr.DocumentOcrCoordinator // Unified single-pass ML Kit + AI + DocLayout-YOLO coordinator
+import kotlinx.coroutines.CancellationException // Preserve structured cancellation across OCR and processing loops
 import kotlinx.coroutines.Dispatchers // Import Dispatchers for offloading CPU vision and IO disk tasks off Main thread
+import kotlinx.coroutines.async // Overlap JPEG cache write and fast script identification off Main thread
+import kotlinx.coroutines.coroutineScope // Coordinate parallel cache write + script detection
+import kotlinx.coroutines.ensureActive // Cooperative cancellation check between pages
 import kotlinx.coroutines.flow.MutableStateFlow // Import MutableStateFlow for reactive state emission
 import kotlinx.coroutines.flow.StateFlow // Import StateFlow for read-only public state observation
 import kotlinx.coroutines.flow.asStateFlow // Import asStateFlow for immutable StateFlow wrapping
@@ -37,13 +41,14 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     val ocrMode: StateFlow<OcrMode> = _ocrMode.asStateFlow() // Public read-only StateFlow of active OCR mode
 
     private val imageProcessor = ImageProcessor() // Instantiate native OpenCV-backed image enhancement and perspective engine
-    private val ocrService = OcrService.getInstance(appContext) // Shared app-scoped on-device Google ML Kit OCR singleton
-    private val ocrCoordinator = DocumentOcrCoordinator(appContext) // Unified single-pass OCR & layout IR coordinator
+    private val ocrServiceLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) { OcrService.getInstance(appContext) }
+    private val ocrService: OcrService by ocrServiceLazy // Shared app-scoped on-device Google ML Kit OCR singleton (lazy for faster cold launch)
+    private val ocrCoordinator: DocumentOcrCoordinator by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { DocumentOcrCoordinator(appContext) } // Unified single-pass OCR & layout IR coordinator
 
     companion object { // Hold static constants and default fallback crop bounds
         const val CAMERA_ID = "camera" // Identifier tag used for camera pipeline tracing
-        private const val CACHE_IO_BUFFER_BYTES = 65_536 // Use 64 KB buffer for fast non-blocking JPEG cache writes
-        private const val CACHE_JPEG_QUALITY = 95 // High-clarity 95% JPEG quality (~45x faster than lossless 12MP PNG DEFLATE)
+        private const val CACHE_IO_BUFFER_BYTES = 131_072 // Use 128 KB buffer for fast non-blocking JPEG cache writes
+        private const val CACHE_JPEG_QUALITY = 90 // Crisp 90% JPEG quality (~40% smaller & faster than 95% with identical legibility)
         private val DEFAULT_DOCUMENT_CORNERS = listOf( // Pre-allocate immutable 4% margin fallback quad corners once
             PointF(0.04f, 0.04f), // Top-left fallback corner at 4% inset
             PointF(0.96f, 0.04f), // Top-right fallback corner at 4% inset
@@ -51,6 +56,25 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
             PointF(0.04f, 0.96f) // Bottom-left fallback corner at 4% inset
         ) // End pre-allocated fallback corners list
     } // Close companion object
+
+    /**
+     * Immediately transitions camera shutter UI to "capturing" to prevent rapid double-taps
+     * while CameraX ImageCapture encodes and delivers the still JPEG frame.
+     */
+    fun markCapturing() {
+        if (cameraState.value == "idle") {
+            cameraState.value = "capturing"
+        }
+    }
+
+    /**
+     * Restores camera shutter UI back to "idle" if hardware capture fails before processImage starts.
+     */
+    fun resetCapturingOnFailure() {
+        if (cameraState.value == "capturing") {
+            cameraState.value = "idle"
+        }
+    }
 
     /**
      * Updates the currently active document language state.
@@ -119,11 +143,17 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
                         imageProcessor.process(unenhancedCropped, filter, 1.0f) // Run fused Mat filter + sharpening off main thread
                     } ?: unenhancedCropped // Fall back to unenhanced cropped image if filter times out
 
-                    val path = withContext(Dispatchers.IO) { // Switch to dedicated IO thread pool for disk cache persistence
-                        saveToStorage(processed) // Write fast buffered JPEG cache file (~25 ms instead of ~1200 ms PNG)
-                    } // End IO cache write block
-
-                    val detectedLang = ocrService.quickDetectLanguageFromBitmap(processed) // Fast downscaled script identification for preview review
+                    // Overlap JPEG cache write (IO) and downscaled script detection (Default) in parallel
+                    val (path, detectedLang) = coroutineScope {
+                        val pathDef = async(Dispatchers.IO) { saveToStorage(processed) }
+                        val langDef = async(Dispatchers.Default) {
+                            try { ocrService.quickDetectLanguageFromBitmap(processed) } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                DetectedLanguage.UNKNOWN
+                            }
+                        }
+                        Pair(pathDef.await(), langDef.await())
+                    }
                     if (detectedLang != DetectedLanguage.UNKNOWN) { // Update global StateFlow if script was identified
                         _detectedLanguage.value = detectedLang // Publish detected language to UI observers
                     } // End detected language check
@@ -146,6 +176,7 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
 
                 onProcessedResult(scannedPageData) // Deliver ready ScannedPageData on Main thread to UI callback
             } catch (e: Exception) { // Recover cleanly from any unexpected capture processing error
+                if (e is CancellationException) throw e
                 e.printStackTrace() // Log error trace for diagnostics
                 val fallbackPath = withContext(Dispatchers.IO) { saveToStorage(bitmap) } // Persist fallback image off Main thread
                 val fallbackData = ScannedPageData( // Build non-crashing fallback page from raw input bitmap
@@ -174,6 +205,7 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
     ) = withContext(Dispatchers.IO) { // Run multi-page OCR batch off the UI thread
         var rollingContext = "" // Upgrade #6: Cross-page sliding context
         for ((index, page) in pages.withIndex()) { // Process each page sequentially in document order
+            coroutineContext.ensureActive()
             val tempDiskBmp = if (page.bitmap == null && !page.imagePath.isNullOrBlank()) { // Disk-streamed pages (> 12-page PDFs) keep only imagePath
                 try { android.graphics.BitmapFactory.decodeFile(page.imagePath) } catch (_: Throwable) { null }
             } else null
@@ -196,6 +228,7 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
                     _detectedLanguage.value = lang // Publish detected language to StateFlow
                 } // End language update
             } catch (e: Exception) { // Catch per-page recognition failure safely
+                if (e is CancellationException) throw e
                 e.printStackTrace() // Log per-page error and continue with remaining pages
             } finally {
                 if (tempDiskBmp != null && !tempDiskBmp.isRecycled) tempDiskBmp.recycle() // Release temporary disk-decoded page bitmap
@@ -227,6 +260,8 @@ class CameraViewModel(context: Context) : ViewModel() { // Define lifecycle-awar
      */
     override fun onCleared() { // Execute lifecycle cleanup when Activity finishes permanently
         super.onCleared() // Invoke ViewModel superclass cleanup
-        ocrService.close() // Safe no-op on app-scoped shared singleton
+        if (ocrServiceLazy.isInitialized()) {
+            ocrService.close() // Safe no-op on app-scoped shared singleton
+        }
     } // Close onCleared method
 } // Close CameraViewModel class

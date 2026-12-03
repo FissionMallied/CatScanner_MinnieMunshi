@@ -21,6 +21,7 @@ import com.google.mlkit.vision.text.TextRecognizer // Google ML Kit TextRecogniz
 import kotlinx.coroutines.Dispatchers // Background CPU/IO dispatchers
 import kotlinx.coroutines.async // Concurrent Devanagari + Latin ML Kit calls
 import kotlinx.coroutines.coroutineScope // Structured concurrency
+import kotlinx.coroutines.ensureActive // Cooperative cancellation across OCR stages
 import kotlinx.coroutines.suspendCancellableCoroutine // ML Kit Task -> Coroutine bridge
 import kotlinx.coroutines.withContext // Dispatcher switching
 import kotlin.coroutines.resume // Coroutine resumption
@@ -769,11 +770,13 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
 
         // Stage 4A: Upgrade #2 — Shirorekha-Safe Vertical-Only Table Rule Whitening Pass (Strictly Google ML Kit!)
         // Eliminates vertical border collisions touching Devanagari glyphs inside boxed tables without harming shirorekhas!
+        kotlin.coroutines.coroutineContext.ensureActive()
         val ruledGrids = try {
             withContext(Dispatchers.Default) {
                 com.example.scanocr.conversion.OpenCvTableAndFigureDetector.detectRuledTables(workingBitmap)
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Stage 4A ruled table detection failed safely: ${t.message}")
             emptyList()
         }
@@ -812,12 +815,14 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                         }
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     Log.w(TAG, "Stage 4A table-rule whitening pass failed safely: ${t.message}")
                 }
             }
         }
 
         // Stage 4B: Upgrade #3 — Dense-Page Safe Whitespace Band Slicing (2x-3x sharper small Devanagari matras!)
+        kotlin.coroutines.coroutineContext.ensureActive()
         try {
             val denseLineBoxes = currentBlocks.flatMap { it.lines }.mapNotNull { it.boxBounds }
             val tableBoundsForBands = ruledGrids.map { BoxBounds(it.left, it.top, it.right, it.bottom) }
@@ -833,6 +838,7 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
             if (denseBands.size >= 2) {
                 val bandBlocks = mutableListOf<OcrBlockData>()
                 for (band in denseBands) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
                     if (band.height < 64) continue
                     val bandBmp = try {
                         Bitmap.createBitmap(workingBitmap, 0, band.topPx, workingBitmap.width, band.height)
@@ -866,10 +872,12 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 }
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Stage 4B dense band slicing failed safely: ${t.message}")
         }
 
         // Stage 4C: Adaptive multi-variant ML Kit passes (ONLY on degraded/handwritten pages)
+        kotlin.coroutines.coroutineContext.ensureActive()
         if (pass1MeanConf < MULTI_PASS_CONF_THRESHOLD || pass1Lines.size < 6) {
             // Variant B: Blue-Ink Isolation + Sauvola + Shirorekha Bridge -> recognized by Google ML Kit
             try {
@@ -897,6 +905,7 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                     if (variantBBmp !== workingBitmap && !variantBBmp.isRecycled) variantBBmp.recycle()
                 }
             } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
                 Log.w(TAG, "Stage 4C Variant B failed safely: ${t.message}")
             }
 
@@ -929,15 +938,14 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                         if (variantCBmp !== workingBitmap && !variantCBmp.isRecycled) variantCBmp.recycle()
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     Log.w(TAG, "Stage 4C Variant C failed safely: ${t.message}")
                 }
             }
         }
 
         // Stage 4D: Hybrid ML Kit + Tesseract Safety Net!
-        // If Google ML Kit failed or extracted empty/near-empty text (<10 alnum chars) on a page,
-        // automatically invoke bundled 100% offline Tesseract 5 LSTM full-page rescue AND 90/180/270
-        // rotation probe so ML+T mode NEVER returns blank text when readable text is present!
+        kotlin.coroutines.coroutineContext.ensureActive()
         val tesseractEngine = try { tesseractEngineProvider?.invoke() } catch (_: Throwable) { null }
         val tessAttempted = intArrayOf(0)
         val tessUpgraded = intArrayOf(0)
@@ -973,13 +981,14 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                         Log.i(TAG, "Stage 4D Hybrid Tesseract full-page rescue recovered $tessAlnum chars across ${currentBlocks.size} blocks")
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     Log.w(TAG, "Stage 4D Tesseract full-page rescue failed safely: ${t.message}")
                 }
             }
         }
 
         // Stage 5: Option 4 — Hybrid Targeted 2x Line Crop Re-OCR (Google ML Kit + Tesseract 5 LSTM Targeted Verification!)
-        // In AI Mode (when Vision VLM is ready), skip handwriting lines (<0.62) here so they route straight to VLM without double latency!
+        kotlin.coroutines.coroutineContext.ensureActive()
         try {
             val cropResult = runTargetedMlKitCropReOcr(
                 pageBitmap = workingBitmap,
@@ -995,10 +1004,12 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
             currentBlocks = cropResult.blocks
             cropUpgrades = cropResult.upgradedLineCount
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Stage 5A targeted crop re-OCR failed safely: ${t.message}")
         }
 
         // Stage 5B: Upgrade #1 + Option 4 — Zoomed Numeric, Date, PAN/GSTIN & Currency Verification (ML Kit + Tesseract Whitelist!)
+        kotlin.coroutines.coroutineContext.ensureActive()
         var postVerifyBlocks = currentBlocks
         try {
             val numericVerify = runZoomedNumericSelfVerificationMlKit(
@@ -1014,10 +1025,12 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
             postVerifyBlocks = numericVerify.first
             cropUpgrades += numericVerify.second
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Stage 5B numeric verification failed safely: ${t.message}")
         }
 
         // Stage 5C: Missed-Ink Zone Recovery via 2.5x zoomed ML Kit + Tesseract 5 LSTM (catches faint footers/IDs Pass 1 missed!)
+        kotlin.coroutines.coroutineContext.ensureActive()
         if (!skipHandwritingCropReOcrForVlm) {
             try {
                 val recovered = runMissedInkZoneRecoveryMlKit(
@@ -1033,6 +1046,7 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 postVerifyBlocks = recovered.first
                 cropUpgrades += recovered.second
             } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
                 Log.w(TAG, "Stage 5C missed-ink recovery failed safely: ${t.message}")
             }
         }
@@ -1051,6 +1065,7 @@ class MlKitDocumentOcrEngine( // Hybrid ML Kit + Option 4 Tesseract targeted ver
                 attachAuthenticInkAndBoldness(workingBitmap, currentBlocks)
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "Stage 6 ink/bold sampling failed safely: ${t.message}")
             currentBlocks
         }

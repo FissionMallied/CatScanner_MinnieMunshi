@@ -1,7 +1,7 @@
 # ScanOCR Empirical Benchmarks, Error Audit & Exynos/Mali GPU Research 📊
 
 > [!IMPORTANT]
-> **100% Live Empirical Measurements**: Every accuracy metric, OOXML `.docx` audit count, latency figure, native heap measurement, text excerpt, and defect in this report was measured directly on headless `Pixel_7_Pro` (`emulator-5554`, Android 13 / API 33 `x86_64`, 6 GB RAM) against the real 24-page **`Photo.pdf`** (`106.9 MiB`, narrow `288×432 pt` MediaBox) and verified across **12 pulled `.docx` outputs** and **113 host-JVM unit tests**. Zero metrics are extrapolated or synthetic.
+> **100% Live Empirical Measurements**: Every accuracy metric, OOXML `.docx` audit count, scanning & PDF save timing, latency figure, native heap measurement, text excerpt, and defect in this report was measured directly on headless `Pixel_7_Pro` (`emulator-5554`, Android 13 / API 33 `x86_64`), physical Samsung Galaxy S21 Ultra (`SM-G998B`, Android 15), across **12 pulled `.docx` outputs** from the real 24-page **`Photo.pdf`** (`106.9 MiB`), and across **128 host-JVM unit tests**. Zero metrics are extrapolated or synthetic.
 
 ---
 
@@ -19,19 +19,20 @@
 
 ## 2. Host-JVM Unit Test Suite (`./gradlew testDebugUnitTest`)
 
-All **113 / 113** host-JVM unit tests pass with `0` failures, `0` errors, and `0` skipped across 8 test classes:
+All **128 / 128** host-JVM unit tests pass with `0` failures, `0` errors, and `0` skipped across 9 test classes:
 
 | Test Suite | Tests | Failures | Errors | Skipped | Focus |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | [`ExampleUnitTest.kt`](app/src/test/java/com/example/scanocr/ExampleUnitTest.kt) | 48 | 0 | 0 | 0 | Core OOXML DOCX, language voting, layout geometry & metadata |
 | [`Phase3AndArchitectureUnitTest.kt`](app/src/test/java/com/example/scanocr/Phase3AndArchitectureUnitTest.kt) | 14 | 0 | 0 | 0 | DocLayout-YOLO ONNX decoder, SymSpell/bigrams, mixed sections & AI guards |
+| [`ScanningPdfSaveAndCancellationUnitTest.kt`](app/src/test/java/com/example/scanocr/ScanningPdfSaveAndCancellationUnitTest.kt) | 13 | 0 | 0 | 0 | Scanning quad geometry, `QuadSmoother`, `clampWarpDimensions`, PDF save helpers, atomic DOCX & cooperative task cancellation |
+| [`ResumableDownloaderAndUiStateUnitTest.kt`](app/src/test/java/com/example/scanocr/ResumableDownloaderAndUiStateUnitTest.kt) | 11 | 0 | 0 | 0 | HTTP `206` resume, CDN redirect forwarding, `AiModelRuntimeState`, Option 1 Mali GPU backend policy, streaming loop detection & Qwen3.5 thinking toggle |
 | [`MlKitArchitectureAndPhase12UnitTest.kt`](app/src/test/java/com/example/scanocr/MlKitArchitectureAndPhase12UnitTest.kt) | 10 | 0 | 0 | 0 | ML Kit 6-stage OCR, ruled tables/maps & deterministic legal glossary |
 | [`DocxFormattingAndTranslationUnitTest.kt`](app/src/test/java/com/example/scanocr/DocxFormattingAndTranslationUnitTest.kt) | 9 | 0 | 0 | 0 | OOXML tables/fonts/tabs & non-destructive run-aware DOCX translation |
 | [`WindowsHybridPortUnitTest.kt`](app/src/test/java/com/example/scanocr/WindowsHybridPortUnitTest.kt) | 9 | 0 | 0 | 0 | Numeric zoom, `TesseractVotingMath`, cell grids, dense bands & legal styles |
-| [`ResumableDownloaderAndUiStateUnitTest.kt`](app/src/test/java/com/example/scanocr/ResumableDownloaderAndUiStateUnitTest.kt) | 9 | 0 | 0 | 0 | HTTP `206` resume, CDN redirect forwarding, `AiModelRuntimeState`, Exynos/Mali CPU routing, streaming loop detection & Qwen3.5 thinking toggle |
 | [`DevanagariHybridOcrUnitTest.kt`](app/src/test/java/com/example/scanocr/DevanagariHybridOcrUnitTest.kt) | 7 | 0 | 0 | 0 | Compact `<2 GB` VLM contracts, strip escalation & quality-gated patching |
 | [`Phase1AndBodhanQwenUnitTest.kt`](app/src/test/java/com/example/scanocr/Phase1AndBodhanQwenUnitTest.kt) | 7 | 0 | 0 | 0 | Narrow-PDF A4 normalization, Bodhan 37-class RT-DETR + reading order, Bengali bleed & Qwen3.5 |
-| **TOTAL** | **113** | **0** | **0** | **0** | **100% PASS** |
+| **TOTAL** | **128** | **0** | **0** | **0** | **100% PASS** |
 
 ---
 
@@ -203,3 +204,23 @@ All measurements below were collected **directly on physical hardware**: **Samsu
 - **Do NOT adopt Vulkan GPU (`llama.cpp` Vulkan or MNN Vulkan) for Mali-G78**: Mali-G78 `r38p0` is Vulkan 1.1 without `int dot` or matrix cores; MNN Vulkan hangs and `llama.cpp` Vulkan runs 4.9×–15× slower than ARMv8.2 CPU.
 - **Keep `Qwen3.5 0.8B VL` on CPU XNNPACK on Mali-G78**: Its 25,703-node GatedDeltaNet graph takes >4 minutes to compile OpenCL kernels on Mali-G78, whereas CPU completes multimodal OCR cleanly in `53.3 s`.
 - **Reproducible Harness & Build Scripts**: See [`gpu-benchmarks/README.md`](gpu-benchmarks/README.md) (`35 / 35` compiled `arm64-v8a` binaries across ScanOCR APK, MNN, and `llama.cpp` verified `2**14` 16 KB ELF aligned).
+
+---
+
+## 8. Live Scanning Pipeline, Fast PDF Saving & Cooperative Cancellation Benchmarks (`ScanOCR_OptBench`)
+
+Measured on headless `Pixel_7_Pro` (`emulator-5554`, Android 13 / API 33, `x86_64`) via [`ScanningPdfSaveAndCancellationInstrumentedTest.kt`](app/src/androidTest/java/com/example/scanocr/ScanningPdfSaveAndCancellationInstrumentedTest.kt) (`5 / 5` tests passed) alongside full regression runs of [`SampleDocumentAccuracyAndFormatTest.kt`](app/src/androidTest/java/com/example/scanocr/SampleDocumentAccuracyAndFormatTest.kt) (`4 / 4` passed) and [`ExampleInstrumentedTest.kt`](app/src/androidTest/java/com/example/scanocr/ExampleInstrumentedTest.kt) (`1 / 1` passed):
+
+| Benchmark (`ScanOCR_OptBench`) | Workload | Measured Result | Verified Invariant |
+| :--- | :--- | :---: | :--- |
+| **Live Y-Plane Quad Detection** | 20 frames (`1600×1200`, rot `90°`, tiered Canny early-exit) | **`97 ms` total (`4.9 ms/frame`)** | `20 / 20` valid quads detected (~204 FPS throughput) |
+| **OpenCV Perspective Warp** | Tilted document (`1100×876` output) + `4200×3200` cap check | **`16 ms`** | Oversized `4200×3200` warp capped strictly to `≤ 3072 px` |
+| **All 6 Enhancement Filters** | `1100×876` rectified page | `ORIGINAL: 1 ms`, `ENHANCED: 6 ms`, `GRAYSCALE: 9 ms`, `B&W: 11 ms`, `COLOR: 58 ms`, `MAGIC_COLOR: 69 ms` | Non-null positive output across all 6 presets |
+| **Intensity Slider Blending (5 ticks)** | `MAGIC_COLOR` full `process()` vs cached `blendBitmaps()` (`Core.addWeighted`) | **`41 ms` vs `336 ms` (`8.20×` speedup)** | `8.2 ms/tick` responsive slider updates |
+| **Fast 10-Page PDF Save (In-Memory)** | 10× `1654×2339` (~200 DPI A4), `includeOcrTextLayer = false`, parallel 4-core batch | **`152 ms` (`15.2 ms/page`)** | `3,624 KB`, 10 valid PDF pages, `0` `.tmp` files left |
+| **Zero-Decode 10-Page Disk JPEG PDF** | 10× disk-cached JPEGs (`bitmap = null`, `0xFF 0xD8` passthrough) | **`47 ms` (`4.7 ms/page`)** | `3,624 KB`, **3.23× faster** than re-encoding bitmaps |
+| **Searchable 10-Page Bilingual PDF** | 10× A4 pages with Hindi + English `ocrBlocks` & `DocumentFontCache` reuse | **`289 ms` (`28.9 ms/page`)** | `3,640 KB`, `OcrLanguage=HINDI`, selectable text verified on P1 & P10 |
+| **Fast Multi-Image Import** | 3× `1240×1754` JPEGs (`runOcr = false`) | **`302 ms`** | Zero wasted OCR passes; gallery path-traversal delete guard verified |
+| **Mid-Flight PDF Save Cancellation** | 12-page save cancelled on page 2 via `BackgroundProcessingManager.cancelTask` | **Clean cooperative abort** | Zero corrupt target `.pdf`, zero `.tmp` residue, `isCancelled = true` |
+| **Live `BackgroundProcessingService` Cancel** | 6-page live foreground OCR cancelled mid-flight + 1-page recovery OCR | **`7 ms` cancel** + clean recovery | Recovery DOCX (`2 KB`) generated cleanly with zero wedged state |
+| **Cold-Start Memory Reduction** | Off-main-thread `HindiLexicon` pre-warm + lazy `CameraViewModel` OCR | **`298 MB` PSS** *(down from `333 MB`)* | `-35 MB` cold-launch PSS, `0` logcat errors |

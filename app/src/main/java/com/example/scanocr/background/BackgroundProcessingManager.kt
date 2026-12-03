@@ -28,14 +28,21 @@ data class BackgroundProcessingTask( // Immutable snapshot describing active or 
     val isCompleted: Boolean = false, // True if task finished successfully
     val isError: Boolean = false, // True if task terminated with an exception
     val errorMessage: String? = null, // Optional diagnostic error message if failed
-    val updatedAtMs: Long = System.currentTimeMillis() // Timestamp for ordering newest active tasks first
-) // End of BackgroundProcessingTask data class
+    val updatedAtMs: Long = System.currentTimeMillis(), // Timestamp for ordering newest active tasks first
+    val isCancelled: Boolean = false // True if task was cancelled by user
+) {
+    /** True while this task is actively running (neither completed, failed, nor cancelled). */
+    val isRunning: Boolean
+        get() = !isCompleted && !isError && !isCancelled
+} // End of BackgroundProcessingTask data class
 
 object BackgroundProcessingManager { // Thread-safe singleton coordinating live document tasks across all screens
     private val tasksLock = Any()
+    private val cancelHandlers = mutableMapOf<String, () -> Unit>()
+    private val cancelledTaskIds = mutableSetOf<String>()
 
     private val _activeTasks = MutableStateFlow<List<BackgroundProcessingTask>>(emptyList())
-    /** All currently processing and recently completed/failed document tasks (shown in global in-app notification bar). */
+    /** All currently processing and recently completed/failed/cancelled document tasks. */
     val activeTasks: StateFlow<List<BackgroundProcessingTask>> = _activeTasks.asStateFlow()
 
     private val _activeTask = MutableStateFlow<BackgroundProcessingTask?>(null)
@@ -47,7 +54,19 @@ object BackgroundProcessingManager { // Thread-safe singleton coordinating live 
             if (task == null) {
                 _activeTask.value = null
                 _activeTasks.value = emptyList()
+                cancelHandlers.clear()
+                cancelledTaskIds.clear()
                 return
+            }
+            // Prevent stale in-flight progress callbacks from resurrecting a task the user already cancelled
+            if (task.id in cancelledTaskIds && task.isRunning) {
+                return
+            }
+            if (!task.isRunning) {
+                cancelHandlers.remove(task.id)
+            }
+            if (task.isCancelled) {
+                cancelledTaskIds.add(task.id)
             }
             val stamped = task.copy(updatedAtMs = System.currentTimeMillis())
             val current = _activeTasks.value.toMutableList()
@@ -57,19 +76,133 @@ object BackgroundProcessingManager { // Thread-safe singleton coordinating live 
             } else {
                 current.add(0, stamped)
             }
-            // Keep all active running tasks plus at most 3 recent completed/error cards so the bar stays uncluttered
-            val running = current.filter { !it.isCompleted && !it.isError }
-            val finished = current.filter { it.isCompleted || it.isError }.sortedByDescending { it.updatedAtMs }.take(3)
+            // Keep all active running tasks plus at most 3 recent finished/cancelled cards so the panel stays uncluttered
+            val running = current.filter { it.isRunning }
+            val finished = current.filter { !it.isRunning }.sortedByDescending { it.updatedAtMs }.take(3)
             val merged = running + finished
             _activeTasks.value = merged
             _activeTask.value = stamped
         }
     }
 
+    /** Registers an in-process cancellation callback (e.g. coroutine Job.cancel) for a foreground or service task. */
+    fun registerCancelHandler(taskId: String, onCancel: () -> Unit) {
+        synchronized(tasksLock) {
+            if (taskId in cancelledTaskIds) {
+                try { onCancel() } catch (_: Throwable) {}
+            } else {
+                cancelHandlers[taskId] = onCancel
+            }
+        }
+    }
+
+    /** Removes a previously registered cancellation callback once a task finishes. */
+    fun unregisterCancelHandler(taskId: String) {
+        synchronized(tasksLock) {
+            cancelHandlers.remove(taskId)
+        }
+    }
+
+    /** Returns true if [taskId] has been cancelled by the user. */
+    fun isTaskCancelled(taskId: String): Boolean {
+        synchronized(tasksLock) {
+            return taskId in cancelledTaskIds
+        }
+    }
+
+    /** Marks a task as cancelled in StateFlow without throwing if already terminal. */
+    fun markTaskCancelled(taskId: String, reason: String = "Cancelled by user") {
+        synchronized(tasksLock) {
+            cancelledTaskIds.add(taskId)
+            cancelHandlers.remove(taskId)
+            val current = _activeTasks.value.toMutableList()
+            val idx = current.indexOfFirst { it.id == taskId }
+            if (idx >= 0) {
+                val existing = current[idx]
+                if (!existing.isCompleted) {
+                    val updated = existing.copy(
+                        statusMessage = reason,
+                        isCompleted = false,
+                        isError = false,
+                        isCancelled = true,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    current[idx] = updated
+                    val running = current.filter { it.isRunning }
+                    val finished = current.filter { !it.isRunning }.sortedByDescending { it.updatedAtMs }.take(3)
+                    _activeTasks.value = running + finished
+                    _activeTask.value = updated
+                }
+            }
+        }
+    }
+
+    /**
+     * Cancels a specific running document processing task cooperatively:
+     * - Marks task as cancelled immediately so UI reflects the cancellation right away.
+     * - Invokes any registered in-process cancel handler (foreground dialogs / save jobs / service jobs).
+     * - Sends [BackgroundProcessingService.ACTION_CANCEL_TASK] when [context] is non-null.
+     * Returns true if a running task matched [taskId].
+     */
+    fun cancelTask(context: Context?, taskId: String): Boolean {
+        val handler: (() -> Unit)?
+        val wasRunning: Boolean
+        synchronized(tasksLock) {
+            val existing = _activeTasks.value.firstOrNull { it.id == taskId }
+            wasRunning = existing?.isRunning == true || cancelHandlers.containsKey(taskId)
+            cancelledTaskIds.add(taskId)
+            handler = cancelHandlers.remove(taskId)
+        }
+        markTaskCancelled(taskId, "Cancelled by user")
+        try { handler?.invoke() } catch (_: Throwable) {}
+        if (context != null) {
+            try {
+                val intent = Intent(context, BackgroundProcessingService::class.java).apply {
+                    action = BackgroundProcessingService.ACTION_CANCEL_TASK
+                    putExtra(BackgroundProcessingService.EXTRA_TASK_ID, taskId)
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {}
+        }
+        return wasRunning
+    }
+
+    /**
+     * Cancels every currently running document task and notifies [BackgroundProcessingService].
+     * Returns the number of running tasks cancelled.
+     */
+    fun cancelAllRunningTasks(context: Context?): Int {
+        val runningIds: List<String>
+        val handlers = mutableListOf<() -> Unit>()
+        synchronized(tasksLock) {
+            runningIds = _activeTasks.value.filter { it.isRunning }.map { it.id }
+            for (id in runningIds) {
+                cancelledTaskIds.add(id)
+                cancelHandlers.remove(id)?.let { handlers.add(it) }
+            }
+            cancelHandlers.values.forEach { handlers.add(it) }
+            cancelHandlers.clear()
+        }
+        for (id in runningIds) {
+            markTaskCancelled(id, "Cancelled by user")
+        }
+        handlers.forEach { h -> try { h() } catch (_: Throwable) {} }
+        if (context != null) {
+            try {
+                val intent = Intent(context, BackgroundProcessingService::class.java).apply {
+                    action = BackgroundProcessingService.ACTION_CANCEL_ALL_TASKS
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {}
+        }
+        return runningIds.size
+    }
+
     fun dismissTask(taskId: String) {
         synchronized(tasksLock) {
             val remaining = _activeTasks.value.filterNot { it.id == taskId }
             _activeTasks.value = remaining
+            cancelHandlers.remove(taskId)
             if (_activeTask.value?.id == taskId) {
                 _activeTask.value = remaining.firstOrNull()
             }
@@ -78,7 +211,7 @@ object BackgroundProcessingManager { // Thread-safe singleton coordinating live 
 
     fun clearCompletedTasks() {
         synchronized(tasksLock) {
-            val stillRunning = _activeTasks.value.filter { !it.isCompleted && !it.isError }
+            val stillRunning = _activeTasks.value.filter { it.isRunning }
             _activeTasks.value = stillRunning
             _activeTask.value = stillRunning.firstOrNull()
         }
@@ -88,6 +221,8 @@ object BackgroundProcessingManager { // Thread-safe singleton coordinating live 
         synchronized(tasksLock) {
             _activeTasks.value = emptyList()
             _activeTask.value = null
+            cancelHandlers.clear()
+            cancelledTaskIds.clear()
         }
     }
 
