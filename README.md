@@ -1,17 +1,24 @@
-# ScanOCR (`CatScanner_MinnieMunshi`) 📄🔍
+<p align="center">
+  <img src="docs/app_logo.png" alt="ScanOCR (Minnie Munshi) Application Logo" width="144" />
+</p>
 
-[![Release](https://img.shields.io/badge/Release-v2.0.0-FF6D00.svg?logo=github)](https://github.com/FissionMallied/CatScanner_MinnieMunshi/releases/tag/v2.0.0)
-[![Android](https://img.shields.io/badge/Platform-Android_8.0+_(API_26+)-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com)
-[![Target SDK](https://img.shields.io/badge/Target_SDK-API_33_(Android_13)-34A853.svg)](https://developer.android.com)
-[![Compile SDK](https://img.shields.io/badge/Compile_SDK-API_37-4285F4.svg)](https://developer.android.com)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.4.0-7F52FF.svg?logo=kotlin&logoColor=white)](https://kotlinlang.org)
-[![Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4.svg?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
-[![Unit Tests](https://img.shields.io/badge/JVM_Unit_Tests-128%2F128_Passing-00C853.svg)](BENCHMARKS.md)
-[![16 KB Page Size](https://img.shields.io/badge/16_KB_Page_Size-15%2F15_SOs_Compliant-00C853.svg)](https://developer.android.com/16kb-page-size)
-[![Tesseract 5 + Leptonica](https://img.shields.io/badge/Tesseract_5_LSTM-tesseract4android_4.9.0-2E7D32.svg)](https://github.com/adaptech-cz/Tesseract4Android)
-[![Neural Layout ONNX](https://img.shields.io/badge/Layout_ONNX-Bodhan_AI_IndicOCR_%7C_DocLayout--YOLO-0097A7.svg)](https://huggingface.co/adidsh/indic-ocr-int8-onnx)
-[![LiteRT-LM](https://img.shields.io/badge/Compact_VLMs_%3C2GB-Qwen2--VL_%7C_Qwen3.5_%7C_InternVL3.5_%7C_FastVLM-EA4335.svg)](https://huggingface.co/litert-community/Qwen2-VL-2B)
-[![Google ML Kit](https://img.shields.io/badge/Google_ML_Kit-OCR_%26_Offline_Translation-FBBC04.svg)](https://developers.google.com/ml-kit)
+<h1 align="center">ScanOCR (<code>CatScanner_MinnieMunshi</code>) 📄🔍</h1>
+
+<p align="center">
+  <a href="https://github.com/FissionMallied/CatScanner_MinnieMunshi/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-v2.0.0-FF6D00.svg?logo=github" alt="Release v2.0.0" /></a>
+  <a href="https://developer.android.com"><img src="https://img.shields.io/badge/Platform-Android_8.0+_(API_26+)-3DDC84.svg?logo=android&logoColor=white" alt="Android 8.0+" /></a>
+  <a href="https://developer.android.com"><img src="https://img.shields.io/badge/Target_SDK-API_33_(Android_13)-34A853.svg" alt="Target SDK 33" /></a>
+  <a href="https://developer.android.com"><img src="https://img.shields.io/badge/Compile_SDK-API_37-4285F4.svg" alt="Compile SDK 37" /></a>
+  <a href="https://kotlinlang.org"><img src="https://img.shields.io/badge/Kotlin-2.4.0-7F52FF.svg?logo=kotlin&logoColor=white" alt="Kotlin 2.4.0" /></a>
+  <a href="https://developer.android.com/jetpack/compose"><img src="https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4.svg?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose Material 3" /></a>
+  <br />
+  <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/JVM_Unit_Tests-128%2F128_Passing-00C853.svg" alt="128/128 Unit Tests Passing" /></a>
+  <a href="https://developer.android.com/16kb-page-size"><img src="https://img.shields.io/badge/16_KB_Page_Size-15%2F15_SOs_Compliant-00C853.svg" alt="16 KB Page Size Compliant" /></a>
+  <a href="https://github.com/adaptech-cz/Tesseract4Android"><img src="https://img.shields.io/badge/Tesseract_5_LSTM-tesseract4android_4.9.0-2E7D32.svg" alt="Tesseract 5 LSTM" /></a>
+  <a href="https://huggingface.co/adidsh/indic-ocr-int8-onnx"><img src="https://img.shields.io/badge/Layout_ONNX-Bodhan_AI_IndicOCR_%7C_DocLayout--YOLO-0097A7.svg" alt="Neural Layout ONNX" /></a>
+  <a href="https://huggingface.co/litert-community/Qwen2-VL-2B"><img src="https://img.shields.io/badge/Compact_VLMs_%3C2GB-Qwen2--VL_%7C_Qwen3.5_%7C_InternVL3.5_%7C_FastVLM-EA4335.svg" alt="Compact VLMs" /></a>
+  <a href="https://developers.google.com/ml-kit"><img src="https://img.shields.io/badge/Google_ML_Kit-OCR_%26_Offline_Translation-FBBC04.svg" alt="Google ML Kit" /></a>
+</p>
 
 **ScanOCR** is a **100% on-device** Android document scanner, high-accuracy Optical Character Recognition (OCR) engine, offline document translator, and format-accurate editable Word (`.docx`) & searchable PDF reconstructor—with **zero cloud OCR fallback**, **zero PaddleOCR**, and **zero AI translation**.
 
@@ -267,6 +274,8 @@ CatScanner_MinnieMunshi/
 │   │           ├── PhotoPdfFullMatrixBenchmarkTest.kt     # 12-configuration Photo.pdf matrix & 24-page streaming harness
 │   │           └── ExynosMaliGpuOption1BenchmarkTest.kt   # On-device Option 1 Mali-G78 OpenCL vs CPU tok/s benchmark
 │   └── build.gradle.kts                                   # App module dependencies & 16 KB packaging rules
+├── docs/
+│   └── app_logo.png                                       # Application icon artwork (Minnie Munshi adaptive icon)
 ├── gpu-benchmarks/                                        # Cross-compiled MNN 3.6.2 + llama.cpp Vulkan 1.1 KHR shim & S21 Ultra GPU harness
 │   ├── README.md                                          # Build instructions, 16 KB verification & live S21 Ultra results summary
 │   ├── build_mnn_gpu_android.ps1                          # NDK arm64-v8a build for Alibaba MNN 3.6.2 (OpenCL + Vulkan + ARM82 + Vision)
